@@ -35,8 +35,8 @@ mark = (
     f'role="img" aria-label="MD">{mark_paths}</svg>'
 )
 
-# The homepage and /demo/ share one tabbed player: one tab per recorded scene, and one video
-# that loads only the selected clip in the site's current theme.
+# /demo/ is one tabbed player: one tab per recorded scene, and one video that loads only the
+# selected clip in the site's current theme.
 scenes = json.loads((HERE / "demo/scenes.json").read_text())
 
 
@@ -157,7 +157,6 @@ def page(title, description, path, current, content=None, noindex=False):
         "{{NAV}}": nav,
         "{{MARK}}": mark,
         "{{VERSION}}": escape(package["version"]),
-        "{{DEMO}}": demo,
     }.items():
         rendered = rendered.replace(marker, value)
     robots = '<meta name="robots" content="noindex">' if noindex else ""
