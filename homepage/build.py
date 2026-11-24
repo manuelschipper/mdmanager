@@ -79,17 +79,22 @@ demo = f'''<section class="demo" aria-label="Demo">
   const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
   let auto = !reduceMotion.matches;
   video.loop = !auto;
+  // A theme switch resumes the scene where it was; a new scene starts from its first frame.
+  // The other theme's clip can be slightly shorter, so the resume point stops short of its
+  // end: seeking past it would end the clip and, during auto-advance, skip the scene.
+  let resumeAt = 0;
+  video.addEventListener('loadedmetadata', () => {{
+    if (resumeAt) video.currentTime = Math.min(resumeAt, video.duration - 0.25);
+  }});
   function show() {{
     const tab = tabs.find(candidate => candidate.getAttribute('aria-selected') === 'true');
     const theme = document.documentElement.classList.contains('light') ? 'light' : 'dark';
     const wanted = (av1 && tab.dataset[`${{theme}}Webm`]) || tab.dataset[theme];
     if (video.getAttribute('src') === wanted) return;
-    // A theme switch keeps the scene's position; a new scene starts from its first frame.
-    const at = video.dataset.scene === tab.id ? video.currentTime : 0;
+    resumeAt = video.dataset.scene === tab.id ? video.currentTime : 0;
     video.dataset.scene = tab.id;
     video.setAttribute('src', wanted);
     video.setAttribute('aria-label', tab.querySelector('.text').textContent);
-    video.currentTime = at;
     video.play().catch(() => {{}});
   }}
   // The tablist has one Tab stop: the tab with tabindex 0.
