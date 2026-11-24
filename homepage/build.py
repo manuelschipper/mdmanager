@@ -73,6 +73,10 @@ demo = f'''<section class="demo" aria-label="Demo">
   const panel = document.getElementById('demo-clip');
   const video = panel.querySelector('video');
   const av1 = video.canPlayType('video/webm; codecs="av01.0.04M.08"') !== '';
+  // The demo plays through its scenes until the visitor picks one, which then loops.
+  // Reduced motion keeps the first scene looping without a progress line.
+  let auto = !matchMedia('(prefers-reduced-motion: reduce)').matches;
+  video.loop = !auto;
   function show() {{
     const tab = tabs.find(candidate => candidate.getAttribute('aria-selected') === 'true');
     const theme = document.documentElement.classList.contains('light') ? 'light' : 'dark';
@@ -90,23 +94,42 @@ demo = f'''<section class="demo" aria-label="Demo">
     for (const candidate of tabs) {{
       candidate.setAttribute('aria-selected', candidate === tab);
       candidate.tabIndex = candidate === tab ? 0 : -1;
+      candidate.style.removeProperty('--progress');
     }}
     panel.setAttribute('aria-labelledby', tab.id);
     show();
   }}
+  function takeOver(tab) {{
+    auto = false;
+    video.loop = true;
+    select(tab);
+  }}
+  function progress() {{
+    if (!auto) return;
+    const tab = tabs.find(candidate => candidate.getAttribute('aria-selected') === 'true');
+    if (video.duration) tab.style.setProperty('--progress', video.currentTime / video.duration);
+    requestAnimationFrame(progress);
+  }}
+  video.addEventListener('ended', () => {{
+    if (!auto) return;
+    const index = tabs.findIndex(candidate => candidate.getAttribute('aria-selected') === 'true');
+    // Selecting without focus() leaves keyboard focus where the visitor put it.
+    select(tabs[(index + 1) % tabs.length]);
+  }});
   tabs.forEach((tab, index) => {{
-    tab.addEventListener('click', () => select(tab));
+    tab.addEventListener('click', () => takeOver(tab));
     tab.addEventListener('keydown', event => {{
       const step = {{ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1}}[event.key];
       if (!step) return;
       event.preventDefault();
       const next = tabs[(index + step + tabs.length) % tabs.length];
       next.focus();
-      select(next);
+      takeOver(next);
     }});
   }});
   window.addEventListener('themechange', show);
   show();
+  progress();
 }}
 </script>'''
 

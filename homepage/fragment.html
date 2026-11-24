@@ -290,21 +290,39 @@ aside a:not([aria-current=page]) {
   display:grid;
   grid-auto-flow:column;
   grid-auto-columns:minmax(0,1fr);
-  gap:2px;
+  gap:6px;
   margin-top:12px
 }
 .demo-tabs button {
+  position:relative;
   display:grid;
   grid-template-columns:auto minmax(0,1fr);
   align-content:start;
   gap:0 10px;
-  padding:8px 10px 9px;
-  border-top:2px solid transparent;
+  padding:8px 10px 10px;
+  border:1px solid var(--border);
+  background:var(--surface);
   text-align:left
 }
+.demo-tabs button:hover {
+  border-color:var(--muted)
+}
+/* The inset bar marks the selected scene: along the top here, along the left when stacked. */
 .demo-tabs button[aria-selected=true] {
-  border-top-color:var(--accent);
-  background:var(--surface)
+  border-color:var(--accent);
+  box-shadow:inset 0 2px 0 var(--accent)
+}
+/* While the demo plays through its scenes, the script sets --progress on the selected tab. */
+.demo-tabs button::after {
+  content:'';
+  position:absolute;
+  left:0;
+  right:0;
+  bottom:0;
+  height:2px;
+  background:var(--accent);
+  transform-origin:left;
+  transform:scaleX(var(--progress,0))
 }
 .demo-tabs .n {
   color:var(--accent);
@@ -353,12 +371,8 @@ aside a:not([aria-current=page]) {
   .demo-tabs {
     grid-auto-flow:row
   }
-  .demo-tabs button {
-    border-top:0;
-    border-left:2px solid transparent
-  }
   .demo-tabs button[aria-selected=true] {
-    border-left-color:var(--accent)
+    box-shadow:inset 2px 0 0 var(--accent)
   }
 }
 @media(max-width:650px) {
