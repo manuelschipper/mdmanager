@@ -74,8 +74,10 @@ demo = f'''<section class="demo" aria-label="Demo">
   const video = panel.querySelector('video');
   const av1 = video.canPlayType('video/webm; codecs="av01.0.04M.08"') !== '';
   // The demo plays through its scenes until the visitor picks one, which then loops.
-  // Reduced motion keeps the first scene looping without a progress line.
-  let auto = !matchMedia('(prefers-reduced-motion: reduce)').matches;
+  // Reduced motion, at load or turned on later, keeps the current scene looping without a
+  // progress line.
+  const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  let auto = !reduceMotion.matches;
   video.loop = !auto;
   function show() {{
     const tab = tabs.find(candidate => candidate.getAttribute('aria-selected') === 'true');
@@ -90,18 +92,26 @@ demo = f'''<section class="demo" aria-label="Demo">
     video.currentTime = at;
     video.play().catch(() => {{}});
   }}
+  // The tablist has one Tab stop: the tab with tabindex 0.
+  function rove(tab) {{
+    for (const candidate of tabs) candidate.tabIndex = candidate === tab ? 0 : -1;
+  }}
   function select(tab) {{
     for (const candidate of tabs) {{
       candidate.setAttribute('aria-selected', candidate === tab);
-      candidate.tabIndex = candidate === tab ? 0 : -1;
       candidate.style.removeProperty('--progress');
     }}
+    rove(tab);
     panel.setAttribute('aria-labelledby', tab.id);
     show();
   }}
-  function takeOver(tab) {{
+  function stop() {{
     auto = false;
     video.loop = true;
+    for (const candidate of tabs) candidate.style.removeProperty('--progress');
+  }}
+  function takeOver(tab) {{
+    stop();
     select(tab);
   }}
   function progress() {{
@@ -113,8 +123,18 @@ demo = f'''<section class="demo" aria-label="Demo">
   video.addEventListener('ended', () => {{
     if (!auto) return;
     const index = tabs.findIndex(candidate => candidate.getAttribute('aria-selected') === 'true');
-    // Selecting without focus() leaves keyboard focus where the visitor put it.
+    // Selecting without focus() leaves keyboard focus where the visitor put it, and a
+    // focused tab keeps the Tab stop so the next Tab leaves the tablist.
     select(tabs[(index + 1) % tabs.length]);
+    if (tabs.includes(document.activeElement)) rove(document.activeElement);
+  }});
+  // Once focus leaves the tablist, the Tab stop returns to the selected tab.
+  document.querySelector('.demo [role=tablist]').addEventListener('focusout', event => {{
+    if (tabs.includes(event.relatedTarget)) return;
+    rove(tabs.find(candidate => candidate.getAttribute('aria-selected') === 'true'));
+  }});
+  reduceMotion.addEventListener('change', () => {{
+    if (reduceMotion.matches) stop();
   }});
   tabs.forEach((tab, index) => {{
     tab.addEventListener('click', () => takeOver(tab));
