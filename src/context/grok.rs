@@ -684,11 +684,49 @@ fn grok_known_sections(directory: &Path, global: Option<&GlobalConfig>) -> Vec<(
     sections
 }
 
+/// The Grok duplicate warning for a Global Grok rule target: while `[compat.claude] agents` is
+/// on, Grok also loads the Claude Global file `~/.claude/CLAUDE.md`, so Grok gets both Global
+/// compositions. Names the fix; mdmanager never edits Grok's config. `None` unless the active
+/// Profile deploys a Grok rule target and Grok reads `~/.claude/CLAUDE.md`.
+pub(crate) fn grok_claude_global_warning(paths: &Paths, global: &GlobalConfig) -> Option<String> {
+    let profile = crate::deploy::active_profile(global).ok().flatten()?;
+    let (target, path) = global
+        .profile_target_names(&profile)
+        .ok()?
+        .filter_map(|id| Some((id, global.target_path(id).ok()?)))
+        .find(|(_, path)| crate::config::is_grok_rule(path, paths))?;
+    let claude = paths.home.join(".claude/CLAUDE.md");
+    let settings = grok_settings(paths);
+    if !regular_file(&claude)
+        || settings
+            .disabled_reason(GrokCompatCell::ClaudeAgents)
+            .is_some()
+    {
+        return None;
+    }
+    Some(format!(
+        "Grok loads ~/.claude/CLAUDE.md beside Global target {target} ({}); set [compat.claude] agents = false in {} or GROK_CLAUDE_AGENTS_ENABLED=0 so Grok reads only its own Global instructions",
+        grok_home_display(&path, paths),
+        grok_home_display(&settings.home.join("config.toml"), paths),
+    ))
+}
+
 /// Warnings for instructions that reach Grok twice, one per group of loaded files: files with
 /// identical prompt text, files that contain the same Personal or Project Sections, or files
-/// that share paragraphs. Rule frontmatter, which Grok drops, is not compared. Two paths to one
-/// file load once and are not duplicates.
-pub(super) fn grok_duplicate_warnings(audit: &Audit, global: Option<&GlobalConfig>) -> Vec<String> {
+/// that share paragraphs, then the Global Grok target's `[compat.claude] agents` fix. Rule
+/// frontmatter, which Grok drops, is not compared. Two paths to one file load once and are not
+/// duplicates.
+pub(super) fn grok_duplicate_warnings(
+    audit: &Audit,
+    paths: &Paths,
+    global: Option<&GlobalConfig>,
+) -> Vec<String> {
+    let mut warnings = grok_loaded_duplicate_warnings(audit, global);
+    warnings.extend(global.and_then(|global| grok_claude_global_warning(paths, global)));
+    warnings
+}
+
+fn grok_loaded_duplicate_warnings(audit: &Audit, global: Option<&GlobalConfig>) -> Vec<String> {
     let loaded = audit
         .sources
         .iter()

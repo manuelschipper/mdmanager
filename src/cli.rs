@@ -32,10 +32,10 @@ enum Command {
     },
     /// Create the Personal Section library and selected Global targets without deploying.
     #[command(
-        long_about = "Create the Personal Section library and selected Global targets without deploying.\n\nAvailable Global targets: claude, codex, cursor, pi. Pass none to create only the Personal Section library. cursor writes the always-applied rule ~/.cursor/rules/mdmanager.mdc, which the Cursor editor loads for projects below HOME."
+        long_about = "Create the Personal Section library and selected Global targets without deploying.\n\nAvailable Global targets: claude, codex, cursor, grok, pi. Pass none to create only the Personal Section library. cursor writes the always-applied rule ~/.cursor/rules/mdmanager.mdc, which the Cursor editor loads for projects below HOME. grok writes the user rule ~/.grok/rules/mdmanager.md, which Grok loads in every folder."
     )]
     Init {
-        /// Global targets to configure: claude, codex, cursor, pi.
+        /// Global targets to configure: claude, codex, cursor, grok, pi.
         #[arg(value_name = "GLOBAL_TARGET")]
         targets: Vec<String>,
     },
@@ -904,6 +904,9 @@ fn status(global: &GlobalConfig) -> Result<ExitCode, String> {
             view.status.label(),
             view.path.display()
         );
+    }
+    if let Some(warning) = crate::context::grok::grok_claude_global_warning(&global.paths, global) {
+        println!("Warning: {warning}");
     }
     if views
         .iter()

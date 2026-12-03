@@ -71,11 +71,14 @@ commands, output styles, tools, and conversations are otherwise outside its scop
   stops Claude reading `AGENTS.md`; see [Claude](claude-code.md#agentsmd).
 - **Global Instructions** are personal machine configuration. `[targets.*]` is the shared catalog.
   Profiles compose Personal Sections into the catalog Targets they name. Cursor's Global target is
-  the rule `~/.cursor/rules/mdmanager.mdc`; see [Cursor](cursor.md#managed-files).
+  the rule `~/.cursor/rules/mdmanager.mdc`; see [Cursor](cursor.md#managed-files). Grok's is the
+  rule `~/.grok/rules/mdmanager.md`; see [Grok](grok.md#managed-files) for keeping Grok from also
+  loading `~/.claude/CLAUDE.md`. Claude's is `~/.claude/CLAUDE.md`; Claude has no user-level
+  `AGENTS.md`.
 
 Project and Local Instructions require a Git worktree. Global and Local compositions resolve
 Personal Sections through `~/.mdmanager/mdmanager.toml`; **mdmanager init [GLOBAL_TARGET...]**
-creates the library and exactly the requested Claude, Codex, Cursor, or Pi targets without deploying them.
+creates the library and exactly the requested Claude, Codex, Cursor, Grok, or Pi targets without deploying them.
 With no targets it creates only the library.
 
 ## Symlink aliases

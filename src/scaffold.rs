@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::config::{GlobalConfig, Paths, atomic_create};
+use crate::context::grok::grok_home;
 use crate::context::{claude_config_dir, pi_agent_dir};
 use crate::section::validate_relative_path;
 
@@ -41,9 +42,16 @@ pub(crate) fn manifest(paths: &Paths, targets: &[String]) -> Result<String, Stri
                 "mdmanager.mdc",
                 "Global Cursor",
             ),
+            // Grok loads every top-level rule in `$GROK_HOME/rules` in every folder.
+            "grok" => (
+                grok_home(paths).join("rules"),
+                "GROK_HOME",
+                "mdmanager.md",
+                "Global Grok",
+            ),
             _ => {
                 return Err(format!(
-                    "unknown Global target {id}; expected claude, codex, cursor, or pi"
+                    "unknown Global target {id}; expected claude, codex, cursor, grok, or pi"
                 ));
             }
         };

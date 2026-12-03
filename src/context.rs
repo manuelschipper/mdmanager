@@ -215,7 +215,7 @@ impl Audit {
             annotate_managed(&mut audit, global);
         }
         if runtime == ContextRuntime::Grok {
-            let warnings = grok::grok_duplicate_warnings(&audit, global);
+            let warnings = grok::grok_duplicate_warnings(&audit, paths, global);
             audit.warnings.extend(warnings);
         }
         audit

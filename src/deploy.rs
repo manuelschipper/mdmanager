@@ -727,10 +727,11 @@ claude = ["common"]
         apply(&global, "default", None, false, true).unwrap();
         let source = fs::read_to_string(&paths.config)
             .unwrap()
-            .replace("~/.claude/CLAUDE.md", "~/.claude/AGENTS.md");
+            .replace("~/.claude/CLAUDE.md", "~/.config/claude/CLAUDE.md");
         fs::write(&paths.config, source).unwrap();
         let changed = GlobalConfig::load(&paths).unwrap();
         let target = changed.target_path("claude").unwrap();
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
         fs::write(&target, changed.render("default", "claude").unwrap()).unwrap();
         assert_eq!(
             inspect(&changed, "default").unwrap()[0].status,

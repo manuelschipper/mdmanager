@@ -94,7 +94,8 @@ Global catalog or Project Sections from the repository, or that share a paragrap
 text Grok sends, so rule frontmatter does not count. Two common causes:
 
 - The Claude Global target `~/.claude/CLAUDE.md` loads alongside a Grok home file that carries the
-  same Sections. Turn off `[compat.claude] agents`, or keep Grok from getting a second copy.
+  same Sections. Turn off `[compat.claude] agents`, or keep Grok from getting a second copy. A
+  Global `grok` target gets its own warning that names the fix; see [Managed files](#managed-files).
 - A project's root `AGENTS.md` and root `CLAUDE.md` both load. Keep only Claude-specific Sections
   in `CLAUDE.md`, plus an `@AGENTS.md` line. Grok sends that line as plain text and loads
   `AGENTS.md` once.
@@ -170,9 +171,24 @@ Cursor's matcher and field checks. When in doubt, compare with `grok inspect`.
 
 ## Managed files
 
-- mdmanager has no Grok Global target. While `compat.claude.agents` is on, Grok reads the Claude
-  Global target `~/.claude/CLAUDE.md`. It reads neither `~/.codex/AGENTS.md` nor the Cursor rule
-  `~/.cursor/rules/mdmanager.mdc`.
+- The Global target `grok`, created by `mdmanager init grok`, is the user rule
+  `$GROK_HOME/rules/mdmanager.md` (default `~/.grok/rules/mdmanager.md`). Grok loads it in every
+  folder, trusted or not, and no other runtime reads it. It renders plain Markdown, since Grok
+  ignores rule frontmatter. Any `.md` file directly in `~/.grok/rules` or `$GROK_HOME/rules` can be
+  a Global target.
+- While `[compat.claude] agents` is on, Grok also reads the Claude Global target
+  `~/.claude/CLAUDE.md`, so it gets both Global compositions. With a `grok` target in the active
+  Profile, Context and `mdmanager status` warn and name the fix. Give Grok only its own target:
+
+  ```toml
+  # ~/.grok/config.toml
+  [compat.claude]
+  agents = false
+  ```
+
+  or export `GROK_CLAUDE_AGENTS_ENABLED=0`. The cell also turns off every project's
+  `.claude/CLAUDE.md` and `.claude/CLAUDE.local.md`, but not a root `CLAUDE.md`.
+- Grok reads neither `~/.codex/AGENTS.md` nor the Cursor rule `~/.cursor/rules/mdmanager.mdc`.
 - Grok loads both Project Instruction files, root `AGENTS.md` and root `CLAUDE.md`.
 - The Local file `CLAUDE.local.md` reaches Grok as well as Claude. Grok has nothing like
   `AGENTS.override.md`.

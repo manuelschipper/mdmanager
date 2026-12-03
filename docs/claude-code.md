@@ -7,7 +7,10 @@ Claude works in their subtree.
 
 ## AGENTS.md
 
-Claude Code 2.1.277 and later read `AGENTS.md` and `.claude/AGENTS.md` directly. By default Claude
+Claude Code 2.1.277 and later read `AGENTS.md` and `.claude/AGENTS.md` directly, as project files
+in the launch directory and above it. Claude has no user-level `AGENTS.md`: `~/.claude/AGENTS.md`
+loads only as an ancestor `.claude/AGENTS.md` for launches under home, where it adds to
+`~/.claude/CLAUDE.md` rather than replacing it, so mdmanager refuses it as a Global target. By default Claude
 reads them only when no unexcluded `CLAUDE.md`, `.claude/CLAUDE.md`, or `CLAUDE.local.md` exists in
 the launch directory or above it; the user and managed `CLAUDE.md` and `.claude/rules/` do not count. Any one of
 those files turns off every `AGENTS.md`: `mdmanager context` shows the launch-path files as

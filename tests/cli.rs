@@ -68,6 +68,7 @@ fn mdmanager(home: &Path, arguments: &[&str]) -> Output {
         .env("HOME", home)
         .env_remove("CODEX_HOME")
         .env_remove("GROK_HOME")
+        .env_remove("GROK_CLAUDE_AGENTS_ENABLED")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("PI_CODING_AGENT_DIR")
         .output()
@@ -96,6 +97,7 @@ fn mdmanager_in(home: &Path, directory: &Path, arguments: &[&str]) -> Output {
         .env("HOME", home)
         .env_remove("CODEX_HOME")
         .env_remove("GROK_HOME")
+        .env_remove("GROK_CLAUDE_AGENTS_ENABLED")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("PI_CODING_AGENT_DIR")
         .current_dir(directory)
@@ -315,6 +317,77 @@ fn cursor_global_rule_deploys_and_loads_at_startup() {
 }
 
 #[test]
+fn grok_global_rule_deploys_and_names_the_claude_compat_fix() {
+    let temp = TempDir::new().unwrap();
+    let home = fs::canonicalize(temp.path()).unwrap();
+    assert!(
+        mdmanager(&home, &["init", "claude", "grok"])
+            .status
+            .success()
+    );
+    fs::write(
+        home.join(".mdmanager/sections/common.md"),
+        "### Common\n\nShared rule.\n",
+    )
+    .unwrap();
+    assert!(
+        mdmanager(&home, &["apply", "default", "--yes"])
+            .status
+            .success()
+    );
+    let rule = home.join(".grok/rules/mdmanager.md");
+    assert_eq!(
+        fs::read_to_string(&rule).unwrap(),
+        "# Global Grok\n\n### Common\n\nShared rule.\n"
+    );
+
+    // While Grok also reads the Claude Global file, Context and status name the compat fix.
+    let repository = home.join("repo");
+    fs::create_dir_all(&repository).unwrap();
+    for compat_claude_agents in [true, false] {
+        if !compat_claude_agents {
+            fs::write(
+                home.join(".grok/config.toml"),
+                "[compat.claude]\nagents = false\n",
+            )
+            .unwrap();
+        }
+        let output = mdmanager_in(
+            &home,
+            &repository,
+            &["context", "--runtime", "grok", "--json"],
+        );
+        assert!(output.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let source = json["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|source| source["path"] == rule.to_str().unwrap())
+            .unwrap();
+        assert_eq!(source["status"], "at startup");
+        assert_eq!(source["managed"]["target"], "grok");
+        let summary = json["summary"].as_str().unwrap();
+        assert_eq!(
+            summary.contains("GROK_CLAUDE_AGENTS_ENABLED=0"),
+            compat_claude_agents,
+            "{summary}"
+        );
+
+        let status = mdmanager(&home, &["status"]);
+        assert!(status.status.success());
+        assert_eq!(
+            String::from_utf8(status.stdout)
+                .unwrap()
+                .lines()
+                .any(|line| line.starts_with("Warning:")
+                    && line.contains("[compat.claude] agents = false")),
+            compat_claude_agents
+        );
+    }
+}
+
+#[test]
 fn grok_context_lists_project_files_before_home_files_hooks_last_and_refuses_cursor_agent() {
     let temp = TempDir::new().unwrap();
     let home = fs::canonicalize(temp.path()).unwrap();
@@ -449,7 +522,7 @@ fn help_exposes_commands_targets_and_navigation_keys() {
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("Usage: mdmanager init [GLOBAL_TARGET]..."));
-    assert!(help.contains("claude, codex, cursor, pi"));
+    assert!(help.contains("claude, codex, cursor, grok, pi"));
 
     let output = Command::new(env!("CARGO_BIN_EXE_mdmanager"))
         .args(["tui", "--help"])

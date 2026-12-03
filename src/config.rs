@@ -306,6 +306,16 @@ pub(crate) fn is_cursor_rule(path: &Path) -> bool {
             .any(|pair| pair[0].as_os_str() == ".cursor" && pair[1].as_os_str() == "rules")
 }
 
+/// A Grok rule Target: a `.md` file directly inside `~/.grok/rules` or `$GROK_HOME/rules`. Grok
+/// loads every top-level rule there in every folder, trusted or not, and no other runtime reads it.
+pub(crate) fn is_grok_rule(path: &Path, paths: &Paths) -> bool {
+    path.extension().is_some_and(|extension| extension == "md")
+        && path.parent().is_some_and(|parent| {
+            parent == paths.home.join(".grok/rules")
+                || parent == crate::context::grok::grok_home(paths).join("rules")
+        })
+}
+
 fn validate_manifest(manifest: &Manifest, paths: &Paths) -> Result<(), String> {
     if manifest.sections.is_empty() {
         return Err("manifest must define at least one section".into());
@@ -337,9 +347,15 @@ fn validate_manifest(manifest: &Manifest, paths: &Paths) -> Result<(), String> {
             output.file_name().and_then(|name| name.to_str()),
             Some("AGENTS.md" | "CLAUDE.md")
         ) && !is_cursor_rule(&output)
+            && !is_grok_rule(&output, paths)
         {
             return Err(format!(
-                "target {id} path must end with AGENTS.md or CLAUDE.md, or be a .mdc file under .cursor/rules"
+                "target {id} path must end with AGENTS.md or CLAUDE.md, or be a .mdc file under .cursor/rules or a .md file directly in ~/.grok/rules"
+            ));
+        }
+        if output == paths.home.join(".claude/AGENTS.md") {
+            return Err(format!(
+                "target {id} path ~/.claude/AGENTS.md is not a Claude Global file: Claude reads it only as an ancestor project .claude/AGENTS.md for launches under HOME, beside ~/.claude/CLAUDE.md, and Grok loads both; use ~/.claude/CLAUDE.md"
             ));
         }
         if !output_paths.insert(output) {
@@ -917,15 +933,35 @@ path = "sections/local.md"
 
     #[test]
     fn rejects_targets_outside_the_supported_file_families() {
-        for path in ["~/.claude/rules/shared.md", "~/.cursor/shared.mdc"] {
+        for path in [
+            "~/.claude/rules/shared.md",
+            "~/.cursor/shared.mdc",
+            "~/.grok/rules/nested/shared.md",
+            "~/.grok/shared.md",
+        ] {
             let source = VALID.replace("~/.claude/CLAUDE.md", path);
             let (_temp, global) = global(&source, &[("sections/common.md", "text")]);
             assert!(
                 global
                     .unwrap_err()
-                    .contains("must end with AGENTS.md or CLAUDE.md")
+                    .contains("must end with AGENTS.md or CLAUDE.md"),
+                "{path}"
             );
         }
+        // Claude has no user-level AGENTS.md; it would load as a project file beside CLAUDE.md.
+        let source = VALID.replace("~/.claude/CLAUDE.md", "~/.claude/AGENTS.md");
+        let (_temp, global) = global(&source, &[("sections/common.md", "text")]);
+        assert!(global.unwrap_err().contains("use ~/.claude/CLAUDE.md"));
+    }
+
+    #[test]
+    fn grok_rule_target_renders_plain_markdown() {
+        let source = VALID.replace("~/.claude/CLAUDE.md", "~/.grok/rules/mdmanager.md");
+        let (_temp, global) = global(&source, &[("sections/common.md", "Text\n")]);
+        assert_eq!(
+            global.unwrap().render("default", "claude").unwrap(),
+            "# Global Claude\n\nText\n"
+        );
     }
 
     #[test]

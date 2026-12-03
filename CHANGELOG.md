@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **Grok Global target** — `mdmanager init grok` configures the Global target `grok`, the user
+  rule `~/.grok/rules/mdmanager.md` (under `$GROK_HOME` when set), with its own Section list per
+  Profile. Grok loads every top-level rule there in every folder, trusted or not, and no other
+  runtime reads it, so Grok gets its Global instructions without borrowing Claude's. Any `.md`
+  file directly in `~/.grok/rules` or `$GROK_HOME/rules` is now a valid Global target path; it
+  renders plain Markdown, since Grok ignores rule frontmatter.
+- **Grok Claude-compat warning** — while the active Profile deploys a Grok rule target and Grok
+  still loads `~/.claude/CLAUDE.md` (`[compat.claude] agents` on), `mdmanager context --runtime
+  grok`, the TUI's Grok Context page and `mdmanager status` warn that Grok gets both Global
+  compositions and name the fix: `[compat.claude] agents = false` in `~/.grok/config.toml` or
+  `GROK_CLAUDE_AGENTS_ENABLED=0`. mdmanager never edits Grok's configuration.
+- **`~/.claude/AGENTS.md` is refused as a Global target** — Claude has no user-level `AGENTS.md`:
+  it reads that file only as an ancestor project `.claude/AGENTS.md` for launches under home,
+  beside `~/.claude/CLAUDE.md`, and Grok loads both. Loading a manifest with that target path now
+  fails with the reason; use `~/.claude/CLAUDE.md`.
+
 - **Grok hook sources in Context** — `mdmanager context --runtime grok`, its JSON (`hooks`) and the
   TUI's Grok Context page list the hook files Grok Build runs in the launch directory, in Grok's
   order: `config.toml`, `$GROK_HOME/hooks/*.json`, Claude's `settings*.json`, Cursor's
