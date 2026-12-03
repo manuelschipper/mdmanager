@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Claude double load of a symlinked user CLAUDE.md** — when `~/.claude/CLAUDE.md` is a symlink
+  to an `AGENTS.md` that Claude also loads as a project file, such as `~/.claude/AGENTS.md` for a
+  launch under home, `mdmanager context --runtime claude` now lists both files at startup and warns
+  that Claude loads the same text twice. It previously reported one source. An `@AGENTS.md` import
+  in the user `CLAUDE.md` still loads once.
+- **Local CLAUDE.local.md guidance names Grok** — the TUI's missing `CLAUDE.local.md` page, the
+  `mdmanager local apply` plan for the `claude` composition and the setup guide now say that Grok
+  loads `CLAUDE.local.md` too unless a `.gitignore` rule ignores it, since Grok does not honour the
+  `.git/info/exclude` rule mdmanager writes.
 - **Grok Global target** — `mdmanager init grok` configures the Global target `grok`, the user
   rule `~/.grok/rules/mdmanager.md` (under `$GROK_HOME` when set), with its own Section list per
   Profile. Grok loads every top-level rule there in every folder, trusted or not, and no other

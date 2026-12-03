@@ -17,7 +17,9 @@ those files turns off every `AGENTS.md`: `mdmanager context` shows the launch-pa
 `not selected` and omits subfolder files. Otherwise a subfolder `AGENTS.md` loads on demand unless
 that subfolder has its own unexcluded `CLAUDE` file. An `AGENTS.md` that a startup `CLAUDE.md` imports or
 symlinks to loads once, through that file; a subfolder `CLAUDE.md` that imports it does not stop it
-loading at startup. Claude never reads `AGENTS.override.md`,
+loading at startup. The exception is a user `CLAUDE.md` symlinked to an `AGENTS.md` that also loads as
+a project file, such as `~/.claude/AGENTS.md` for a launch under home: Claude loads that text twice,
+and `mdmanager context` lists both files and warns. Claude never reads `AGENTS.override.md`,
 `AGENTS.local.md`, or anything under `.agents/`.
 
 The **Project instructions** setting changes this: `claude-md-and-agents-md` loads both,

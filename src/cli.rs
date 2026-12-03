@@ -644,7 +644,7 @@ fn local_command(paths: &Paths, command: LocalCommand) -> Result<ExitCode, Strin
                         "AGENTS.override.md replaces AGENTS.md for Pi and Codex."
                     }
                     local::ManagedTarget::Claude => {
-                        "CLAUDE.local.md adds instructions after CLAUDE.md for Claude."
+                        "CLAUDE.local.md adds instructions after CLAUDE.md for Claude. Grok loads it too unless a .gitignore rule ignores it: Grok does not honour .git/info/exclude."
                     }
                 }
             );

@@ -924,7 +924,7 @@ fn missing_local_text(target: local::ManagedTarget) -> String {
             "When created, it becomes the selected project instruction file for Pi and Codex instead of AGENTS.md."
         }
         local::ManagedTarget::Claude => {
-            "When created, Claude loads it after CLAUDE.md as additive project instructions."
+            "When created, Claude loads it after CLAUDE.md as additive project instructions. Grok loads it too unless a .gitignore rule ignores it: Grok does not honour the .git/info/exclude rule that keeps it out of Git."
         }
     };
     format!(
@@ -2743,7 +2743,10 @@ mod tests {
                 local::ManagedTarget::Agents,
                 &[ContextRuntime::Pi, ContextRuntime::Codex][..],
             ),
-            (local::ManagedTarget::Claude, &[ContextRuntime::Claude][..]),
+            (
+                local::ManagedTarget::Claude,
+                &[ContextRuntime::Claude, ContextRuntime::Grok][..],
+            ),
         ] {
             app.home_index = app
                 .home_items()
@@ -2761,6 +2764,7 @@ mod tests {
                 ContextRuntime::Pi,
                 ContextRuntime::Codex,
                 ContextRuntime::Claude,
+                ContextRuntime::Grok,
             ] {
                 assert_eq!(text.contains(runtime.label()), runtimes.contains(&runtime));
             }

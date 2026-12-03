@@ -72,7 +72,9 @@ commands, output styles, tools, and conversations are otherwise outside its scop
   writing either one. This is independent of Project management and works across linked worktrees.
   `AGENTS.override.md` replaces—and therefore shadows—the regular `AGENTS.md` candidate for Pi and
   Codex. `CLAUDE.local.md` adds instructions after `CLAUDE.md` for Claude, but by default it also
-  stops Claude reading `AGENTS.md`; see [Claude](claude-code.md#agentsmd).
+  stops Claude reading `AGENTS.md`; see [Claude](claude-code.md#agentsmd). Grok loads
+  `CLAUDE.local.md` too unless a `.gitignore` rule ignores it, because Grok does not honour
+  `.git/info/exclude`; a Local Claude composition is also a Local Grok composition.
 - **Global Instructions** are personal machine configuration. `[targets.*]` is the shared catalog.
   Profiles compose Personal Sections into the catalog Targets they name. Cursor's Global target is
   the rule `~/.cursor/rules/mdmanager.mdc`; see [Cursor](cursor.md#managed-files). Grok's is the
