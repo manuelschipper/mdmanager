@@ -229,7 +229,8 @@ impl InspectionInput<'_> {
                         id: id.into(),
                         path,
                     });
-                } else {
+                } else if id == "agents" {
+                    // AGENTS.md is the default Project file; CLAUDE.md is listed only once it exists.
                     items.push(HomeItem::ProjectMissing(id.into()));
                 }
             }
@@ -331,7 +332,13 @@ fn observe_managed_workspace(
                     "Project · {}",
                     project::target_filename(id).expect("validated Project target")
                 ),
-                status: inspected.status.label().into(),
+                status: match project
+                    .claude_repeats_agents_problem()
+                    .filter(|_| id == "claude")
+                {
+                    Some(problem) => format!("{} · {problem}", inspected.status.label()),
+                    None => inspected.status.label().into(),
+                },
                 target: inspected.path,
                 rendered: inspected.expected.into(),
                 difference: inspected.difference.map(Arc::from),

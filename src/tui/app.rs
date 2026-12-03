@@ -906,7 +906,7 @@ impl App {
 
 fn missing_project_text(id: &str) -> String {
     format!(
-        "{} does not exist in this project.\n\nThe TUI does not edit instructions. Ask your coding agent to run 'mdmanager docs start', inspect the repository, and create or adopt the appropriate project instructions.",
+        "{} does not exist in this project.\n\nAGENTS.md is the default Project file: Codex, Pi, Cursor and Grok read it, and Claude reads it when no CLAUDE.md is on the launch path. A Project CLAUDE.md is needed only for Claude-only instructions, and then imports AGENTS.md.\n\nThe TUI does not edit instructions. Ask your coding agent to run 'mdmanager docs start', inspect the repository, and create or adopt the appropriate project instructions.",
         project::target_filename(id).expect("validated Project target")
     )
 }

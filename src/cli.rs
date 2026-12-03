@@ -96,7 +96,8 @@ enum Command {
 enum ProjectCommand {
     /// Create a managed root instruction file from authored Markdown.
     Create {
-        /// Project target: agents or claude.
+        /// Project target: agents (AGENTS.md, the default) or claude (CLAUDE.md).
+        #[arg(default_value = "agents")]
         target: String,
         /// Markdown file used for the initial project Section.
         #[arg(long, value_name = "FILE")]
@@ -107,7 +108,8 @@ enum ProjectCommand {
     },
     /// Adopt an existing root AGENTS.md or CLAUDE.md byte-for-byte.
     Adopt {
-        /// Project target: agents or claude.
+        /// Project target: agents (AGENTS.md, the default) or claude (CLAUDE.md).
+        #[arg(default_value = "agents")]
         target: String,
         /// Proceed without an interactive confirmation.
         #[arg(long, short = 'y')]
@@ -647,7 +649,7 @@ fn local_command(paths: &Paths, command: LocalCommand) -> Result<ExitCode, Strin
                 }
             );
             if target == local::ManagedTarget::Claude {
-                warn_displaced_agents_md(&view.path, &view.rendered, paths, None);
+                warn_displaced_agents_md(&view.path, &view.rendered, paths);
             }
             if !confirm_or_require_yes("Apply these managed local instructions?", yes)? {
                 println!("Cancelled.");
@@ -660,18 +662,8 @@ fn local_command(paths: &Paths, command: LocalCommand) -> Result<ExitCode, Strin
     }
 }
 
-fn warn_displaced_agents_md(
-    claude_path: &std::path::Path,
-    content: &str,
-    paths: &Paths,
-    managed_agents_covered: Option<bool>,
-) {
-    for agents in crate::context::agents_md_displaced_by_claude(
-        claude_path,
-        content,
-        paths,
-        managed_agents_covered,
-    ) {
+fn warn_displaced_agents_md(claude_path: &std::path::Path, content: &str, paths: &Paths) {
+    for agents in crate::context::agents_md_displaced_by_claude(claude_path, content, paths) {
         println!(
             "Warning: Claude will not read {} after this apply. By default Claude reads AGENTS.md only when no unexcluded CLAUDE.md, .claude/CLAUDE.md or CLAUDE.local.md is on the launch path; add an @AGENTS.md import in the Claude file, or set Project instructions to claude-md-and-agents-md in /config to keep both.",
             agents.display()
@@ -765,20 +757,14 @@ fn project_command(paths: &Paths, command: ProjectCommand) -> Result<ExitCode, S
                     changed = true;
                     println!("{}", view.diff);
                     if target == "claude" {
-                        let claude = workspace.composition("claude")?;
-                        let managed_agents_covered = workspace
-                            .manifest
-                            .targets
-                            .get("agents")
-                            .map(|agents| agents.sections.iter().all(|id| claude.contains(id)));
-                        warn_displaced_agents_md(
-                            &view.path,
-                            &view.expected,
-                            paths,
-                            managed_agents_covered,
-                        );
+                        warn_displaced_agents_md(&view.path, &view.expected, paths);
                     }
                 }
+            }
+            if views.iter().any(|view| view.id == "claude")
+                && let Some(problem) = workspace.claude_repeats_agents_problem()
+            {
+                println!("Warning: {problem}");
             }
             if !changed {
                 println!("All project targets are current.");
@@ -817,9 +803,14 @@ fn project_command(paths: &Paths, command: ProjectCommand) -> Result<ExitCode, S
                     view.path.display()
                 );
             }
-            if views
-                .iter()
-                .all(|view| view.status == project::ProjectTargetStatus::Current)
+            let problem = workspace.claude_repeats_agents_problem();
+            if let Some(problem) = &problem {
+                println!("Problem: {problem}");
+            }
+            if problem.is_none()
+                && views
+                    .iter()
+                    .all(|view| view.status == project::ProjectTargetStatus::Current)
             {
                 Ok(ExitCode::SUCCESS)
             } else {

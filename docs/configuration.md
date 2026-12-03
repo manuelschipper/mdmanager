@@ -171,13 +171,20 @@ path = "sections/claude-code.md"
 sections = ["common"]
 
 [targets.claude]
-sections = ["common", "claude"]
+sections = ["claude"]
 ```
+
+`AGENTS.md` is the default Project target; declare `claude` only for Claude-only instructions or a
+repository that already has a `CLAUDE.md`. Beside an `agents` target, `CLAUDE.md` renders as an
+`@AGENTS.md` line followed by the `claude` Sections, and its list may be empty for an import-only
+file. Claude loads `AGENTS.md` once through the import; Grok does not expand imports and loads both
+files, so a Section listed in both targets would reach it twice. `project check` reports such a
+repeated Section, names the fix, and exits non-zero; mdmanager never rewrites the manifest.
 
 Project Section paths are relative to `.mdmanager/` and must resolve inside it, so a clone renders
 the same bytes; symlinks leading outside, including a symlinked `sections/` directory, are
 rejected. The `agents` and `claude` targets map to root `AGENTS.md` and `CLAUDE.md`. Lists are
-non-empty and duplicate-free. One Section is preserved byte-for-byte; multiple Sections are joined
+duplicate-free and non-empty, except the import-only `claude` list. One Section is preserved byte-for-byte; multiple Sections are joined
 with one blank line. Symlinked targets are rejected.
 
 ## Local Instructions

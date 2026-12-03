@@ -13,6 +13,18 @@
   grok`, the TUI's Grok Context page and `mdmanager status` warn that Grok gets both Global
   compositions and name the fix: `[compat.claude] agents = false` in `~/.grok/config.toml` or
   `GROK_CLAUDE_AGENTS_ENABLED=0`. mdmanager never edits Grok's configuration.
+- **Project CLAUDE.md imports AGENTS.md** — when a Project declares both targets, the rendered
+  root `CLAUDE.md` is an `@AGENTS.md` line followed by only the `claude` target's Sections, and
+  that list may be empty for an import-only file. Claude loads `AGENTS.md` once through the import,
+  and Grok, which loads both files without expanding imports, no longer gets shared Sections twice.
+  Existing `CLAUDE.md` files go out of sync until applied. `project check` reports a `claude`
+  target that repeats `agents` Sections, names the fix and exits non-zero; `project apply` and the
+  TUI's managed `CLAUDE.md` page show the same problem. The manifest is never rewritten. Adopting
+  `CLAUDE.md` beside a managed `agents` target requires it to start with `@AGENTS.md`. Project
+  apply's displaced-`AGENTS.md` warning now relies on that import.
+- **AGENTS.md is the default Project target** — `mdmanager project create` and `project adopt`
+  default to `agents`, and the TUI no longer lists a missing root `CLAUDE.md` as an expected file.
+  A Project `CLAUDE.md` is written only when asked for or already present.
 - **`~/.claude/AGENTS.md` is refused as a Global target** — Claude has no user-level `AGENTS.md`:
   it reads that file only as an ancestor project `.claude/AGENTS.md` for launches under home,
   beside `~/.claude/CLAUDE.md`, and Grok loads both. Loading a manifest with that target path now

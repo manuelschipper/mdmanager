@@ -1298,10 +1298,10 @@ fn project_create_authors_management_then_applies_the_root_file() {
     let created = mdmanager_in(
         home.path(),
         repository.path(),
+        // The target defaults to agents.
         &[
             "project",
             "create",
-            "agents",
             "--from",
             draft.to_str().unwrap(),
             "--yes",
@@ -1340,90 +1340,64 @@ fn project_create_authors_management_then_applies_the_root_file() {
     let agents = repository.path().canonicalize().unwrap().join("AGENTS.md");
     let manifest_path = repository.path().join(".mdmanager/project.toml");
     let manifest = fs::read_to_string(&manifest_path).unwrap();
-    fs::create_dir(repository.path().join("docs")).unwrap();
-    fs::write(repository.path().join("docs/shared.md"), "@../AGENTS.md\n").unwrap();
-    for (exists, agents_sections, claude_sections, content, warns) in [
-        (false, "[\"agents\"]", "[\"claude\"]", "# Claude\n", true),
-        (false, "[\"agents\"]", "[\"claude\"]", "@AGENTS.md\n", false),
-        (
-            false,
-            "[\"agents\"]",
-            "[\"claude\"]",
-            "@docs/shared.md\n",
-            false,
-        ),
-        (
-            false,
-            "[\"agents\"]",
-            "[\"claude\", \"agents\"]",
-            "# Claude\n",
-            false,
-        ),
-        (
-            false,
-            "[\"agents\", \"claude\"]",
-            "[\"claude\"]",
-            "# Claude\n",
-            true,
-        ),
-        (
-            true,
-            "[\"agents\"]",
-            "[\"claude\", \"agents\"]",
-            "# Claude\n",
-            false,
-        ),
-        (true, "[\"agents\"]", "[\"claude\"]", "# Claude\n", true),
-        (true, "[\"agents\"]", "[\"claude\"]", "@AGENTS.md\n", false),
-    ] {
-        fs::write(
-            &manifest_path,
-            manifest
-                .replace(
-                    "sections = [\"agents\"]",
-                    &format!("sections = {agents_sections}"),
-                )
-                .replace(
-                    "sections = [\"claude\"]",
-                    &format!("sections = {claude_sections}"),
-                ),
-        )
-        .unwrap();
-        if exists && !agents.exists() {
-            assert!(
-                mdmanager_in(
-                    home.path(),
-                    repository.path(),
-                    &["project", "apply", "agents", "--yes"]
-                )
-                .status
-                .success()
-            );
-        }
-        fs::write(
-            repository.path().join(".mdmanager/sections/claude-code.md"),
-            content,
-        )
-        .unwrap();
+    let claude_section = repository.path().join(".mdmanager/sections/claude-code.md");
+    fs::write(&claude_section, "# Claude\n").unwrap();
+    let plan_warnings = |arguments: &[&str]| {
         let before = (files(home.path()), files(repository.path()));
-        let plan = mdmanager_in(home.path(), repository.path(), &["project", "apply"]);
+        let plan = mdmanager_in(home.path(), repository.path(), arguments);
         assert!(!plan.status.success());
         assert!(String::from_utf8_lossy(&plan.stderr).contains("requires --yes"));
         assert_eq!((files(home.path()), files(repository.path())), before);
-        let output = String::from_utf8(plan.stdout).unwrap();
-        let warnings = output
+        String::from_utf8(plan.stdout)
+            .unwrap()
             .lines()
             .filter(|line| line.starts_with("Warning:"))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            warnings.len(),
-            usize::from(warns),
-            "{exists}, {agents_sections}, {claude_sections}, {content}"
-        );
-        if warns {
-            assert!(warnings[0].contains(agents.to_str().unwrap()));
-        }
-    }
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+
+    // Beside the agents target, CLAUDE.md imports AGENTS.md and holds only Claude's Sections,
+    // so Claude keeps AGENTS.md even before it exists and Grok gets each Section once.
+    let rendered = mdmanager_in(
+        home.path(),
+        repository.path(),
+        &["project", "render", "claude"],
+    );
+    assert_eq!(
+        String::from_utf8(rendered.stdout).unwrap(),
+        "@AGENTS.md\n\n# Claude\n"
+    );
+    assert!(plan_warnings(&["project", "apply"]).is_empty());
+
+    // A claude target that repeats agents Sections is reported with the fix, never rewritten.
+    let repeating = manifest.replace(
+        "[targets.claude]\nsections = [\"claude\"]",
+        "[targets.claude]\nsections = [\"claude\", \"agents\"]",
+    );
+    fs::write(&manifest_path, &repeating).unwrap();
+    let check = mdmanager_in(home.path(), repository.path(), &["project", "check"]);
+    assert!(!check.status.success());
+    let check = String::from_utf8(check.stdout).unwrap();
+    assert!(
+        check
+            .lines()
+            .any(|line| line.starts_with("Problem:") && line.contains("agents")),
+        "{check}"
+    );
+    let warnings = plan_warnings(&["project", "apply", "claude"]);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("[targets.claude]"));
+    assert_eq!(fs::read_to_string(&manifest_path).unwrap(), repeating);
+
+    // An import-only CLAUDE.md is a valid composition beside the agents target.
+    fs::write(
+        &manifest_path,
+        manifest.replace(
+            "[targets.claude]\nsections = [\"claude\"]",
+            "[targets.claude]\nsections = []",
+        ),
+    )
+    .unwrap();
     let applied = mdmanager_in(
         home.path(),
         repository.path(),
@@ -1443,68 +1417,16 @@ fn project_create_authors_management_then_applies_the_root_file() {
         fs::read_to_string(&agents).unwrap(),
         "# New project instructions\n"
     );
+    assert!(
+        mdmanager_in(home.path(), repository.path(), &["project", "check"])
+            .status
+            .success()
+    );
 
-    let lowercase_agents = repository.path().join("agents.md");
-    fs::rename(&agents, &lowercase_agents).unwrap();
-    if agents.exists() {
-        for (covered, deployed, content, warns) in [
-            (true, "@AGENTS.md\n", "# Claude\n", false),
-            (false, "# Previous Claude\n", "@AGENTS.md\n", false),
-            (false, "@AGENTS.md\n", "# Claude\n", true),
-        ] {
-            fs::write(
-                &manifest_path,
-                manifest.replace(
-                    "[targets.claude]\nsections = [\"claude\"]",
-                    if covered {
-                        "[targets.claude]\nsections = [\"claude\", \"agents\"]"
-                    } else {
-                        "[targets.claude]\nsections = [\"claude\"]"
-                    },
-                ),
-            )
-            .unwrap();
-            fs::write(repository.path().join("CLAUDE.md"), deployed).unwrap();
-            fs::write(
-                repository.path().join(".mdmanager/sections/claude-code.md"),
-                content,
-            )
-            .unwrap();
-            let before = (files(home.path()), files(repository.path()));
-            let plan = mdmanager_in(
-                home.path(),
-                repository.path(),
-                &["project", "apply", "claude"],
-            );
-            assert!(!plan.status.success());
-            assert!(String::from_utf8_lossy(&plan.stderr).contains("requires --yes"));
-            assert_eq!((files(home.path()), files(repository.path())), before);
-            let output = String::from_utf8(plan.stdout).unwrap();
-            let warnings = output
-                .lines()
-                .filter(|line| line.starts_with("Warning:"))
-                .collect::<Vec<_>>();
-            assert_eq!(
-                warnings.len(),
-                usize::from(warns),
-                "{covered}, {deployed}, {content}"
-            );
-            if warns {
-                assert!(warnings[0].contains(agents.to_str().unwrap()));
-            }
-        }
-    }
-    fs::rename(&lowercase_agents, &agents).unwrap();
-
-    // Removing an import also loses an unmanaged AGENTS.md that loaded through it.
+    // Without the agents target CLAUDE.md drops the import and loses the AGENTS.md it loaded.
     fs::write(
         &manifest_path,
         manifest.replace("[targets.agents]\nsections = [\"agents\"]", ""),
-    )
-    .unwrap();
-    fs::write(
-        repository.path().join(".mdmanager/sections/claude-code.md"),
-        "# Claude\n",
     )
     .unwrap();
     let applied = mdmanager_in(

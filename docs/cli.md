@@ -13,8 +13,8 @@ mdmanager render PROFILE TARGET            Print a global document
 mdmanager diff PROFILE TARGET              Show a global target difference
 mdmanager apply [PROFILE] [--yes] [--force] Apply a Profile's targets
 
-mdmanager project create TARGET --from FILE [--yes]
-mdmanager project adopt TARGET [--yes]
+mdmanager project create [TARGET] --from FILE [--yes]
+mdmanager project adopt [TARGET] [--yes]
 mdmanager project render TARGET
 mdmanager project diff TARGET
 mdmanager project apply [TARGET] [--yes]
@@ -39,7 +39,10 @@ Cursor editor loads for projects below HOME. `grok` is the user rule `~/.grok/ru
 which Grok loads in every folder. `apply PROFILE` writes that Profile's targets,
 not every catalog Target. With no arguments `init` creates only the Personal Section library.
 
-Project targets are `agents` (`AGENTS.md`) and `claude` (`CLAUDE.md`). Local targets render
+Project targets are `agents` (`AGENTS.md`, the default for `create` and `adopt`) and `claude`
+(`CLAUDE.md`). Beside `agents`, the rendered `CLAUDE.md` is an `@AGENTS.md` import plus the
+`claude` target's own Sections. `project check` exits non-zero when the `claude` target repeats
+`agents` Sections. Local targets render
 `AGENTS.override.md` and `CLAUDE.local.md`. `SECTION` names a Personal Section; Local compositions
 reference it without copying its Markdown.
 

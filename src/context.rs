@@ -965,13 +965,12 @@ fn has_claude_md(directory: &Path, exclusions: &[(String, glob::Pattern, PathBuf
 }
 
 /// Loaded `AGENTS.md` files a Claude write would displace under the default
-/// **Project instructions** setting. Project supplies whether its Claude Sections
-/// cover its managed root AGENTS.md, including before that file exists.
+/// **Project instructions** setting. An `AGENTS.md` that `content` imports, even one that
+/// does not exist yet, is kept rather than displaced.
 pub(crate) fn agents_md_displaced_by_claude(
     claude_path: &Path,
     content: &str,
     paths: &Paths,
-    managed_agents_covered: Option<bool>,
 ) -> Vec<PathBuf> {
     let directory = claude_path.parent().unwrap();
     if claude_instruction_files(directory, paths) != ClaudeInstructionFiles::ClaudeMdOrAgentsMd
@@ -1008,18 +1007,6 @@ pub(crate) fn agents_md_displaced_by_claude(
         }
     }
     loaded.retain(|canonical, _| regular_file(canonical) && !retained.contains(canonical));
-    if let Some(covered) = managed_agents_covered {
-        let agents = directory.join("AGENTS.md");
-        let canonical = if agents.exists() {
-            fs::canonicalize(&agents).unwrap()
-        } else {
-            fs::canonicalize(directory).unwrap().join("AGENTS.md")
-        };
-        loaded.remove(&canonical);
-        if !covered && !rendered.contains_key(&canonical) {
-            loaded.insert(canonical, agents);
-        }
-    }
     let mut displaced = loaded.into_values().collect::<Vec<_>>();
     displaced.sort();
     displaced
@@ -2295,7 +2282,7 @@ mod tests {
         ));
         assert_eq!(state(&audit, &cwd.join("docs/AGENTS.md")), None);
         assert_eq!(
-            agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "claude", &home, None),
+            agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "claude", &home),
             [root.join("AGENTS.md"), cwd.join("AGENTS.md")]
         );
         fs::write(cwd.join("docs/shared.md"), "@../AGENTS.md").unwrap();
@@ -2310,20 +2297,19 @@ mod tests {
             "@docs/third.md",
         ] {
             assert_eq!(
-                agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), content, &home, None),
+                agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), content, &home),
                 [root.join("AGENTS.md")]
             );
         }
         assert_eq!(
-            agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "@../AGENTS.md", &home, None),
+            agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "@../AGENTS.md", &home),
             [cwd.join("AGENTS.md")]
         );
         assert!(
             agents_md_displaced_by_claude(
                 &cwd.join("CLAUDE.md"),
                 "@AGENTS.md\n@../AGENTS.md",
-                &home,
-                None
+                &home
             )
             .is_empty()
         );
@@ -2331,8 +2317,7 @@ mod tests {
             agents_md_displaced_by_claude(
                 &cwd.join("CLAUDE.md"),
                 "`@AGENTS.md`\n<!-- @../AGENTS.md -->\n@docs/fourth.md",
-                &home,
-                None
+                &home
             ),
             [root.join("AGENTS.md"), cwd.join("AGENTS.md")]
         );
@@ -2351,9 +2336,7 @@ mod tests {
             Some(SourceState::Shadowed(root.join("CLAUDE.local.md")))
         );
         assert_eq!(state(&audit, &cwd.join("lib/AGENTS.md")), None);
-        assert!(
-            agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "claude", &home, None).is_empty()
-        );
+        assert!(agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "claude", &home).is_empty());
 
         // An AGENTS.md that a CLAUDE.md imports is read once, through the import.
         fs::write(cwd.join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
@@ -2363,11 +2346,11 @@ mod tests {
             source.path == cwd.join("CLAUDE.md") && source.imports == [cwd.join("AGENTS.md")]
         }));
         assert_eq!(
-            agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "claude", &home, None),
+            agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "claude", &home),
             [cwd.join("AGENTS.md")]
         );
         assert!(
-            agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "@docs/shared.md", &home, None)
+            agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "@docs/shared.md", &home)
                 .is_empty()
         );
         #[cfg(unix)]
@@ -2375,15 +2358,13 @@ mod tests {
             fs::rename(cwd.join("AGENTS.md"), cwd.join("docs/agents-src.md")).unwrap();
             std::os::unix::fs::symlink("docs/agents-src.md", cwd.join("AGENTS.md")).unwrap();
             assert_eq!(
-                agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "claude", &home, None),
+                agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "claude", &home),
                 [cwd.join("AGENTS.md")]
             );
         }
         // Another startup Claude file keeps the imported instructions loaded.
         fs::write(root.join("CLAUDE.local.md"), "@app/AGENTS.md").unwrap();
-        assert!(
-            agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "claude", &home, None).is_empty()
-        );
+        assert!(agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "claude", &home).is_empty());
     }
 
     #[test]
@@ -2779,16 +2760,14 @@ mod tests {
                 source.path == child.join("AGENTS.md")
                     && matches!(source.state, SourceState::Nested(_))
             }));
-            assert!(
-                agents_md_displaced_by_claude(&cwd.join(name), "claude", &home, None).is_empty()
-            );
+            assert!(agents_md_displaced_by_claude(&cwd.join(name), "claude", &home).is_empty());
             let replacement = if name == "CLAUDE.local.md" {
                 "CLAUDE.md"
             } else {
                 "CLAUDE.local.md"
             };
             assert_eq!(
-                agents_md_displaced_by_claude(&cwd.join(replacement), "claude", &home, None),
+                agents_md_displaced_by_claude(&cwd.join(replacement), "claude", &home),
                 [cwd.join("AGENTS.md")]
             );
 
