@@ -40,7 +40,8 @@ use self::overview::{
     home_target_reference, render_home,
 };
 use self::reload::{
-    DirectoryListings, Observations, RefreshRequest, ReloadWatcher, WatchInput, WatchSignature,
+    DirectoryListings, Observations, RefreshNotice, RefreshRequest, ReloadWatcher, WatchInput,
+    WatchSignature,
 };
 use super::context_ui;
 use super::{ACTIVE_THEME, activate_theme, active_theme, reset_theme};
@@ -438,7 +439,7 @@ impl App {
     // Tests refresh through the same worker the session uses and wait for its result.
     #[cfg(test)]
     fn reload_from_disk(&mut self) {
-        self.watcher.request_refresh(true);
+        self.watcher.request_refresh(RefreshNotice::WhenChanged);
         self.poll_reload();
         while self.watcher.is_pending() {
             std::thread::yield_now();
@@ -836,12 +837,12 @@ impl App {
     fn select_runtime(&mut self, index: usize) {
         // Resolving the runtime's audit and hook files waits for the reload worker, so the
         // switch reads no file here. A running check of the previous runtime can no longer be
-        // accepted; a change it found is found again by the requested refresh, whose accepted
-        // observations also replace the watch signature.
+        // accepted; a disk change it found is found and announced again by the requested
+        // refresh.
         self.context.select_runtime(index);
         self.inspection.observe_context(self.context.audit.clone());
         self.source_about = None;
-        self.watcher.request_refresh(false);
+        self.watcher.request_refresh(RefreshNotice::WhenChanged);
         self.context_entry_index = 0;
         self.context_nested_expanded = false;
         self.document.scroll = 0;
@@ -1094,7 +1095,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> SessionAction {
             app.document.render_mode = mode;
             match config::set_render(&app.paths, mode.name()) {
                 Ok(()) => {
-                    app.watcher.request_refresh(false);
+                    app.watcher.request_refresh(RefreshNotice::Quiet);
                     app.set_message(true, format!("Render mode saved · {}", mode.name()));
                 }
                 Err(error) => {
