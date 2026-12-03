@@ -694,10 +694,12 @@ fn annotate_claude_imports(sources: &mut [ContextSource], paths: &Paths) {
 /// Drops an AGENTS.md that a loading CLAUDE file already reads by symlink or import;
 /// Claude reads it once, through that CLAUDE file. A subfolder CLAUDE file loads only on
 /// demand, so it can hide only a subfolder AGENTS.md, never one that loads at startup.
-/// The user `CLAUDE.md` hides one only by import: when it is a symlink to an AGENTS.md that
-/// also loads as a project file, Claude loads that text twice (see `claude_user_symlink_warning`).
+/// A user `CLAUDE.md` that is itself a symlink hides one only by import: Claude loads its
+/// target and a project AGENTS.md resolving to the same file twice (see
+/// `claude_user_symlink_warning`). A regular user file still hides an AGENTS.md symlinked to it.
 fn skip_agents_md_loaded_through_claude_md(sources: &mut Vec<ContextSource>, paths: &Paths) {
     let user = claude_config_dir(paths).join("CLAUDE.md");
+    let user_is_symlink = claude_user_md_is_symlink(&user);
     let loaded_by = |nested: bool| {
         let mut loaded = HashSet::new();
         for source in sources.iter().filter(|source| {
@@ -710,7 +712,8 @@ fn skip_agents_md_loaded_through_claude_md(sources: &mut Vec<ContextSource>, pat
                 )
         }) {
             let mut reads = claude_loaded_paths(&source.path, &source.content, &paths.home);
-            if source.path == user
+            if user_is_symlink
+                && source.path == user
                 && let Ok(target) = fs::canonicalize(&source.path)
             {
                 reads.remove(&target);
@@ -730,9 +733,15 @@ fn skip_agents_md_loaded_through_claude_md(sources: &mut Vec<ContextSource>, pat
     });
 }
 
-/// Warns when the user `CLAUDE.md` is a symlink to an AGENTS.md that also loads at startup as
-/// a project file, such as `~/.claude/AGENTS.md` for a launch under home: Claude loads the
-/// same text twice, once per path.
+/// Whether the user `CLAUDE.md` is a symlink. Claude then reads it and any project AGENTS.md
+/// resolving to the same file separately; a regular user file is read once.
+fn claude_user_md_is_symlink(user: &Path) -> bool {
+    fs::symlink_metadata(user).is_ok_and(|metadata| metadata.file_type().is_symlink())
+}
+
+/// Warns when the user `CLAUDE.md` is a symlink resolving to the same file as an AGENTS.md that
+/// also loads at startup as a project file, such as `~/.claude/AGENTS.md` for a launch under
+/// home: Claude loads the same text twice, once per path.
 fn claude_user_symlink_warning(
     sources: &[ContextSource],
     paths: &Paths,
@@ -741,6 +750,7 @@ fn claude_user_symlink_warning(
     let user = sources.iter().find(|source| {
         source.path == claude_config_dir(paths).join("CLAUDE.md")
             && source.state == SourceState::Startup
+            && claude_user_md_is_symlink(&source.path)
     })?;
     let target = fs::canonicalize(&user.path).ok()?;
     let agents = sources.iter().find(|source| {
@@ -749,7 +759,7 @@ fn claude_user_symlink_warning(
             && fs::canonicalize(&source.path).ok().as_ref() == Some(&target)
     })?;
     Some(format!(
-        "Claude loads the same text twice: {} is a symlink to {}, which also loads as a project AGENTS.md",
+        "Claude loads the same text twice: {} is a symlink to the same file as {}, which also loads as a project AGENTS.md",
         user.display,
         display_path(&agents.path, paths, directory)
     ))
@@ -2426,9 +2436,28 @@ mod tests {
         assert_eq!(startup(&audit), [user.clone(), agents.clone()]);
         assert_eq!(audit.warnings.len(), 1);
 
+        // Both linked to a third file still load twice.
+        let shared = temp.path().join("shared.md");
+        fs::rename(&agents, &shared).unwrap();
+        std::os::unix::fs::symlink(&shared, &agents).unwrap();
+        fs::remove_file(&user).unwrap();
+        std::os::unix::fs::symlink(&shared, &user).unwrap();
+        let audit = Audit::resolve(ContextRuntime::Claude, &cwd, &home, None);
+        assert_eq!(startup(&audit), [user.clone(), agents.clone()]);
+        assert_eq!(audit.warnings.len(), 1);
+
         // An import instead of a symlink loads the AGENTS.md once.
         fs::remove_file(&user).unwrap();
         fs::write(&user, "@AGENTS.md").unwrap();
+        let audit = Audit::resolve(ContextRuntime::Claude, &cwd, &home, None);
+        assert_eq!(startup(&audit), std::slice::from_ref(&user));
+        assert!(audit.warnings.is_empty());
+
+        // A regular user file is read once even when a project AGENTS.md links to it.
+        fs::remove_file(&agents).unwrap();
+        fs::write(&user, "user").unwrap();
+        let project_agents = cwd.join("AGENTS.md");
+        std::os::unix::fs::symlink(&user, &project_agents).unwrap();
         let audit = Audit::resolve(ContextRuntime::Claude, &cwd, &home, None);
         assert_eq!(startup(&audit), [user]);
         assert!(audit.warnings.is_empty());
