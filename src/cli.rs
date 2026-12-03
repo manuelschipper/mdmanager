@@ -32,7 +32,7 @@ enum Command {
     },
     /// Create the Personal Section library and selected Global targets without deploying.
     #[command(
-        long_about = "Create the Personal Section library and selected Global targets without deploying.\n\nAvailable Global targets: claude, codex, cursor, pi. Pass none to create only the Personal Section library. cursor writes the always-applied rule ~/.cursor/rules/mdmanager.mdc, which the Cursor CLI and editor load for projects below HOME."
+        long_about = "Create the Personal Section library and selected Global targets without deploying.\n\nAvailable Global targets: claude, codex, cursor, pi. Pass none to create only the Personal Section library. cursor writes the always-applied rule ~/.cursor/rules/mdmanager.mdc, which the Cursor editor loads for projects below HOME."
     )]
     Init {
         /// Global targets to configure: claude, codex, cursor, pi.
@@ -44,7 +44,7 @@ enum Command {
     Tui,
     /// Show the Markdown instruction files a runtime would load.
     Context {
-        /// Runtime to inspect: claude, codex, cursor (editor), cursor-agent (CLI), or pi.
+        /// Runtime to inspect: claude, codex, cursor (editor), grok, or pi.
         #[arg(long, default_value = "claude")]
         runtime: String,
         /// Emit stable machine-readable output.

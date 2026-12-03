@@ -138,11 +138,14 @@ pub(super) fn render_context(
         ));
         items.push(ListItem::new(""));
     }
+    let item_width = list_area.width.saturating_sub(4);
     for warning in &input.inspection.context.warnings {
-        items.push(ListItem::new(Line::styled(
-            format!("  ⚠ {}", relative_message(input.project_root, warning)),
+        items.push(wrapped_list_message(
+            "  ⚠ ",
+            &relative_message(input.project_root, warning),
             Style::new().fg(active_theme().warning),
-        )));
+            item_width,
+        ));
         items.push(ListItem::new(""));
     }
     for group in [
@@ -206,6 +209,16 @@ pub(super) fn render_context(
                 format!("{} · {count}", group.label()),
                 Style::new().add_modifier(Modifier::BOLD),
             )));
+            if group == SourceGroup::Startup
+                && input.inspection.context.runtime == ContextRuntime::Grok
+            {
+                items.push(wrapped_list_message(
+                    "  ",
+                    "Prompt order: project files as workspace rules, then home files as user rules Grok follows if appropriate.",
+                    Style::new().fg(active_theme().muted),
+                    item_width,
+                ));
+            }
         }
         let mut startup_position = 0;
         for index in source_indices {
@@ -223,7 +236,7 @@ pub(super) fn render_context(
             items.push(context_source_item(
                 &input.inspection.context.sources[index],
                 position,
-                usize::from(list_area.width.saturating_sub(4)),
+                usize::from(item_width),
             ));
         }
         if group == SourceGroup::Nested {
@@ -300,6 +313,34 @@ pub(super) fn render_context(
         document.max_scroll = 0;
     }
     scan_in_progress.then(|| Rect::new(list_area.x, list_area.y, list_area.width, 1))
+}
+
+/// A message wrapped to the list width; continuation rows align under its first word.
+fn wrapped_list_message(
+    prefix: &str,
+    message: &str,
+    style: Style,
+    width: u16,
+) -> ListItem<'static> {
+    let indent = UnicodeWidthStr::width(prefix);
+    let rows = wrap_line(
+        &Line::raw(message.to_owned()),
+        width.saturating_sub(indent as u16).max(1),
+        usize::MAX,
+    );
+    ListItem::new(
+        rows.iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let lead = if index == 0 {
+                    prefix.to_owned()
+                } else {
+                    " ".repeat(indent)
+                };
+                Line::styled(format!("{lead}{}", row.text()), style)
+            })
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn context_source_item(
@@ -692,6 +733,37 @@ mod tests {
                 .any(|row| row.contains("Imports") && row.contains("new-import.md")),
             "{screen}"
         );
+    }
+
+    #[test]
+    fn grok_context_wraps_its_warnings_at_narrow_and_wide_widths() {
+        let (home, _repository, _paths, mut app) = fixture();
+        let shared = "Keep every instruction short, specific, and tested before you commit it.\n";
+        fs::create_dir_all(home.path().join(".grok/rules")).unwrap();
+        fs::create_dir_all(home.path().join(".claude")).unwrap();
+        fs::write(home.path().join(".grok/rules/team-conventions.md"), shared).unwrap();
+        fs::write(home.path().join(".claude/CLAUDE.md"), shared).unwrap();
+        app.select_runtime(
+            ContextRuntime::ALL
+                .iter()
+                .position(|runtime| *runtime == ContextRuntime::Grok)
+                .unwrap(),
+        );
+        app.open(View::Context);
+        let [warning] = app.inspection.context.warnings.as_slice() else {
+            panic!("expected one duplication warning");
+        };
+        let warning = warning.clone();
+        for (width, height) in [(80, 24), (160, 40)] {
+            let screen = draw_at(&mut app, width, height);
+            assert!(
+                screen.contains(ContextRuntime::Grok.label()),
+                "{width}x{height}\n{screen}"
+            );
+            for word in warning.split_whitespace() {
+                assert!(screen.contains(word), "{width}x{height}: {word}\n{screen}");
+            }
+        }
     }
 
     #[test]

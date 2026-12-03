@@ -297,7 +297,7 @@ impl GlobalConfig {
 }
 
 /// A Cursor rule Target: a `.mdc` file below a `.cursor/rules` directory. Only Cursor reads these,
-/// so a home-level rule reaches the Cursor CLI and editor without other runtimes loading it.
+/// so a home-level rule reaches the Cursor editor without other runtimes, Grok included, loading it.
 pub(crate) fn is_cursor_rule(path: &Path) -> bool {
     let components = path.components().collect::<Vec<_>>();
     path.extension().is_some_and(|extension| extension == "mdc")

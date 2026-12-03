@@ -67,6 +67,7 @@ fn mdmanager(home: &Path, arguments: &[&str]) -> Output {
         .args(arguments)
         .env("HOME", home)
         .env_remove("CODEX_HOME")
+        .env_remove("GROK_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("PI_CODING_AGENT_DIR")
         .output()
@@ -94,6 +95,7 @@ fn mdmanager_in(home: &Path, directory: &Path, arguments: &[&str]) -> Output {
         .args(arguments)
         .env("HOME", home)
         .env_remove("CODEX_HOME")
+        .env_remove("GROK_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("PI_CODING_AGENT_DIR")
         .current_dir(directory)
@@ -285,10 +287,11 @@ fn cursor_global_rule_deploys_and_loads_at_startup() {
     );
     let rule = home.join(".cursor/rules/mdmanager.mdc");
 
-    // A project below HOME gets the rule from Cursor's ancestor walk, in the CLI and the editor.
+    // A project below HOME gets the rule from the Cursor editor's ancestor walk; Grok reads
+    // only `.md` rules, so the Cursor rule does not reach it.
     let repository = home.join("repo");
     fs::create_dir_all(&repository).unwrap();
-    for runtime in ["cursor", "cursor-agent"] {
+    for runtime in ["cursor", "grok"] {
         let output = mdmanager_in(
             &home,
             &repository,
@@ -300,11 +303,71 @@ fn cursor_global_rule_deploys_and_loads_at_startup() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|source| source["path"] == rule.to_str().unwrap())
-            .unwrap();
-        assert_eq!(source["status"], "at startup");
-        assert_eq!(source["managed"]["target"], "cursor");
+            .find(|source| source["path"] == rule.to_str().unwrap());
+        if runtime == "cursor" {
+            let source = source.unwrap();
+            assert_eq!(source["status"], "at startup");
+            assert_eq!(source["managed"]["target"], "cursor");
+        } else {
+            assert!(source.is_none());
+        }
     }
+}
+
+#[test]
+fn grok_context_lists_project_files_before_home_files_and_refuses_cursor_agent() {
+    let temp = TempDir::new().unwrap();
+    let home = fs::canonicalize(temp.path()).unwrap();
+    let repository = home.join("repo");
+    fs::create_dir_all(&repository).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repository)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(repository.join("AGENTS.md"), "# Project\n").unwrap();
+    fs::create_dir_all(home.join(".grok/rules")).unwrap();
+    fs::write(home.join(".grok/rules/team.md"), "# Team\n").unwrap();
+    fs::write(
+        home.join(".grok/trusted_folders.toml"),
+        format!(
+            "[folders.{:?}]\ntrusted = true\n",
+            repository.display().to_string()
+        ),
+    )
+    .unwrap();
+
+    let output = mdmanager_in(
+        &home,
+        &repository,
+        &["context", "--runtime", "grok", "--json"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["runtime"], "grok");
+    let loaded = json["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|source| source["status"] == "at startup")
+        .map(|source| source["display"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(loaded, ["./AGENTS.md", "~/.grok/rules/team.md"]);
+
+    let refused = mdmanager_in(
+        &home,
+        &repository,
+        &["context", "--runtime", "cursor-agent"],
+    );
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8(refused.stderr)
+            .unwrap()
+            .contains("cursor-agent")
+    );
 }
 
 #[test]

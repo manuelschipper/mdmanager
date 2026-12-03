@@ -11,6 +11,9 @@ use walkdir::WalkDir;
 
 use super::inspection::{InspectionInput, InstructionInspection};
 use crate::config::{GlobalConfig, Paths};
+use crate::context::grok::{
+    GROK_DOT_CLAUDE_CANDIDATES, GROK_INSTRUCTION_CANDIDATES, grok_extra_rule_dirs, grok_home,
+};
 use crate::context::{
     Audit, ContextRuntime, ContextSource, NestedAgentsMd, SourceGroup, SourceState,
     claude_config_dir, claude_filename_matches, claude_managed_dir, claude_settings_files,
@@ -114,7 +117,7 @@ fn hash_all(root: &Path, hasher: &mut DefaultHasher) {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum WatchTree {
     ClaudeDescendants,
-    ClaudeRules,
+    MarkdownRules,
     CursorRules,
 }
 
@@ -172,7 +175,7 @@ impl DirectoryListing {
             candidates: Vec::new(),
         };
         let rule_extension = match tree {
-            WatchTree::ClaudeRules => Some("md"),
+            WatchTree::MarkdownRules => Some("md"),
             WatchTree::CursorRules => Some("mdc"),
             WatchTree::ClaudeDescendants => is_rule_path(directory).then_some("md"),
         };
@@ -336,16 +339,22 @@ impl WatchSignature {
     }
 }
 
-/// Names Claude, Codex, Cursor or Pi look for in the launch directory and every ancestor.
-const ANCESTOR_CANDIDATES: [&str; 8] = [
+/// Names Claude, Codex, Cursor, Grok or Pi look for in the launch directory and every ancestor.
+/// Grok also skips files `.gitignore` ignores.
+const ANCESTOR_CANDIDATES: [&str; 13] = [
     "AGENTS.override.md",
     "AGENTS.md",
     "AGENTS.MD",
+    "Agents.md",
+    "AGENT.md",
     "CLAUDE.md",
     "CLAUDE.MD",
+    "Claude.md",
     "CLAUDE.local.md",
     ".claude/CLAUDE.md",
+    ".claude/CLAUDE.local.md",
     ".claude/AGENTS.md",
+    ".gitignore",
 ];
 
 /// Files and trees discovery looks for where it looks for them, whether or not they exist yet,
@@ -383,10 +392,35 @@ fn hash_candidates(paths: &Paths, directory: &Path, listings: &mut DirectoryList
     }
     listings.hash_tree(
         &claude_config.join("rules"),
-        WatchTree::ClaudeRules,
+        WatchTree::MarkdownRules,
         &mut hasher,
         |_| true,
     );
+    // Grok's settings and trust, and each home root's named files and rules.
+    let grok_home = grok_home(paths);
+    hash_file(&grok_home.join("config.toml"), &mut hasher);
+    hash_file(&grok_home.join("trusted_folders.toml"), &mut hasher);
+    for root in [
+        grok_home,
+        paths.home.join(".claude"),
+        paths.home.join(".cursor"),
+    ] {
+        for name in GROK_INSTRUCTION_CANDIDATES
+            .iter()
+            .chain(&GROK_DOT_CLAUDE_CANDIDATES)
+        {
+            hash_file(&root.join(name), &mut hasher);
+        }
+        listings.hash_tree(
+            &root.join("rules"),
+            WatchTree::MarkdownRules,
+            &mut hasher,
+            |_| true,
+        );
+    }
+    for directory in grok_extra_rule_dirs(paths) {
+        listings.hash_tree(&directory, WatchTree::MarkdownRules, &mut hasher, |_| true);
+    }
     // Claude's settings chain includes the main checkout's local settings from a linked
     // worktree; new managed drop-ins join it.
     for path in claude_settings_files(directory, paths) {
@@ -403,7 +437,7 @@ fn hash_candidates(paths: &Paths, directory: &Path, listings: &mut DirectoryList
         }
         listings.hash_tree(
             &ancestor.join(".claude/rules"),
-            WatchTree::ClaudeRules,
+            WatchTree::MarkdownRules,
             &mut hasher,
             |_| true,
         );
@@ -413,6 +447,15 @@ fn hash_candidates(paths: &Paths, directory: &Path, listings: &mut DirectoryList
             &mut hasher,
             |_| true,
         );
+        // Grok reads Markdown rules from all three runtimes' rule directories.
+        for rules in [".grok/rules", ".cursor/rules"] {
+            listings.hash_tree(
+                &ancestor.join(rules),
+                WatchTree::MarkdownRules,
+                &mut hasher,
+                |_| true,
+            );
+        }
     }
 
     // A marker appearing or disappearing changes the resolved root. Missing markers leave
@@ -587,17 +630,15 @@ fn discovered_global_sources(
     ContextRuntime::ALL
         .into_iter()
         .flat_map(|runtime| {
-            // Cursor has no user instruction file; its always-applied home rules play that role,
-            // and both Cursor runtimes report the same files.
-            let cursor = matches!(
-                runtime,
-                ContextRuntime::Cursor | ContextRuntime::CursorAgent
-            );
+            // Cursor has no user instruction file; its always-applied home rules play that role.
+            // Grok loads every home source it finds, named files and rules alike.
+            let every_home_source =
+                matches!(runtime, ContextRuntime::Cursor | ContextRuntime::Grok);
             Audit::resolve(runtime, directory, paths, None)
                 .sources
                 .into_iter()
                 .filter(move |source| {
-                    (source.scope == "user" || cursor && source.scope == "user rule")
+                    (source.scope == "user" || every_home_source && source.scope == "user rule")
                         && source.group == SourceGroup::Startup
                         && matches!(
                             source.state,
@@ -606,7 +647,7 @@ fn discovered_global_sources(
                                 | SourceState::Truncated { .. }
                         )
                 })
-                .take(if cursor { usize::MAX } else { 1 })
+                .take(if every_home_source { usize::MAX } else { 1 })
                 .map(move |source| (runtime, source))
         })
         .filter(|(_, source)| {
@@ -828,9 +869,10 @@ mod tests {
             ".venv/lib/settings.json",
             ".swarmr/report.md",
             ".claude/rules/.seed.md.swp",
-            // Each rule directory loads only its own runtime's rule format.
+            // Each rule directory loads only its runtimes' rule formats.
             ".claude/rules/cursor-format.mdc",
-            ".cursor/rules/claude-format.md",
+            ".grok/rules/cursor-format.mdc",
+            ".cursor/rules/notes.txt",
             // Runtime-like names count only where a resolver looks for them.
             ".swarmr/reviews/.cursorrules",
             ".swarmr/reviews/.mdmanager/build.log",
@@ -848,15 +890,19 @@ mod tests {
         fs::remove_dir_all(&cursor).unwrap();
         assert_eq!(signature(), before_churn);
         fs::create_dir_all(cursor.join("rules")).unwrap();
-        fs::write(cursor.join("rules/first.md"), "churn\n").unwrap();
+        fs::write(cursor.join("rules/first.txt"), "churn\n").unwrap();
         assert_eq!(signature(), before_churn);
         fs::remove_dir_all(&cursor).unwrap();
 
         // Claude's subfolder scan reports instructions inside dependency and build directories.
+        // Grok reads Markdown rules from every runtime's rule directory and skips ignored files.
         for nested in [
             "notes/deep/existing/CLAUDE.md",
             "node_modules/a/CLAUDE.md",
             "target/a/CLAUDE.md",
+            ".grok/rules/grok.md",
+            ".cursor/rules/grok.md",
+            ".gitignore",
         ] {
             let nested = repository.path().join(nested);
             fs::create_dir_all(nested.parent().unwrap()).unwrap();
@@ -864,6 +910,15 @@ mod tests {
             let with_nested = signature();
             assert_ne!(with_nested, before_churn, "{nested:?}");
             fs::remove_file(&nested).unwrap();
+            assert_eq!(signature(), before_churn);
+        }
+
+        for global in [".grok/rules/team.md", ".grok/trusted_folders.toml"] {
+            let global = home.path().join(global);
+            fs::create_dir_all(global.parent().unwrap()).unwrap();
+            fs::write(&global, "# Global\n").unwrap();
+            assert_ne!(signature(), before_churn, "{global:?}");
+            fs::remove_file(&global).unwrap();
             assert_eq!(signature(), before_churn);
         }
 
