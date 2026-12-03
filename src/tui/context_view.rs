@@ -44,6 +44,8 @@ pub(super) struct ContextViewInput<'a> {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum ContextEntry {
+    /// The runtime's warnings: the first is shown in the list, Enter opens all of them.
+    Warnings,
     Source(usize),
     Nested,
 }
@@ -139,13 +141,27 @@ pub(super) fn render_context(
         items.push(ListItem::new(""));
     }
     let item_width = list_area.width.saturating_sub(4);
-    for warning in &input.inspection.context.warnings {
-        items.push(wrapped_list_message(
+    // One selectable warnings row keeps sources reachable however many warnings there are.
+    if let Some(first) = input.inspection.context.warnings.first() {
+        if selected == Some(ContextEntry::Warnings) {
+            selected_row = Some(items.len());
+        }
+        let mut lines = wrapped_list_message(
             "  ⚠ ",
-            &relative_message(input.project_root, warning),
+            &relative_message(input.project_root, first),
             Style::new().fg(active_theme().warning),
             item_width,
-        ));
+        );
+        let more = input.inspection.context.warnings.len() - 1;
+        if more > 0 {
+            lines.extend(wrapped_list_message(
+                "    ",
+                &format!("+{more} more · enter shows every warning"),
+                Style::new().fg(active_theme().muted),
+                item_width,
+            ));
+        }
+        items.push(ListItem::new(lines));
         items.push(ListItem::new(""));
     }
     for group in [
@@ -212,12 +228,12 @@ pub(super) fn render_context(
             if group == SourceGroup::Startup
                 && input.inspection.context.runtime == ContextRuntime::Grok
             {
-                items.push(wrapped_list_message(
+                items.push(ListItem::new(wrapped_list_message(
                     "  ",
                     "Prompt order: project files as workspace rules, then home files as user rules Grok follows if appropriate.",
                     Style::new().fg(active_theme().muted),
                     item_width,
-                ));
+                )));
             }
         }
         let mut startup_position = 0;
@@ -294,6 +310,21 @@ pub(super) fn render_context(
     if let Some(detail_area) = detail_area {
         if let Some(ContextEntry::Source(index)) = selected {
             render_source_panel(frame, input, document, about, detail_area, index, false);
+        } else if selected == Some(ContextEntry::Warnings) {
+            frame.render_widget(
+                Paragraph::new(context_warnings_text(input.inspection, input.project_root))
+                    .style(Style::new().fg(active_theme().warning))
+                    .block(
+                        Block::default()
+                            .title(" Warnings ")
+                            .title_style(Style::new().fg(active_theme().secondary))
+                            .border_style(Style::new().fg(active_theme().dim))
+                            .borders(Borders::ALL),
+                    )
+                    .wrap(Wrap { trim: false }),
+                detail_area,
+            );
+            document.max_scroll = 0;
         } else {
             frame.render_widget(
                 Paragraph::new("Select a source to preview its status and Markdown.")
@@ -315,32 +346,44 @@ pub(super) fn render_context(
     scan_in_progress.then(|| Rect::new(list_area.x, list_area.y, list_area.width, 1))
 }
 
+/// Every Context warning, paths relative to the project, separated by blank lines.
+pub(super) fn context_warnings_text(
+    inspection: &InstructionInspection,
+    project_root: &std::path::Path,
+) -> String {
+    inspection
+        .context
+        .warnings
+        .iter()
+        .map(|warning| relative_message(project_root, warning))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 /// A message wrapped to the list width; continuation rows align under its first word.
 fn wrapped_list_message(
     prefix: &str,
     message: &str,
     style: Style,
     width: u16,
-) -> ListItem<'static> {
+) -> Vec<Line<'static>> {
     let indent = UnicodeWidthStr::width(prefix);
     let rows = wrap_line(
         &Line::raw(message.to_owned()),
         width.saturating_sub(indent as u16).max(1),
         usize::MAX,
     );
-    ListItem::new(
-        rows.iter()
-            .enumerate()
-            .map(|(index, row)| {
-                let lead = if index == 0 {
-                    prefix.to_owned()
-                } else {
-                    " ".repeat(indent)
-                };
-                Line::styled(format!("{lead}{}", row.text()), style)
-            })
-            .collect::<Vec<_>>(),
-    )
+    rows.iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let lead = if index == 0 {
+                prefix.to_owned()
+            } else {
+                " ".repeat(indent)
+            };
+            Line::styled(format!("{lead}{}", row.text()), style)
+        })
+        .collect()
 }
 
 fn context_source_item(
@@ -667,6 +710,9 @@ pub(super) fn context_entries(audit: &Audit, nested_expanded: bool) -> Vec<Conte
         .filter(|(_, source)| source.group != SourceGroup::Nested)
         .map(|(index, _)| ContextEntry::Source(index))
         .collect::<Vec<_>>();
+    if !audit.warnings.is_empty() {
+        entries.insert(0, ContextEntry::Warnings);
+    }
     if audit.runtime == ContextRuntime::Claude
         && audit
             .sources
@@ -712,7 +758,7 @@ mod tests {
                 ContextEntry::Source(index) => app.inspection.context.sources[*index]
                     .path
                     .ends_with("CLAUDE.md"),
-                ContextEntry::Nested => false,
+                ContextEntry::Warnings | ContextEntry::Nested => false,
             })
             .unwrap();
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -736,13 +782,24 @@ mod tests {
     }
 
     #[test]
-    fn grok_context_wraps_its_warnings_at_narrow_and_wide_widths() {
+    fn grok_context_reaches_every_warning_at_narrow_and_wide_widths() {
         let (home, _repository, _paths, mut app) = fixture();
-        let shared = "Keep every instruction short, specific, and tested before you commit it.\n";
-        fs::create_dir_all(home.path().join(".grok/rules")).unwrap();
-        fs::create_dir_all(home.path().join(".claude")).unwrap();
-        fs::write(home.path().join(".grok/rules/team-conventions.md"), shared).unwrap();
-        fs::write(home.path().join(".claude/CLAUDE.md"), shared).unwrap();
+        // Four pairs of identical files give four warnings, more than fit above the sources.
+        for (index, pair) in [
+            [".grok/rules/team-conventions.md", ".claude/CLAUDE.md"],
+            [".grok/AGENTS.md", ".cursor/AGENTS.md"],
+            [".grok/rules/style.md", ".claude/rules/style.md"],
+            [".cursor/rules/review.md", ".claude/rules/review.md"],
+        ]
+        .iter()
+        .enumerate()
+        {
+            for file in pair {
+                let path = home.path().join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, format!("Shared instruction number {index}.\n")).unwrap();
+            }
+        }
         app.select_runtime(
             ContextRuntime::ALL
                 .iter()
@@ -750,19 +807,33 @@ mod tests {
                 .unwrap(),
         );
         app.open(View::Context);
-        let [warning] = app.inspection.context.warnings.as_slice() else {
-            panic!("expected one duplication warning");
+        let warnings = app.inspection.context.warnings.clone();
+        assert_eq!(warnings.len(), 4, "{warnings:#?}");
+        let shows = |screen: &str, warning: &str| {
+            warning.split_whitespace().all(|word| screen.contains(word))
         };
-        let warning = warning.clone();
-        for (width, height) in [(80, 24), (160, 40)] {
-            let screen = draw_at(&mut app, width, height);
-            assert!(
-                screen.contains(ContextRuntime::Grok.label()),
-                "{width}x{height}\n{screen}"
-            );
-            for word in warning.split_whitespace() {
-                assert!(screen.contains(word), "{width}x{height}: {word}\n{screen}");
-            }
+
+        // The warnings row comes first and wraps its first warning at 80 columns.
+        let screen = draw_at(&mut app, 80, 24);
+        assert!(shows(&screen, &warnings[0]), "{screen}");
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.view, View::Info { .. }));
+        let screen = draw_at(&mut app, 80, 24);
+        for warning in &warnings {
+            assert!(shows(&screen, warning), "{warning}\n{screen}");
+        }
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert!(matches!(
+            context_entries(&app.inspection.context, false).get(app.context_entry_index),
+            Some(ContextEntry::Source(_))
+        ));
+
+        // Wide, the selected warnings row lists every warning beside the chain.
+        handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        let screen = draw_at(&mut app, 160, 40);
+        for warning in &warnings {
+            assert!(shows(&screen, warning), "{warning}\n{screen}");
         }
     }
 

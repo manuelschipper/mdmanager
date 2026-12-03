@@ -16,7 +16,8 @@ mod overview;
 mod reload;
 
 use self::context_view::{
-    ContextEntry, ContextViewInput, SourceAbout, context_entries, render_context, render_source,
+    ContextEntry, ContextViewInput, SourceAbout, context_entries, context_warnings_text,
+    render_context, render_source,
 };
 use self::document::{
     COMPACT_WIDTH, DocumentState, LinePrompt, SearchPrompt, bounded, bounded_around,
@@ -457,7 +458,8 @@ impl App {
                 false,
             ),
             Some(ContextEntry::Nested) => (None, true),
-            None => (None, false),
+            // Warnings sit first, where an unmatched selection returns.
+            Some(ContextEntry::Warnings) | None => (None, false),
         }
     }
 
@@ -728,6 +730,11 @@ impl App {
                 self.open(View::Source);
             }
             Some(ContextEntry::Nested) => self.context_nested_expanded ^= true,
+            Some(ContextEntry::Warnings) => self.open(View::Info {
+                kind: DiagnosticKind::General,
+                title: format!("{} warnings", self.inspection.context.runtime.label()),
+                text: context_warnings_text(&self.inspection, &self.project_root),
+            }),
             None => {}
         }
     }
@@ -1986,6 +1993,8 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 } else {
                     "show"
                 }
+            } else if matches!(selected, Some(ContextEntry::Warnings)) {
+                "show"
             } else {
                 "open"
             };

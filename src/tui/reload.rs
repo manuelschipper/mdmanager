@@ -117,8 +117,10 @@ fn hash_all(root: &Path, hasher: &mut DefaultHasher) {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum WatchTree {
     ClaudeDescendants,
-    MarkdownRules,
+    ClaudeRules,
     CursorRules,
+    /// Grok's rule directories: top-level `*.md` files in any letter case, no subdirectories.
+    GrokRules,
 }
 
 impl WatchTree {
@@ -175,8 +177,9 @@ impl DirectoryListing {
             candidates: Vec::new(),
         };
         let rule_extension = match tree {
-            WatchTree::MarkdownRules => Some("md"),
+            WatchTree::ClaudeRules => Some("md"),
             WatchTree::CursorRules => Some("mdc"),
+            WatchTree::GrokRules => None,
             WatchTree::ClaudeDescendants => is_rule_path(directory).then_some("md"),
         };
         for entry in fs::read_dir(directory).ok()? {
@@ -193,10 +196,15 @@ impl DirectoryListing {
                 continue;
             }
             // A linked rule directory can appear even while this listing stays unchanged.
-            if kind.is_dir() || kind.is_symlink() && tree.follows_directory_link(&path) {
+            if tree != WatchTree::GrokRules
+                && (kind.is_dir() || kind.is_symlink() && tree.follows_directory_link(&path))
+            {
                 listing.directories.push(path.clone());
             }
-            let candidate = if let Some(extension) = rule_extension {
+            let candidate = if tree == WatchTree::GrokRules {
+                path.extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+            } else if let Some(extension) = rule_extension {
                 path.extension().is_some_and(|value| value == extension)
             } else {
                 directory != root
@@ -340,8 +348,7 @@ impl WatchSignature {
 }
 
 /// Names Claude, Codex, Cursor, Grok or Pi look for in the launch directory and every ancestor.
-/// Grok also skips files `.gitignore` ignores.
-const ANCESTOR_CANDIDATES: [&str; 13] = [
+const ANCESTOR_CANDIDATES: [&str; 12] = [
     "AGENTS.override.md",
     "AGENTS.md",
     "AGENTS.MD",
@@ -354,7 +361,6 @@ const ANCESTOR_CANDIDATES: [&str; 13] = [
     ".claude/CLAUDE.md",
     ".claude/CLAUDE.local.md",
     ".claude/AGENTS.md",
-    ".gitignore",
 ];
 
 /// Files and trees discovery looks for where it looks for them, whether or not they exist yet,
@@ -392,7 +398,7 @@ fn hash_candidates(paths: &Paths, directory: &Path, listings: &mut DirectoryList
     }
     listings.hash_tree(
         &claude_config.join("rules"),
-        WatchTree::MarkdownRules,
+        WatchTree::ClaudeRules,
         &mut hasher,
         |_| true,
     );
@@ -413,13 +419,13 @@ fn hash_candidates(paths: &Paths, directory: &Path, listings: &mut DirectoryList
         }
         listings.hash_tree(
             &root.join("rules"),
-            WatchTree::MarkdownRules,
+            WatchTree::GrokRules,
             &mut hasher,
             |_| true,
         );
     }
     for directory in grok_extra_rule_dirs(paths) {
-        listings.hash_tree(&directory, WatchTree::MarkdownRules, &mut hasher, |_| true);
+        listings.hash_tree(&directory, WatchTree::GrokRules, &mut hasher, |_| true);
     }
     // Claude's settings chain includes the main checkout's local settings from a linked
     // worktree; new managed drop-ins join it.
@@ -437,7 +443,7 @@ fn hash_candidates(paths: &Paths, directory: &Path, listings: &mut DirectoryList
         }
         listings.hash_tree(
             &ancestor.join(".claude/rules"),
-            WatchTree::MarkdownRules,
+            WatchTree::ClaudeRules,
             &mut hasher,
             |_| true,
         );
@@ -447,11 +453,11 @@ fn hash_candidates(paths: &Paths, directory: &Path, listings: &mut DirectoryList
             &mut hasher,
             |_| true,
         );
-        // Grok reads Markdown rules from all three runtimes' rule directories.
-        for rules in [".grok/rules", ".cursor/rules"] {
+        // Grok reads top-level Markdown rules from all three runtimes' rule directories.
+        for rules in [".grok/rules", ".claude/rules", ".cursor/rules"] {
             listings.hash_tree(
                 &ancestor.join(rules),
-                WatchTree::MarkdownRules,
+                WatchTree::GrokRules,
                 &mut hasher,
                 |_| true,
             );
@@ -475,13 +481,13 @@ fn hash_candidates(paths: &Paths, directory: &Path, listings: &mut DirectoryList
     // subfolder scope.
     let worktree = crate::git_worktree::worktree_root(directory).ok();
     worktree.hash(&mut hasher);
-    hash_file(
-        &worktree
-            .as_deref()
-            .unwrap_or(directory)
-            .join(".cursorrules"),
-        &mut hasher,
-    );
+    // Grok skips project files the worktree root's .gitignore ignores.
+    for name in [".cursorrules", ".gitignore"] {
+        hash_file(
+            &worktree.as_deref().unwrap_or(directory).join(name),
+            &mut hasher,
+        );
+    }
     // Project discovery looks for a manifest from the launch directory up to the worktree root.
     let canonical = fs::canonicalize(directory).unwrap_or_else(|_| directory.to_owned());
     for ancestor in canonical.ancestors() {
@@ -872,6 +878,8 @@ mod tests {
             // Each rule directory loads only its runtimes' rule formats.
             ".claude/rules/cursor-format.mdc",
             ".grok/rules/cursor-format.mdc",
+            // Grok reads only top-level rules.
+            ".grok/rules/nested/deep.md",
             ".cursor/rules/notes.txt",
             // Runtime-like names count only where a resolver looks for them.
             ".swarmr/reviews/.cursorrules",
@@ -913,7 +921,11 @@ mod tests {
             assert_eq!(signature(), before_churn);
         }
 
-        for global in [".grok/rules/team.md", ".grok/trusted_folders.toml"] {
+        for global in [
+            ".grok/rules/team.md",
+            ".grok/rules/upper.MD",
+            ".grok/trusted_folders.toml",
+        ] {
             let global = home.path().join(global);
             fs::create_dir_all(global.parent().unwrap()).unwrap();
             fs::write(&global, "# Global\n").unwrap();

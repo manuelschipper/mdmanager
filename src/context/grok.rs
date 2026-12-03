@@ -4,19 +4,21 @@
 //! are not expanded, files are never truncated, and rule frontmatter is ignored, so every rule is
 //! always applied. Unsupported: `AGENTS.override.md`, which Grok does not read.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use std::sync::Arc;
 
 use super::{
     Audit, ContextRuntime, ContextSource, SourceGroup, SourceState, ancestors_from, display_path,
-    priority_same_file, push_source, regular_file, runtime_config_dir, scope_for,
+    push_source, regular_file, runtime_config_dir, scope_for,
 };
 use crate::config::{GlobalConfig, Paths};
 use crate::git_worktree;
+use crate::project::Workspace;
 
 /// Grok's instruction filenames in its per-directory candidate order. On a case-insensitive disk
 /// `Agents.md` finds `AGENTS.md` first, and Grok matches `.gitignore` against that spelling.
@@ -106,18 +108,27 @@ fn grok_env_flag(paths: &Paths, name: &str) -> Option<bool> {
     }
 }
 
-fn read_grok_toml(path: &Path, warnings: &mut Vec<String>) -> toml::Table {
+/// A Grok TOML file; a missing file is empty, and `None` means it exists but cannot be used.
+fn read_grok_toml(path: &Path, warnings: &mut Vec<String>) -> Option<toml::Table> {
     match fs::read_to_string(path) {
-        Ok(source) => toml::from_str(&source).unwrap_or_else(|error| {
-            warnings.push(format!("invalid {}: {error}", path.display()));
-            toml::Table::new()
-        }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
+        Ok(source) => toml::from_str(&source)
+            .map_err(|error| warnings.push(format!("invalid {}: {error}", path.display())))
+            .ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(toml::Table::new()),
         Err(error) => {
             warnings.push(format!("cannot read {}: {error}", path.display()));
-            toml::Table::new()
+            None
         }
     }
+}
+
+/// A path under the home folder as `~/…`, whatever the launch directory; Context reasons name
+/// Grok's own files this way so they never read as project files.
+fn grok_home_display(path: &Path, paths: &Paths) -> String {
+    path.strip_prefix(&paths.home).map_or_else(
+        |_| path.display().to_string(),
+        |relative| format!("~/{}", relative.display()),
+    )
 }
 
 fn grok_settings(paths: &Paths) -> GrokSettings {
@@ -125,8 +136,14 @@ fn grok_settings(paths: &Paths) -> GrokSettings {
     let mut warnings = Vec::new();
     let config_path = home.join("config.toml");
     let config = read_grok_toml(&config_path, &mut warnings);
-    let trust = read_grok_toml(&home.join("trusted_folders.toml"), &mut warnings);
-    let table = |name: &str| config.get(name).and_then(toml::Value::as_table);
+    let trust =
+        read_grok_toml(&home.join("trusted_folders.toml"), &mut warnings).unwrap_or_default();
+    let config_display = grok_home_display(&config_path, paths);
+    let table = |name: &str| {
+        config
+            .as_ref()
+            .and_then(|config| config.get(name)?.as_table())
+    };
 
     let disabled = GrokCompatCell::ALL
         .into_iter()
@@ -135,16 +152,17 @@ fn grok_settings(paths: &Paths) -> GrokSettings {
             let reason = match grok_env_flag(paths, cell.env_var()) {
                 Some(true) => return None,
                 Some(false) => format!("Grok compatibility cell {name} is off: {}", cell.env_var()),
+                // Grok turns every cell off when its config cannot be read.
+                None if config.is_none() => format!(
+                    "Grok compatibility cell {name} is off because {config_display} is invalid"
+                ),
                 None => {
                     let configured = table("compat")
                         .and_then(|compat| compat.get(vendor)?.get(surface)?.as_bool());
                     if configured != Some(false) {
                         return None;
                     }
-                    format!(
-                        "Grok compatibility cell {name} is off in {}",
-                        display_path(&config_path, paths, &paths.home)
-                    )
+                    format!("Grok compatibility cell {name} is off in {config_display}")
                 }
             };
             Some((cell, reason))
@@ -191,8 +209,9 @@ struct GrokCandidate {
     project: bool,
 }
 
-/// Grok's named instruction files in `directory`, as (on-disk path, candidate path). A
-/// case-insensitive alias of an earlier candidate is the same entry and appears once.
+/// Grok's named instruction files in `directory`, as (on-disk path, candidate path), once per
+/// candidate spelling that finds a file. On a case-insensitive disk several spellings find the
+/// same entry; Grok gates each spelling on its own, and the first that loads places the file.
 fn grok_named_files(directory: &Path) -> Vec<(PathBuf, PathBuf)> {
     let names = fs::read_dir(directory)
         .into_iter()
@@ -200,7 +219,7 @@ fn grok_named_files(directory: &Path) -> Vec<(PathBuf, PathBuf)> {
         .filter_map(Result::ok)
         .map(|entry| entry.file_name())
         .collect::<Vec<_>>();
-    let mut found: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut found = Vec::new();
     for candidate in GROK_INSTRUCTION_CANDIDATES {
         let probe = directory.join(candidate);
         if !regular_file(&probe) {
@@ -214,10 +233,7 @@ fn grok_named_files(directory: &Path) -> Vec<(PathBuf, PathBuf)> {
         }) else {
             continue;
         };
-        let path = directory.join(name);
-        if found.iter().all(|(existing, _)| *existing != path) {
-            found.push((path, probe));
-        }
+        found.push((directory.join(name), probe));
     }
     found
 }
@@ -404,48 +420,28 @@ fn grok_folder_trusted(settings: &GrokSettings, root: &Path, in_repo: bool, path
         .any(|folder| *folder == canonical || Some(folder) == main.as_ref())
 }
 
-/// `.gitignore` files from the workspace root down. Unsupported: `.git/info/exclude` and
-/// `core.excludesFile`, which Grok does not honour.
-struct GrokGitignore {
-    root: PathBuf,
-    matchers: HashMap<PathBuf, Gitignore>,
+/// The workspace root's `.gitignore`. Unsupported: `.gitignore` files in subdirectories,
+/// `.git/info/exclude` and `core.excludesFile`, which Grok does not honour.
+fn grok_gitignore(root: &Path) -> Gitignore {
+    let mut builder = GitignoreBuilder::new(root);
+    // A missing or unreadable .gitignore adds no patterns.
+    let _ = builder.add(root.join(".gitignore"));
+    builder.build().unwrap_or_else(|_| Gitignore::empty())
 }
 
-impl GrokGitignore {
-    /// Whether `path` or a directory above it, below the root, is ignored. The deepest
-    /// `.gitignore` with a matching pattern decides each step, as Git does.
-    fn ignores(&mut self, path: &Path) -> bool {
-        let Ok(relative) = path.strip_prefix(&self.root) else {
-            return false;
-        };
-        let components = relative.components().collect::<Vec<_>>();
-        let mut directories = vec![self.root.clone()];
-        let mut current = self.root.clone();
-        for (index, component) in components.iter().enumerate() {
-            current.push(component);
-            let is_dir = index + 1 < components.len();
-            let ignored = directories.iter().rev().find_map(|directory| {
-                let matched = self.matcher(directory).matched(&current, is_dir);
-                (!matched.is_none()).then(|| matched.is_ignore())
-            });
-            if ignored == Some(true) {
-                return true;
-            }
-            directories.push(current.clone());
-        }
-        false
-    }
+/// One file's identity, so two paths to it load once.
+#[cfg(unix)]
+fn grok_file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
 
-    fn matcher(&mut self, directory: &Path) -> &Gitignore {
-        self.matchers
-            .entry(directory.to_owned())
-            .or_insert_with(|| {
-                let mut builder = GitignoreBuilder::new(directory);
-                // A missing or unreadable .gitignore adds no patterns.
-                let _ = builder.add(directory.join(".gitignore"));
-                builder.build().unwrap_or_else(|_| Gitignore::empty())
-            })
-    }
+    fs::metadata(path)
+        .ok()
+        .map(|metadata| (metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn grok_file_identity(path: &Path) -> Option<PathBuf> {
+    fs::canonicalize(path).ok()
 }
 
 /// Grok's instruction sources for a session launched in `directory`, listed in prompt order:
@@ -457,30 +453,25 @@ pub(super) fn resolve_grok(directory: &Path, paths: &Paths) -> Audit {
     let (root, in_repo) = grok_workspace_root(directory, paths);
     let trusted = grok_folder_trusted(&settings, &root, in_repo, paths);
     let canonical_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-    let mut gitignore = in_repo.then(|| GrokGitignore {
-        root: root.clone(),
-        matchers: HashMap::new(),
-    });
+    let gitignore = in_repo.then(|| grok_gitignore(&root));
     // The launch directory's own spelling, ".", would not say which folder to trust.
-    let root_display = root.strip_prefix(&paths.home).map_or_else(
-        |_| root.display().to_string(),
-        |relative| format!("~/{}", relative.display()),
-    );
-    let trust_file = display_path(
-        &settings.home.join("trusted_folders.toml"),
-        paths,
-        directory,
-    );
+    let root_display = grok_home_display(&root, paths);
+    let trust_file = grok_home_display(&settings.home.join("trusted_folders.toml"), paths);
 
-    // A project file wins over a home source that is the same file, such as a home rule that
-    // links into the repository or a home root seen again from a launch in the home folder.
+    // Project candidates come first, so a project file that loads wins over a home source that
+    // is the same file; one that does not load leaves the home route to load it.
     let mut candidates = grok_project_candidates(&root, directory);
     candidates.extend(grok_home_candidates(&settings, paths));
-    let mut pushed = HashSet::new();
-    let mut loaded: Vec<PathBuf> = Vec::new();
-    let (mut project, mut home) = (Vec::new(), Vec::new());
+    let mut rows: Vec<Option<(GrokCandidate, SourceState)>> = Vec::new();
+    let mut row_by_path: HashMap<PathBuf, usize> = HashMap::new();
+    let mut loaded_by_identity: HashMap<_, PathBuf> = HashMap::new();
     for candidate in candidates {
-        if !pushed.insert(candidate.path.clone()) {
+        let previous = row_by_path.get(&candidate.path).copied();
+        if previous.is_some_and(|index| {
+            rows[index]
+                .as_ref()
+                .is_some_and(|(_, state)| *state == SourceState::Startup)
+        }) {
             continue;
         }
         let excluded = if candidate.project
@@ -491,10 +482,13 @@ pub(super) fn resolve_grok(directory: &Path, paths: &Paths) -> Audit {
                 "Grok skips a project symlink whose target is outside {root_display}"
             ))
         } else if candidate.project
-            && let Some(gitignore) = gitignore.as_mut()
-            && gitignore.ignores(&candidate.ignore_path)
+            && gitignore.as_ref().is_some_and(|gitignore| {
+                gitignore
+                    .matched_path_or_any_parents(&candidate.ignore_path, false)
+                    .is_ignore()
+            })
         {
-            Some("ignored by .gitignore; Grok skips ignored files".into())
+            Some("ignored by the repository's root .gitignore; Grok skips ignored files".into())
         } else if let Some((_, reason)) = settings
             .disabled
             .iter()
@@ -508,25 +502,38 @@ pub(super) fn resolve_grok(directory: &Path, paths: &Paths) -> Audit {
         } else {
             None
         };
-        let state = match excluded {
-            Some(reason) => SourceState::Excluded(reason),
-            None => match loaded
-                .iter()
-                .find(|other| priority_same_file(&candidate.path, other))
-            {
-                Some(original) => SourceState::Excluded(format!(
-                    "same file as {}; Grok loads it once",
-                    display_path(original, paths, directory)
-                )),
-                None => {
-                    loaded.push(candidate.path.clone());
-                    SourceState::Startup
-                }
-            },
+        let identity = grok_file_identity(&candidate.path);
+        let state = match (
+            excluded,
+            identity.as_ref().and_then(|id| loaded_by_identity.get(id)),
+        ) {
+            (Some(reason), _) => SourceState::Excluded(reason),
+            (None, Some(original)) => SourceState::Excluded(format!(
+                "same file as {}; Grok loads it once",
+                display_path(original, paths, directory)
+            )),
+            (None, None) => SourceState::Startup,
         };
+        if let Some(index) = previous {
+            // The path already has an excluded row; only a route that loads replaces it.
+            if state != SourceState::Startup {
+                continue;
+            }
+            rows[index] = None;
+        }
+        if state == SourceState::Startup
+            && let Some(identity) = identity
+        {
+            loaded_by_identity.insert(identity, candidate.path.clone());
+        }
+        row_by_path.insert(candidate.path.clone(), rows.len());
+        rows.push(Some((candidate, state)));
+    }
+    let (mut sources, mut home) = (Vec::new(), Vec::new());
+    for (candidate, state) in rows.into_iter().flatten() {
         push_source(
             if candidate.project {
-                &mut project
+                &mut sources
             } else {
                 &mut home
             },
@@ -538,7 +545,6 @@ pub(super) fn resolve_grok(directory: &Path, paths: &Paths) -> Audit {
             directory,
         );
     }
-    let mut sources = project;
     sources.append(&mut home);
 
     let startup = sources
@@ -556,11 +562,32 @@ pub(super) fn resolve_grok(directory: &Path, paths: &Paths) -> Audit {
     }
 }
 
-/// Paragraphs long enough that sharing one means two files repeat an instruction.
-fn grok_paragraphs(content: &str) -> HashSet<String> {
-    const MIN_PARAGRAPH_BYTES: usize = 40;
+/// The text Grok sends for a source: rules lose their frontmatter, other files are sent whole.
+fn grok_prompt_text(source: &ContextSource) -> &str {
+    let content = &*source.content;
+    if !source.scope.ends_with("rule") {
+        return content;
+    }
+    let Some(header) = content
+        .strip_prefix("---\n")
+        .or_else(|| content.strip_prefix("---\r\n"))
+    else {
+        return content;
+    };
+    let mut end = 0;
+    for line in header.split_inclusive('\n') {
+        end += line.len();
+        if line.trim_end() == "---" {
+            return &header[end..];
+        }
+    }
     content
-        .replace("\r\n", "\n")
+}
+
+/// Paragraphs long enough that sharing one means two files repeat an instruction.
+fn grok_paragraphs(text: &str) -> HashSet<String> {
+    const MIN_PARAGRAPH_BYTES: usize = 40;
+    text.replace("\r\n", "\n")
         .split("\n\n")
         .map(str::trim)
         .filter(|paragraph| paragraph.len() >= MIN_PARAGRAPH_BYTES)
@@ -568,66 +595,133 @@ fn grok_paragraphs(content: &str) -> HashSet<String> {
         .collect()
 }
 
-/// Warnings for instructions that reach Grok twice: each pair of loaded files with identical
-/// text, Personal Sections from the Global catalog in both, or shared paragraphs. Two paths to
-/// the same file load once and are not duplicates.
+/// Section bodies mdmanager composes: Personal Sections from the Global catalog and the
+/// launch directory's Project Sections.
+fn grok_known_sections(directory: &Path, global: Option<&GlobalConfig>) -> Vec<(String, Arc<str>)> {
+    let mut sections = global.map_or_else(Vec::new, |global| {
+        global
+            .manifest
+            .sections
+            .iter()
+            .filter_map(|section| {
+                Some((
+                    section.id.clone(),
+                    global.section_content(&section.id)?.into(),
+                ))
+            })
+            .collect::<Vec<_>>()
+    });
+    if let Ok(Some(project)) = Workspace::discover(directory) {
+        sections.extend(project.manifest.sections.iter().filter_map(|section| {
+            Some((
+                section.id.clone(),
+                project.section_content(&section.id)?.clone(),
+            ))
+        }));
+    }
+    sections.retain(|(_, content)| !content.trim().is_empty());
+    sections
+}
+
+/// Warnings for instructions that reach Grok twice, one per group of loaded files: files with
+/// identical prompt text, files that contain the same Personal or Project Sections, or files
+/// that share paragraphs. Rule frontmatter, which Grok drops, is not compared. Two paths to one
+/// file load once and are not duplicates.
 pub(super) fn grok_duplicate_warnings(audit: &Audit, global: Option<&GlobalConfig>) -> Vec<String> {
     let loaded = audit
         .sources
         .iter()
         .filter(|source| source.state == SourceState::Startup)
         .collect::<Vec<_>>();
-    let sections = global.map_or_else(Vec::new, |global| {
-        global
-            .manifest
-            .sections
-            .iter()
-            .filter_map(|section| {
-                let content = global.section_content(&section.id)?.trim();
-                (!content.is_empty()).then_some((section.id.as_str(), content))
-            })
-            .collect()
-    });
-    let contained = |source: &ContextSource| {
-        sections
-            .iter()
-            .filter(|(_, content)| source.content.contains(content))
-            .map(|(id, _)| *id)
-            .collect::<Vec<_>>()
-    };
-    let facts = loaded
+    if loaded.len() < 2 {
+        return Vec::new();
+    }
+    let texts = loaded
         .iter()
-        .map(|source| (contained(source), grok_paragraphs(&source.content)))
+        .map(|source| grok_prompt_text(source).trim())
         .collect::<Vec<_>>();
-    let mut warnings = Vec::new();
-    for (index, first) in loaded.iter().enumerate() {
-        for (offset, second) in loaded[index + 1..].iter().enumerate() {
-            let (first_sections, first_paragraphs) = &facts[index];
-            let (second_sections, second_paragraphs) = &facts[index + 1 + offset];
-            let shared_sections = first_sections
-                .iter()
-                .filter(|id| second_sections.contains(id))
-                .copied()
-                .collect::<Vec<_>>();
-            let detail = if !first.content.trim().is_empty()
-                && first.content.trim() == second.content.trim()
-            {
-                "identical text".to_owned()
-            } else if !shared_sections.is_empty() {
-                format!("both contain Sections {}", shared_sections.join(", "))
-            } else {
-                match first_paragraphs.intersection(second_paragraphs).count() {
-                    0 => continue,
-                    1 => "1 shared paragraph".to_owned(),
-                    shared => format!("{shared} shared paragraphs"),
-                }
-            };
-            warnings.push(format!(
-                "Grok loads duplicate instructions from {} and {}: {detail}",
-                first.display, second.display
-            ));
+    let names = |files: &[usize]| {
+        let names = files
+            .iter()
+            .map(|index| loaded[*index].display.as_str())
+            .collect::<Vec<_>>();
+        match names.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => names.concat(),
+        }
+    };
+
+    let mut identical: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (index, text) in texts
+        .iter()
+        .enumerate()
+        .filter(|(_, text)| !text.is_empty())
+    {
+        identical.entry(text).or_default().push(index);
+    }
+    let mut groups = identical
+        .into_values()
+        .filter(|files| files.len() > 1)
+        .collect::<Vec<_>>();
+    groups.sort();
+    // Files with identical text also share every Section and paragraph; report them once.
+    let same_text = |files: &[usize]| {
+        groups
+            .iter()
+            .any(|group| files.iter().all(|file| group.contains(file)))
+    };
+    let mut warnings = groups
+        .iter()
+        .map(|files| {
+            format!(
+                "Grok loads duplicate instructions from {}: identical text",
+                names(files)
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let mut sections_by_files: BTreeMap<Vec<usize>, Vec<String>> = BTreeMap::new();
+    for (id, content) in grok_known_sections(&audit.directory, global) {
+        let files = (0..loaded.len())
+            .filter(|index| texts[*index].contains(content.trim()))
+            .collect::<Vec<_>>();
+        if files.len() > 1 && !same_text(&files) {
+            let ids = sections_by_files.entry(files).or_default();
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
         }
     }
+    let mut paragraph_files: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, text) in texts.iter().enumerate() {
+        for paragraph in grok_paragraphs(text) {
+            paragraph_files.entry(paragraph).or_default().push(index);
+        }
+    }
+    let mut paragraphs_by_files: BTreeMap<Vec<usize>, usize> = BTreeMap::new();
+    for files in paragraph_files.into_values() {
+        if files.len() > 1 && !same_text(&files) && !sections_by_files.contains_key(&files) {
+            *paragraphs_by_files.entry(files).or_default() += 1;
+        }
+    }
+    warnings.extend(sections_by_files.iter().map(|(files, ids)| {
+        format!(
+            "Grok loads duplicate instructions from {}: each contains Sections {}",
+            names(files),
+            ids.join(", ")
+        )
+    }));
+    warnings.extend(paragraphs_by_files.iter().map(|(files, count)| {
+        let paragraphs = if *count == 1 {
+            "paragraph"
+        } else {
+            "paragraphs"
+        };
+        format!(
+            "Grok loads duplicate instructions from {}: {count} shared {paragraphs}",
+            names(files)
+        )
+    }));
     warnings
 }
 
@@ -692,6 +786,7 @@ mod tests {
             "work/repo/.grok/rules/h.md",
             "work/repo/.claude/rules/c.md",
             "work/repo/.cursor/rules/x.md",
+            "work/repo/.cursor/rules/ignored.md",
             "work/repo/sub/AGENTS.md",
             "work/repo/sub/.cursorrules",
         ] {
@@ -699,12 +794,14 @@ mod tests {
         }
         write(
             &home.join(".grok/config.toml"),
-            "[paths]\nextra_rule_dirs = [\"~/extra\", \"relative\"]\n\n[compat.cursor]\nagents = false\n",
+            "[paths]\nextra_rule_dirs = [\"~/extra\", \"relative\", \"~/work/repo/.grok/rules\"]\n\n[compat.cursor]\nagents = false\n",
         );
+        // Only the root .gitignore counts; the extra rule directory still loads ignored rules.
         write(
             &repo.join(".gitignore"),
-            ".grok/rules/*\n!.grok/rules/g.md\n",
+            ".grok/rules/*\n!.grok/rules/g.md\n.cursor/rules/ignored.md\n",
         );
+        write(&cwd.join(".gitignore"), "AGENTS.md\nAgents.md\n");
         // Grok does not honour .git/info/exclude.
         write(&repo.join(".git/info/exclude"), "CLAUDE.md\n");
         symlink(home.join("outside.md"), repo.join("AGENT.md")).unwrap();
@@ -716,10 +813,10 @@ mod tests {
             &repo.join("AGENTS.md"),
             "trusted_folders.toml"
         ));
-        assert_eq!(
-            state(&untrusted, &home.join(".grok/AGENTS.md")),
-            Some(SourceState::Startup)
-        );
+        // A project file the folder's trust keeps out still loads through a home route.
+        for path in [home.join(".grok/AGENTS.md"), repo.join(".grok/rules/g.md")] {
+            assert_eq!(state(&untrusted, &path), Some(SourceState::Startup));
+        }
 
         write(
             &home.join(".grok/trusted_folders.toml"),
@@ -750,6 +847,7 @@ mod tests {
             home.join(".claude/CLAUDE.md"),
             home.join(".claude/rules/r.md"),
             home.join("extra/e.md"),
+            repo.join(".grok/rules/h.md"),
         ];
         let loaded = audit
             .sources
@@ -761,7 +859,7 @@ mod tests {
         assert!(excluded_because(&audit, &repo.join("AGENT.md"), "outside"));
         assert!(excluded_because(
             &audit,
-            &repo.join(".grok/rules/h.md"),
+            &repo.join(".cursor/rules/ignored.md"),
             ".gitignore"
         ));
         assert!(excluded_because(
@@ -782,6 +880,15 @@ mod tests {
         ] {
             assert_eq!(state(&audit, &absent), None, "{absent:?}");
         }
+
+        // Grok turns every compatibility cell off while its config cannot be parsed.
+        write(&home.join(".grok/config.toml"), "[compat.claude\n");
+        let invalid = resolve_grok(&cwd, &paths);
+        assert!(excluded_because(
+            &invalid,
+            &home.join(".claude/CLAUDE.md"),
+            "~/.grok/config.toml is invalid"
+        ));
     }
 
     #[test]
@@ -789,12 +896,26 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let temp = TempDir::new().unwrap();
-        let home = temp.path();
-        let paths = Paths::for_home(home);
-        let cwd = home.join("plain");
-        fs::create_dir_all(&cwd).unwrap();
+        let home = fs::canonicalize(temp.path()).unwrap();
+        let paths = Paths::for_home(&home);
+        let repo = home.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        write(
+            &home.join(".grok/trusted_folders.toml"),
+            &format!(
+                "[folders.{:?}]\ntrusted = true\n",
+                repo.display().to_string()
+            ),
+        );
         let section = "### Common\n\nEvery agent keeps this shared rule in each profile.\n";
-        let paragraph = "A paragraph two unmanaged files repeat word for word.";
         write(
             &paths.config,
             "[[sections]]\nid = \"common\"\nname = \"Common\"\npath = \"sections/common.md\"\n",
@@ -804,6 +925,20 @@ mod tests {
             section,
         );
         let global = GlobalConfig::load(&paths).unwrap();
+        // A short Project Section that both root files render.
+        write(
+            &repo.join(".mdmanager/project.toml"),
+            "format = 1\n\n[[sections]]\nid = \"tabs\"\nname = \"Tabs\"\npath = \"sections/tabs.md\"\n\n[targets.agents]\nsections = [\"tabs\"]\n",
+        );
+        write(&repo.join(".mdmanager/sections/tabs.md"), "Use tabs.\n");
+        write(
+            &repo.join("AGENTS.md"),
+            "# Agents\n\nUse tabs.\n\nAgents only.\n",
+        );
+        write(
+            &repo.join("CLAUDE.md"),
+            "# Claude\n\nUse tabs.\n\nClaude only.\n",
+        );
         write(
             &home.join(".claude/CLAUDE.md"),
             &format!("# Global Claude\n\n{section}\nClaude only.\n"),
@@ -812,8 +947,27 @@ mod tests {
             &home.join(".grok/rules/team.md"),
             &format!("# Team\n\n{section}"),
         );
-        write(&home.join(".grok/rules/twin.md"), "Twin text.\n");
-        write(&home.join(".cursor/rules/twin.md"), "Twin text.\n");
+        for twin in [
+            ".grok/rules/twin.md",
+            ".claude/rules/twin.md",
+            ".cursor/rules/twin.md",
+        ] {
+            write(&home.join(twin), "Twin text.\n");
+        }
+        // Grok drops rule frontmatter: different headers over one body are duplicates, and one
+        // long header over different bodies is not.
+        write(
+            &home.join(".claude/rules/a.md"),
+            "---\npaths: [src/**]\n---\nUse semicolons.\n",
+        );
+        write(
+            &home.join(".grok/rules/b.md"),
+            "---\ndescription: style\n---\nUse semicolons.\n",
+        );
+        let header = "---\ndescription: a header long enough to count as a paragraph\n---\n";
+        write(&home.join(".grok/rules/h1.md"), &format!("{header}One.\n"));
+        write(&home.join(".grok/rules/h2.md"), &format!("{header}Two.\n"));
+        let paragraph = "A paragraph two unmanaged files repeat word for word.";
         write(
             &home.join(".grok/AGENTS.md"),
             &format!("{paragraph}\n\nOne.\n"),
@@ -824,30 +978,33 @@ mod tests {
         );
         // Two paths to one file load once, so they are not a duplicate.
         symlink(
-            home.join(".grok/rules/twin.md"),
+            home.join(".grok/rules/team.md"),
             home.join(".grok/rules/zz-link.md"),
         )
         .unwrap();
 
-        let audit = Audit::resolve(ContextRuntime::Grok, &cwd, &paths, Some(&global));
-        let pairs = [
-            ("~/.grok/rules/team.md", "~/.claude/CLAUDE.md"),
-            ("~/.grok/rules/twin.md", "~/.cursor/rules/twin.md"),
-            ("~/.grok/AGENTS.md", "~/.cursor/AGENTS.md"),
+        let audit = Audit::resolve(ContextRuntime::Grok, &repo, &paths, Some(&global));
+        let groups: [&[&str]; 5] = [
+            &[
+                "~/.grok/rules/twin.md",
+                "~/.claude/rules/twin.md",
+                "~/.cursor/rules/twin.md",
+            ],
+            &["~/.grok/rules/b.md", "~/.claude/rules/a.md"],
+            &["~/.grok/rules/team.md", "~/.claude/CLAUDE.md", "common"],
+            &["./AGENTS.md", "./CLAUDE.md", "tabs"],
+            &["~/.grok/AGENTS.md", "~/.cursor/AGENTS.md"],
         ];
-        assert_eq!(audit.warnings.len(), pairs.len(), "{:?}", audit.warnings);
-        for (first, second) in pairs {
+        assert_eq!(audit.warnings.len(), groups.len(), "{:#?}", audit.warnings);
+        for group in groups {
             assert!(
                 audit
                     .warnings
                     .iter()
-                    .any(|warning| warning.contains(first) && warning.contains(second)),
-                "{first} {second}: {:?}",
+                    .any(|warning| group.iter().all(|needle| warning.contains(needle))),
+                "{group:?}: {:#?}",
                 audit.warnings
             );
         }
-        assert!(audit.warnings.iter().any(|warning| {
-            warning.contains("~/.claude/CLAUDE.md") && warning.contains("common")
-        }));
     }
 }
