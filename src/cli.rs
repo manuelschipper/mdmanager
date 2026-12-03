@@ -279,6 +279,9 @@ fn context_command(paths: &Paths, runtime: &str, json: bool) -> Result<ExitCode,
         .then(|| GlobalConfig::load(paths).ok())
         .flatten();
     let mut audit = Audit::resolve(runtime, &directory, paths, global.as_ref());
+    if runtime == ContextRuntime::Grok {
+        audit.add_grok_hooks(paths);
+    }
     if runtime == ContextRuntime::Claude {
         let seen = audit
             .sources
@@ -359,16 +362,15 @@ fn print_context(audit: &Audit, paths: &Paths) {
 
 /// The runtime's hook files in its order, each handler with the reason it does not run.
 fn print_hooks(audit: &Audit) {
-    if audit.hooks.is_empty() {
+    let Some(hooks) = audit.hooks.as_ref().filter(|hooks| !hooks.is_empty()) else {
         return;
-    }
-    let running = audit
-        .hooks
+    };
+    let running = hooks
         .iter()
         .map(|source| source.running_handlers())
         .sum::<usize>();
     println!("\nHOOKS · {running} run");
-    for source in &audit.hooks {
+    for source in hooks {
         let origin = source.plugin.as_ref().map_or_else(
             || source.vendor.label().to_owned(),
             |plugin| format!("plugin {plugin}"),
@@ -390,6 +392,9 @@ fn print_hooks(audit: &Audit) {
                 && let Some(reason) = &handler.skipped
             {
                 println!("                   not run: {reason}");
+            }
+            if let Some(note) = &handler.note {
+                println!("                   {note}");
             }
         }
     }
@@ -427,9 +432,8 @@ fn context_json(audit: &Audit, paths: &Paths) -> Result<String, String> {
         "sources": sources,
     });
     // Only Grok's hooks are modeled; an empty list for another runtime would claim it has none.
-    if audit.runtime == ContextRuntime::Grok {
-        context["hooks"] = audit
-            .hooks
+    if let Some(hooks) = &audit.hooks {
+        context["hooks"] = hooks
             .iter()
             .map(|source| {
                 serde_json::json!({
@@ -445,6 +449,7 @@ fn context_json(audit: &Audit, paths: &Paths) -> Result<String, String> {
                         "command": handler.command,
                         "runs": source.handler_reason(handler).is_none(),
                         "reason": source.handler_reason(handler),
+                        "note": handler.note,
                     })).collect::<Vec<_>>(),
                 })
             })

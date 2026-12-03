@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::sync::Arc;
 
-use super::grok_hooks::resolve_grok_hooks;
 use super::{
     Audit, ContextRuntime, ContextSource, SourceGroup, SourceState, ancestors_from, display_path,
     push_source, regular_file, runtime_config_dir, scope_for,
@@ -94,9 +93,11 @@ pub(super) struct GrokSettings {
     /// `[features] cursor_hook_entries` (default off): whether Grok runs Cursor's own
     /// `preToolUse` entries, the ones written without a `hooks` list.
     pub(super) cursor_hook_entries: bool,
-    /// `[plugins] enabled` and `[plugins] disabled`: plugin names Grok turns on or skips.
+    /// `[plugins] enabled` and `[plugins] disabled`: plugin names or IDs Grok turns on or skips.
     pub(super) enabled_plugins: Vec<String>,
     pub(super) disabled_plugins: Vec<String>,
+    /// `[plugins] paths`: extra plugin folders, each one plugin, on unless disabled.
+    pub(super) plugin_paths: Vec<PathBuf>,
     pub(super) warnings: Vec<String>,
 }
 
@@ -222,6 +223,16 @@ pub(super) fn grok_settings(paths: &Paths) -> GrokSettings {
     };
     let enabled_plugins = plugin_names("enabled");
     let disabled_plugins = plugin_names("disabled");
+    let plugin_paths = plugin_names("paths")
+        .into_iter()
+        .filter_map(|raw| {
+            let expanded = raw
+                .strip_prefix("~/")
+                .or_else(|| raw.strip_prefix("$HOME/"))
+                .map_or_else(|| PathBuf::from(&raw), |relative| paths.home.join(relative));
+            expanded.is_absolute().then_some(expanded)
+        })
+        .collect();
     let trusted_folders = trust
         .get("folders")
         .and_then(toml::Value::as_table)
@@ -239,6 +250,7 @@ pub(super) fn grok_settings(paths: &Paths) -> GrokSettings {
         cursor_hook_entries,
         enabled_plugins,
         disabled_plugins,
+        plugin_paths,
         warnings,
     }
 }
@@ -599,15 +611,12 @@ pub(super) fn resolve_grok(directory: &Path, paths: &Paths) -> Audit {
         .iter()
         .filter(|source| source.state == SourceState::Startup)
         .count();
-    let (hooks, hook_warnings) = resolve_grok_hooks(&settings, directory, paths);
-    let mut warnings = settings.warnings;
-    warnings.extend(hook_warnings);
     Audit {
         runtime: ContextRuntime::Grok,
         directory: directory.to_owned(),
         sources,
-        hooks,
-        warnings,
+        hooks: None,
+        warnings: settings.warnings,
         summary: format!(
             "{startup} load at startup · project files come first as always-applied workspace rules, then home files as user rules followed if appropriate"
         ),

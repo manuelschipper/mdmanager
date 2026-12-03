@@ -14,7 +14,9 @@ use crate::config::{GlobalConfig, Paths};
 use crate::context::grok::{
     GROK_DOT_CLAUDE_CANDIDATES, GROK_INSTRUCTION_CANDIDATES, grok_extra_rule_dirs, grok_home,
 };
-use crate::context::grok_hooks::grok_hook_watch_paths;
+use crate::context::grok_hooks::{
+    GROK_HOOK_FILES, GROK_PLUGIN_DIRECTORIES, GROK_PROJECT_HOOK_DIRECTORY, grok_plugin_path_hooks,
+};
 use crate::context::{
     Audit, ContextRuntime, ContextSource, NestedAgentsMd, SourceGroup, SourceState,
     claude_config_dir, claude_filename_matches, claude_managed_dir, claude_settings_files,
@@ -62,6 +64,14 @@ fn known_paths(inspection: &InstructionInspection) -> Vec<PathBuf> {
         .sources
         .iter()
         .flat_map(|source| std::iter::once(&source.path).chain(&source.imports))
+        .chain(
+            inspection
+                .context
+                .hooks
+                .iter()
+                .flatten()
+                .map(|hooks| &hooks.path),
+        )
         .chain(inspection.files.keys())
         .cloned()
         .collect::<Vec<_>>();
@@ -124,6 +134,8 @@ enum WatchTree {
     GrokRules,
     /// Grok's `hooks/` directories: top-level `*.json` files, no subdirectories.
     GrokHooks,
+    /// Folders of Grok plugins: each subfolder's `plugin.json` and `hooks/hooks.json`.
+    GrokPlugins,
 }
 
 impl WatchTree {
@@ -182,7 +194,7 @@ impl DirectoryListing {
         let rule_extension = match tree {
             WatchTree::ClaudeRules => Some("md"),
             WatchTree::CursorRules => Some("mdc"),
-            WatchTree::GrokRules | WatchTree::GrokHooks => None,
+            WatchTree::GrokRules | WatchTree::GrokHooks | WatchTree::GrokPlugins => None,
             WatchTree::ClaudeDescendants => is_rule_path(directory).then_some("md"),
         };
         for entry in fs::read_dir(directory).ok()? {
@@ -196,6 +208,15 @@ impl DirectoryListing {
             if tree == WatchTree::ClaudeDescendants
                 && (name == ".git" || directory == root && name == ".claude")
             {
+                continue;
+            }
+            if tree == WatchTree::GrokPlugins {
+                // A plugin's files are rechecked every time, so edits inside a plugin count
+                // without relisting the folder.
+                if kind.is_dir() || kind.is_symlink() {
+                    listing.candidates.push(path.join("plugin.json"));
+                    listing.candidates.push(path.join("hooks/hooks.json"));
+                }
                 continue;
             }
             // A linked rule directory can appear even while this listing stays unchanged.
@@ -433,13 +454,32 @@ fn hash_candidates(paths: &Paths, directory: &Path, listings: &mut DirectoryList
     for directory in grok_extra_rule_dirs(paths) {
         listings.hash_tree(&directory, WatchTree::GrokRules, &mut hasher, |_| true);
     }
-    // Grok's hook files, so adding, editing or removing a hook refreshes its Context report.
-    let (hook_files, hook_directories) = grok_hook_watch_paths(paths, directory);
-    for path in hook_files {
-        hash_file(&path, &mut hasher);
+    // Grok's hook files and plugins at home, by name and metadata only: the reload worker
+    // reads and parses them during a refresh.
+    let grok_home = crate::context::grok::grok_home(paths);
+    listings.hash_tree(
+        &grok_home.join("hooks"),
+        WatchTree::GrokHooks,
+        &mut hasher,
+        |_| true,
+    );
+    for plugins in [
+        grok_home.join("plugins"),
+        grok_home.join("installed-plugins"),
+        paths.home.join(".claude/plugins"),
+    ] {
+        listings.hash_tree(&plugins, WatchTree::GrokPlugins, &mut hasher, |_| true);
     }
-    for hooks in hook_directories {
-        listings.hash_tree(&hooks, WatchTree::GrokHooks, &mut hasher, |_| true);
+    hash_file(
+        &grok_home.join("installed-plugins/registry.json"),
+        &mut hasher,
+    );
+    for path in GROK_HOOK_FILES
+        .iter()
+        .map(|name| paths.home.join(name))
+        .chain(grok_plugin_path_hooks(paths))
+    {
+        hash_file(&path, &mut hasher);
     }
     // Claude's settings chain includes the main checkout's local settings from a linked
     // worktree; new managed drop-ins join it.
@@ -476,6 +516,16 @@ fn hash_candidates(paths: &Paths, directory: &Path, listings: &mut DirectoryList
                 |_| true,
             );
         }
+        // Grok's project hook files.
+        for name in GROK_HOOK_FILES {
+            hash_file(&ancestor.join(name), &mut hasher);
+        }
+        listings.hash_tree(
+            &ancestor.join(GROK_PROJECT_HOOK_DIRECTORY),
+            WatchTree::GrokHooks,
+            &mut hasher,
+            |_| true,
+        );
     }
 
     // A marker appearing or disappearing changes the resolved root. Missing markers leave
@@ -495,11 +545,18 @@ fn hash_candidates(paths: &Paths, directory: &Path, listings: &mut DirectoryList
     // subfolder scope.
     let worktree = crate::git_worktree::worktree_root(directory).ok();
     worktree.hash(&mut hasher);
-    // Grok skips project files the worktree root's .gitignore ignores.
+    // Grok skips project files the worktree root's .gitignore ignores, and reads project
+    // plugins from the root.
+    let project_root = worktree.as_deref().unwrap_or(directory);
     for name in [".cursorrules", ".gitignore"] {
-        hash_file(
-            &worktree.as_deref().unwrap_or(directory).join(name),
+        hash_file(&project_root.join(name), &mut hasher);
+    }
+    for plugins in GROK_PLUGIN_DIRECTORIES {
+        listings.hash_tree(
+            &project_root.join(plugins),
+            WatchTree::GrokPlugins,
             &mut hasher,
+            |_| true,
         );
     }
     // Project discovery looks for a manifest from the launch directory up to the worktree root.
@@ -599,7 +656,10 @@ impl Observations {
             global.as_ref(),
             global_active_profile.as_deref(),
         );
-        let context = Audit::resolve(runtime, directory, paths, global.as_ref());
+        let mut context = Audit::resolve(runtime, directory, paths, global.as_ref());
+        if runtime == ContextRuntime::Grok {
+            context.add_grok_hooks(paths);
+        }
         let inspection = InstructionInspection::observe(&InspectionInput {
             context: &context,
             global: &global,
@@ -928,9 +988,11 @@ mod tests {
             ".grok/rules/grok.md",
             ".cursor/rules/grok.md",
             ".gitignore",
-            // Grok's project hook files.
+            // Grok's project hook files and plugins.
             ".grok/hooks/guard.json",
             ".cursor/hooks.json",
+            ".grok/plugins/team/hooks/hooks.json",
+            ".claude/plugins/team/plugin.json",
         ] {
             let nested = repository.path().join(nested);
             fs::create_dir_all(nested.parent().unwrap()).unwrap();
@@ -948,6 +1010,8 @@ mod tests {
             ".grok/hooks/user.json",
             ".cursor/hooks.json",
             ".grok/installed-plugins/registry.json",
+            ".grok/plugins/team/hooks/hooks.json",
+            ".claude/plugins/team/hooks/hooks.json",
         ] {
             let global = home.path().join(global);
             fs::create_dir_all(global.parent().unwrap()).unwrap();

@@ -106,9 +106,13 @@ Context lists every hook file Grok reads for the launch directory, after the ins
 a plugin), the events and commands it registers, and whether each one runs. mdmanager only reports
 hooks. It never edits, deploys or turns off hook settings.
 
-Grok reads hook files in this order. When the same command is registered in several files, Grok
-runs it once, from the first file. Context marks the later copies as not run and warns, naming the
-file that runs it.
+Grok reads hook files in this order. When the same command is registered more than once, Grok
+runs it once per call, from the first copy whose matcher selects that call. Context lists a later
+copy as not run when earlier copies select every call it does: an earlier copy without a matcher or
+with the same matcher, or, for `SessionStart`, earlier copies that cover its `new` and `load`
+sources. Any other later copy runs for the calls the earlier ones leave, and Context notes which
+copy takes the rest. Context warns once per repeated command and names the files. A missing `env`
+and an empty one count as the same.
 
 1. `[[hooks.<Event>]]` tables in `$GROK_HOME/config.toml`.
 2. `$GROK_HOME/hooks/*.json`, alphabetically.
@@ -117,10 +121,14 @@ file that runs it.
 5. For each directory from the workspace root to the launch directory: `.claude/settings.json`,
    `.claude/settings.local.json`, `.grok/hooks/*.json`, then `.cursor/hooks.json`. Launched in
    your home folder or at the filesystem root, Grok reads no project hook files.
-6. Each enabled plugin's `hooks/hooks.json`: plugins installed with `grok plugin install`, then
-   those in `$GROK_HOME/plugins/` and the workspace root's `.grok/plugins/`. A plugin runs only
-   while `[plugins] enabled` names it and `[plugins] disabled` does not. A plugin's copy of a
-   command is its own and always runs.
+6. Each enabled plugin's `hooks/hooks.json`. Grok looks for plugins in this order: the workspace
+   root's `.grok/plugins/` and `.claude/plugins/`, `$GROK_HOME/plugins/`, `~/.claude/plugins/`,
+   plugins installed with `grok plugin install`, then each `[plugins] paths` folder. When two
+   plugins share a name, Grok loads only the first, even one an untrusted folder holds back.
+   Context lists the hidden plugin as not run. A plugin runs only while `[plugins] enabled` names
+   it, by name or ID, and `[plugins] disabled` does not; a `[plugins] paths` plugin is on unless
+   disabled, and Grok trusts it only inside your home folder. A plugin's copy of a command is its
+   own and never merges with another file's.
 
 What keeps a hook from running:
 
@@ -137,21 +145,28 @@ What keeps a hook from running:
   `[features] cursor_hook_entries` is on. It is off by default, and `GROK_CURSOR_HOOK_ENTRIES=1`
   turns it on. Such an entry also gives way to any other hook that runs the same command.
 - **Handlers Grok cannot run.** Grok skips handlers that are not `command` or `http`, such as
-  Claude's `prompt` and `agent` hooks, handlers that set `if`, and events it does not know, such as
-  Claude's `PermissionRequest`.
+  Claude's `prompt` and `agent` hooks, a command handler without a command, an http handler
+  without a url, handlers that set `if`, matchers that are not valid regular expressions, and
+  events it does not know, such as Claude's `PermissionRequest`.
 - **`SessionStart` matchers.** Grok's `SessionStart` matcher sees only `new` or `load`. A Claude
   matcher such as `startup|resume|clear|compact` never fires under Grok, so Context lists it as
-  not run. Context does not check matchers on other events.
+  not run. On other events Context checks only that a matcher is valid, not which calls it
+  selects.
 
 Context warns when Claude or Cursor hooks run. Grok runs them with `CLAUDE_PROJECT_DIR` set and
 without `CLAUDECODE` or any other Claude marker. A hook written for Claude therefore believes it
-runs under Claude unless it checks `GROK_AGENT` or `GROK_HOOK_EVENT`.
+runs under Claude unless it checks `GROK_AGENT` or `GROK_HOOK_EVENT`. When a repeated command has a
+copy in a Cursor `hooks.json`, Grok also reads its reply by Cursor's rules and keeps the stricter
+result; the duplicate warning says so.
+
+In the TUI, Grok's hook files are read on the reload worker: right after you switch to Grok the
+page shows **checking hook files…** until they arrive.
 
 Context does not model organization hooks (`managed_config.toml`, `requirements.toml`,
 `/etc/grok`, `allow_managed_hooks_only`), `hooks-paths`, agent frontmatter `hooks:`, hooks you
-turned off in Grok's Hooks tab (`~/.grok/disabled-hooks`), `[plugins] paths`, `.claude/plugins/`,
-plugin IDs in `[plugins] enabled`, or Cursor's matcher and field checks. When in doubt, compare
-with `grok inspect`.
+turned off in Grok's Hooks tab (`~/.grok/disabled-hooks`), plugins loaded with `--plugin-dir`,
+plugin manifests that move `hooks/hooks.json`, installed repositories holding several plugins, or
+Cursor's matcher and field checks. When in doubt, compare with `grok inspect`.
 
 ## Managed files
 

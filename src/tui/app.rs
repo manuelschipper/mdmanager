@@ -461,7 +461,8 @@ impl App {
                 self.inspection
                     .context
                     .hooks
-                    .get(*index)
+                    .as_ref()
+                    .and_then(|hooks| hooks.get(*index))
                     .map(|source| source.path.clone()),
                 false,
             ),
@@ -480,9 +481,12 @@ impl App {
                         ContextEntry::Source(index) => {
                             self.inspection.context.sources[*index].path == path
                         }
-                        ContextEntry::Hook(index) => {
-                            self.inspection.context.hooks[*index].path == path
-                        }
+                        ContextEntry::Hook(index) => self
+                            .inspection
+                            .context
+                            .hooks
+                            .as_ref()
+                            .is_some_and(|hooks| hooks[*index].path == path),
                         ContextEntry::Warnings | ContextEntry::Nested => false,
                     })
             })
@@ -741,7 +745,15 @@ impl App {
             }
             Some(ContextEntry::Nested) => self.context_nested_expanded ^= true,
             Some(ContextEntry::Hook(index)) => {
-                let source = &self.inspection.context.hooks[index];
+                let Some(source) = self
+                    .inspection
+                    .context
+                    .hooks
+                    .as_ref()
+                    .map(|hooks| &hooks[index])
+                else {
+                    return;
+                };
                 self.open(View::Info {
                     kind: DiagnosticKind::General,
                     title: format!("Grok hooks · {}", source.display),
@@ -820,6 +832,10 @@ impl App {
         // by the next one.
         self.watcher.invalidate();
         self.watcher.signature.observe_known(&self.inspection);
+        // Reading Grok's hook files waits for the reload worker; its refresh fills them in.
+        if self.context.audit.runtime == ContextRuntime::Grok {
+            self.watcher.request_refresh(false);
+        }
         self.context_entry_index = 0;
         self.context_nested_expanded = false;
         self.document.scroll = 0;

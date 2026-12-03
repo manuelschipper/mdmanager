@@ -4,9 +4,10 @@
 //!
 //! Unsupported: `managed_config.toml`, `requirements.toml` and `/etc/grok` hooks,
 //! `allow_managed_hooks_only`, `hooks-paths`, agent frontmatter `hooks:`, per-hook disables in
-//! `~/.grok/disabled-hooks`, `[plugins] paths`, `.claude/plugins/`, plugin IDs in
-//! `[plugins] enabled`, plugin manifests that move `hooks/hooks.json`, installed repositories
-//! holding several plugins, and Cursor's matcher, field-type and symlink checks on `hooks.json`.
+//! `~/.grok/disabled-hooks`, plugins loaded with `--plugin-dir` or `_meta.pluginDirs`, plugin
+//! manifests that move `hooks/hooks.json`, installed repositories holding several plugins,
+//! matchers on events other than `SessionStart` beyond "selects every call", and Cursor's
+//! matcher, field-type and symlink checks on `hooks.json`.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -21,6 +22,21 @@ use super::grok::{
 };
 use super::{ancestors_from, display_path};
 use crate::config::Paths;
+
+/// Hook files Grok reads in the home folder and in every project directory, relative to it.
+pub(crate) const GROK_HOOK_FILES: [&str; 3] = [
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".cursor/hooks.json",
+];
+
+/// Folders whose top-level `*.json` files are Grok hook files: `$GROK_HOME/hooks` and each
+/// project directory's `.grok/hooks`.
+pub(crate) const GROK_PROJECT_HOOK_DIRECTORY: &str = ".grok/hooks";
+
+/// Folders whose subfolders are plugins, relative to the workspace root (project) or the home
+/// folder (user); `$GROK_HOME/plugins` and `$GROK_HOME/installed-plugins` hold user plugins too.
+pub(crate) const GROK_PLUGIN_DIRECTORIES: [&str; 2] = [".grok/plugins", ".claude/plugins"];
 
 /// The runtime whose settings format a Grok hook file uses.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,7 +68,8 @@ impl GrokHookVendor {
 }
 
 /// One hook file that registers hooks for a session, or that Grok cannot parse, listed in
-/// Grok's order: the first copy of a command in this order is the one Grok runs.
+/// Grok's order: for each call, Grok runs a command from the first file whose matcher selects
+/// that call.
 #[derive(Clone, Debug)]
 pub(crate) struct GrokHookSource {
     pub(crate) path: PathBuf,
@@ -61,7 +78,7 @@ pub(crate) struct GrokHookSource {
     /// The plugin's name, for a plugin's `hooks/hooks.json`.
     pub(crate) plugin: Option<String>,
     /// Why Grok runs nothing from this file: folder trust, a compatibility cell, a plugin that
-    /// is off, the same file loaded earlier, or a file Grok cannot parse.
+    /// is off or hidden, the same file loaded earlier, or a file Grok cannot parse.
     pub(crate) skipped: Option<String>,
     pub(crate) handlers: Vec<GrokHookHandler>,
     pub(crate) content: Arc<str>,
@@ -76,16 +93,21 @@ pub(crate) struct GrokHookHandler {
     pub(crate) matcher: Option<String>,
     /// The command followed by its `args`, or an HTTP handler's URL.
     pub(crate) command: String,
-    /// Why Grok does not run this handler although its file loads.
+    /// Why Grok never runs this handler although its file loads.
     pub(crate) skipped: Option<String>,
+    /// For a handler that runs only for some calls because an earlier copy of the same command
+    /// takes the others: which copy that is.
+    pub(crate) note: Option<String>,
     /// What makes two handlers the same for Grok's run-once rule; `None` for handlers that
     /// never merge (plugins') and for Cursor's own entries, which are compared by shell words.
     identity: Option<String>,
+    /// The `SessionStart` sources this handler's matcher selects: `new`, then `load`.
+    session_sources: [bool; 2],
     cursor_entry: bool,
 }
 
 impl GrokHookSource {
-    /// Why `handler` does not run, if it does not: the file's reason first, then its own.
+    /// Why `handler` never runs, if it does not: the file's reason first, then its own.
     pub(crate) fn handler_reason<'a>(&'a self, handler: &'a GrokHookHandler) -> Option<&'a str> {
         self.skipped.as_deref().or(handler.skipped.as_deref())
     }
@@ -97,7 +119,7 @@ impl GrokHookSource {
             .count()
     }
 
-    /// `runs` when at least one handler runs, otherwise `not run`.
+    /// `runs` when at least one handler can run, otherwise `not run`.
     pub(crate) fn status(&self) -> &'static str {
         if self.running_handlers() > 0 {
             "runs"
@@ -145,6 +167,59 @@ fn grok_hook_event(key: &str) -> Option<&'static str> {
         .map(|(_, event)| *event)
 }
 
+/// The `SessionStart` sources Grok sends: `new` for a fresh session, `load` for a reopened one.
+const GROK_SESSION_SOURCES: [&str; 2] = ["new", "load"];
+
+/// A matcher Grok accepts, read as Grok reads it (`10-hooks.md` Matcher Syntax).
+enum GrokMatcher {
+    /// Only letters, digits, `_`, `-`, spaces, `,` and `|`: names compared exactly.
+    Names(Vec<String>),
+    Regex(regex::Regex),
+    /// Lookaround or a numbered backreference, which Grok compiles with fancy-regex.
+    Fancy(fancy_regex::Regex),
+}
+
+impl GrokMatcher {
+    /// Parses a matcher; `Err` carries the reason Grok refuses it.
+    fn parse(matcher: &str) -> Result<Self, String> {
+        if matcher
+            .chars()
+            .all(|character| character.is_alphanumeric() || "_- ,|".contains(character))
+        {
+            return Ok(Self::Names(
+                matcher
+                    .split(['|', ','])
+                    .map(|name| name.trim().to_owned())
+                    .collect(),
+            ));
+        }
+        if let Ok(regex) = regex::Regex::new(matcher) {
+            return Ok(Self::Regex(regex));
+        }
+        let fancy = ["(?=", "(?!", "(?<=", "(?<!"]
+            .iter()
+            .any(|lookaround| matcher.contains(lookaround))
+            || matcher
+                .as_bytes()
+                .windows(2)
+                .any(|pair| pair[0] == b'\\' && pair[1].is_ascii_digit() && pair[1] != b'0');
+        match fancy.then(|| fancy_regex::Regex::new(matcher)) {
+            Some(Ok(regex)) => Ok(Self::Fancy(regex)),
+            _ => Err(format!(
+                "Grok refuses the matcher {matcher:?}: it is not a valid regular expression"
+            )),
+        }
+    }
+
+    fn selects(&self, value: &str) -> bool {
+        match self {
+            Self::Names(names) => names.iter().any(|name| name == value),
+            Self::Regex(regex) => regex.is_match(value),
+            Self::Fancy(regex) => regex.is_match(value).unwrap_or(true),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum HookFileFormat {
     /// `[[hooks.<Event>]]` tables in `config.toml`.
@@ -178,13 +253,6 @@ impl HookFile {
             skipped: None,
         }
     }
-}
-
-/// Where Grok looks for hooks: fixed file names (present or not) and the `hooks/` directories
-/// whose top-level `*.json` files it reads.
-struct GrokHookLayout {
-    files: Vec<HookFile>,
-    directories: Vec<PathBuf>,
 }
 
 /// `*.json` files directly inside `directory`, alphabetical.
@@ -228,11 +296,78 @@ fn grok_plugin_name(directory: &Path) -> String {
         })
 }
 
-/// Plugins with a `hooks/hooks.json`: installed ones from the registry, then those copied into
-/// `$GROK_HOME/plugins/` and the workspace root's `.grok/plugins/`. Each is off until
-/// `[plugins] enabled` names it; installing adds it there.
-fn grok_plugin_hook_files(settings: &GrokSettings, project_root: Option<&Path>) -> Vec<HookFile> {
+/// Each `[plugins] paths` folder's `hooks/hooks.json`, present or not, for the TUI watcher.
+pub(crate) fn grok_plugin_path_hooks(paths: &Paths) -> Vec<PathBuf> {
+    grok_settings(paths)
+        .plugin_paths
+        .into_iter()
+        .map(|directory| directory.join("hooks/hooks.json"))
+        .collect()
+}
+
+/// One plugin Grok discovers, before its name is checked against higher-priority plugins.
+struct GrokPlugin {
+    directory: PathBuf,
+    name: String,
+    /// `project`, `user` or `config`, the scope a plugin ID starts with.
+    scope: &'static str,
+    /// A `[plugins] paths` plugin starts on; every other plugin is off until enabled.
+    on_by_default: bool,
+    /// Why Grok does not trust it, for a `[plugins] paths` folder outside the home folder.
+    untrusted: Option<String>,
+}
+
+/// Whether a `[plugins] enabled` or `disabled` entry names `plugin`: its name, or an ID
+/// `<scope>/<hash>/<name>` with the plugin's scope. Context cannot compute the hash, so any
+/// hash matches.
+fn grok_plugin_listed(entries: &[String], plugin: &GrokPlugin) -> bool {
+    entries.iter().any(|entry| {
+        let parts = entry.split('/').collect::<Vec<_>>();
+        *entry == plugin.name
+            || parts.len() == 3 && parts[0] == plugin.scope && parts[2] == plugin.name
+    })
+}
+
+/// Subfolders of `container`, alphabetical.
+fn grok_plugin_folders(container: &Path) -> Vec<PathBuf> {
+    let mut folders = fs::read_dir(container)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect::<Vec<_>>();
+    folders.sort();
+    folders
+}
+
+/// Plugins in Grok's priority order: the workspace root's `.grok/plugins` and
+/// `.claude/plugins`, `$GROK_HOME/plugins`, `~/.claude/plugins`, plugins installed with
+/// `grok plugin install`, then `[plugins] paths`. Observed with Grok 2.0.9.
+fn grok_plugins(
+    settings: &GrokSettings,
+    project_root: Option<&Path>,
+    paths: &Paths,
+) -> Vec<GrokPlugin> {
     let mut plugins = Vec::new();
+    let mut copied = |container: PathBuf, scope: &'static str| {
+        for directory in grok_plugin_folders(&container) {
+            plugins.push(GrokPlugin {
+                name: grok_plugin_name(&directory),
+                directory,
+                scope,
+                on_by_default: false,
+                untrusted: None,
+            });
+        }
+    };
+    if let Some(root) = project_root {
+        for container in GROK_PLUGIN_DIRECTORIES {
+            copied(root.join(container), "project");
+        }
+    }
+    copied(settings.home.join("plugins"), "user");
+    copied(paths.home.join(".claude/plugins"), "user");
     let registry = fs::read_to_string(settings.home.join("installed-plugins/registry.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok());
@@ -249,51 +384,71 @@ fn grok_plugin_hook_files(settings: &GrokSettings, project_root: Option<&Path>) 
             continue;
         };
         if let [name] = names.keys().collect::<Vec<_>>()[..] {
-            plugins.push((PathBuf::from(path), name.clone(), false));
+            plugins.push(GrokPlugin {
+                directory: PathBuf::from(path),
+                name: name.clone(),
+                scope: "user",
+                on_by_default: false,
+                untrusted: None,
+            });
         }
     }
-    let mut copied = |plugins_dir: PathBuf, project: bool| {
-        let mut directories = fs::read_dir(plugins_dir)
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
-            .collect::<Vec<_>>();
-        directories.sort();
-        for directory in directories {
-            let name = grok_plugin_name(&directory);
-            plugins.push((directory, name, project));
-        }
-    };
-    copied(settings.home.join("plugins"), false);
-    if let Some(root) = project_root {
-        copied(root.join(".grok/plugins"), true);
+    let home = fs::canonicalize(&paths.home).unwrap_or_else(|_| paths.home.clone());
+    for directory in &settings.plugin_paths {
+        let inside_home = fs::canonicalize(directory).is_ok_and(|path| path.starts_with(&home));
+        plugins.push(GrokPlugin {
+            name: grok_plugin_name(directory),
+            directory: directory.clone(),
+            scope: "config",
+            on_by_default: true,
+            untrusted: (!inside_home).then(|| {
+                "Grok does not trust a [plugins] paths folder outside your home folder".into()
+            }),
+        });
     }
     plugins
-        .into_iter()
-        .filter(|(directory, _, _)| directory.join("hooks/hooks.json").is_file())
-        .map(|(directory, name, project)| {
-            let skipped = if settings.disabled_plugins.contains(&name) {
-                Some(format!("[plugins] disabled lists the {name} plugin"))
-            } else if !settings.enabled_plugins.contains(&name) {
-                Some(format!(
-                    "the {name} plugin is off until [plugins] enabled lists it"
-                ))
-            } else {
-                None
-            };
-            HookFile {
-                plugin: Some(name),
-                skipped,
-                ..HookFile::new(
-                    directory.join("hooks/hooks.json"),
-                    GrokHookVendor::Plugin,
-                    project,
-                )
-            }
-        })
-        .collect()
+}
+
+/// Each plugin's `hooks/hooks.json`, with why it does not run: hidden by a higher-priority
+/// plugin of the same name, disabled, off, or untrusted.
+fn grok_plugin_hook_files(
+    settings: &GrokSettings,
+    project_root: Option<&Path>,
+    paths: &Paths,
+) -> Vec<HookFile> {
+    let mut winners: HashMap<String, PathBuf> = HashMap::new();
+    let mut files = Vec::new();
+    for plugin in grok_plugins(settings, project_root, paths) {
+        let hidden_by = winners.get(&plugin.name).cloned();
+        winners
+            .entry(plugin.name.clone())
+            .or_insert_with(|| plugin.directory.clone());
+        let hooks = plugin.directory.join("hooks/hooks.json");
+        if !hooks.is_file() {
+            continue;
+        }
+        let name = &plugin.name;
+        let skipped = if let Some(winner) = hidden_by {
+            Some(format!(
+                "Grok loads the {name} plugin from {} instead, which comes first",
+                grok_home_display(&winner, paths)
+            ))
+        } else if grok_plugin_listed(&settings.disabled_plugins, &plugin) {
+            Some(format!("[plugins] disabled lists the {name} plugin"))
+        } else if !plugin.on_by_default && !grok_plugin_listed(&settings.enabled_plugins, &plugin) {
+            Some(format!(
+                "the {name} plugin is off until [plugins] enabled lists it"
+            ))
+        } else {
+            plugin.untrusted
+        };
+        files.push(HookFile {
+            plugin: Some(plugin.name.clone()),
+            skipped,
+            ..HookFile::new(hooks, GrokHookVendor::Plugin, plugin.scope == "project")
+        });
+    }
+    files
 }
 
 /// Every hook file Grok reads for a session launched in `directory`, in Grok's order:
@@ -301,78 +456,60 @@ fn grok_plugin_hook_files(settings: &GrokSettings, project_root: Option<&Path>) 
 /// `settings.local.json`, `~/.cursor/hooks.json`, then for each directory from the workspace
 /// root to the launch directory its `.claude/settings*.json`, `.grok/hooks/*.json` and
 /// `.cursor/hooks.json`, then plugins.
-fn grok_hook_layout(
+fn grok_hook_files(
     settings: &GrokSettings,
     root: &Path,
     directory: &Path,
     paths: &Paths,
-) -> GrokHookLayout {
+) -> Vec<HookFile> {
     use GrokHookVendor::*;
-    let mut layout = GrokHookLayout {
-        files: vec![HookFile {
-            format: HookFileFormat::Toml,
-            ..HookFile::new(settings.home.join("config.toml"), Grok, false)
-        }],
-        directories: Vec::new(),
-    };
-    let hook_directory = |layout: &mut GrokHookLayout, directory: PathBuf, project: bool| {
-        layout.files.extend(
-            grok_hook_json_files(&directory)
+    let mut files = vec![HookFile {
+        format: HookFileFormat::Toml,
+        ..HookFile::new(settings.home.join("config.toml"), Grok, false)
+    }];
+    // In each folder: Claude's two settings files, the folder's Grok hook files, then Cursor's.
+    let folder = |files: &mut Vec<HookFile>, base: &Path, hooks: &Path, project: bool| {
+        let [settings, local, cursor] = GROK_HOOK_FILES;
+        for name in [settings, local] {
+            files.push(HookFile::new(base.join(name), Claude, project));
+        }
+        files.extend(
+            grok_hook_json_files(hooks)
                 .into_iter()
                 .map(|path| HookFile::new(path, Grok, project)),
         );
-        layout.directories.push(directory);
+        files.push(HookFile::new(base.join(cursor), Cursor, project));
     };
-    hook_directory(&mut layout, settings.home.join("hooks"), false);
-    for name in ["settings.json", "settings.local.json"] {
-        layout.files.push(HookFile::new(
-            paths.home.join(".claude").join(name),
-            Claude,
-            false,
-        ));
-    }
-    layout.files.push(HookFile {
-        cursor_entries: true,
-        ..HookFile::new(paths.home.join(".cursor/hooks.json"), Cursor, false)
-    });
+    // `$GROK_HOME/hooks` comes before the home folder's Claude settings.
+    files.extend(
+        grok_hook_json_files(&settings.home.join("hooks"))
+            .into_iter()
+            .map(|path| HookFile::new(path, Grok, false)),
+    );
+    folder(&mut files, &paths.home, Path::new(""), false);
     let project_dirs = grok_hook_project_dirs(root, directory, paths);
     for ancestor in &project_dirs {
-        for name in ["settings.json", "settings.local.json"] {
-            layout.files.push(HookFile::new(
-                ancestor.join(".claude").join(name),
-                Claude,
-                true,
-            ));
-        }
-        hook_directory(&mut layout, ancestor.join(".grok/hooks"), true);
-        layout.files.push(HookFile {
-            cursor_entries: ancestor == root,
-            ..HookFile::new(ancestor.join(".cursor/hooks.json"), Cursor, true)
-        });
+        folder(
+            &mut files,
+            ancestor,
+            &ancestor.join(GROK_PROJECT_HOOK_DIRECTORY),
+            true,
+        );
     }
-    layout.files.extend(grok_plugin_hook_files(
+    // Cursor's own entries run only from the home folder's and the project root's file.
+    let entry_files = [
+        paths.home.join(GROK_HOOK_FILES[2]),
+        root.join(GROK_HOOK_FILES[2]),
+    ];
+    for file in &mut files {
+        file.cursor_entries = file.vendor == Cursor && entry_files.contains(&file.path);
+    }
+    files.extend(grok_plugin_hook_files(
         settings,
         project_dirs.first().map(PathBuf::as_path),
+        paths,
     ));
-    layout
-}
-
-/// Files and `hooks/` directories the TUI watches so a hook change reloads Context: every
-/// fixed-name hook file Grok probes, present or not, plus the plugin registry.
-pub(crate) fn grok_hook_watch_paths(
-    paths: &Paths,
-    directory: &Path,
-) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let settings = grok_settings(paths);
-    let (root, _) = grok_workspace_root(directory, paths);
-    let layout = grok_hook_layout(&settings, &root, directory, paths);
-    let mut files = layout
-        .files
-        .into_iter()
-        .map(|file| file.path)
-        .collect::<Vec<_>>();
-    files.push(settings.home.join("installed-plugins/registry.json"));
-    (files, layout.directories)
+    files
 }
 
 /// How a relative command resolves, so copies Grok runs once compare equal: a bare name runs
@@ -429,36 +566,36 @@ fn cursor_hook_file_refusal(
     None
 }
 
-/// Whether a `SessionStart` matcher selects a start source Grok sends: `new` for a fresh session
-/// or `load` for a reopened one. A matcher of plain names lists them, split by `|` or `,`;
-/// anything else is a regular expression. One the `regex` crate cannot compile, such as a
-/// lookaround Grok's fancy-regex accepts, counts as matching.
-fn grok_session_start_matches(matcher: &str) -> bool {
-    let names = matcher
-        .chars()
-        .all(|character| character.is_alphanumeric() || "_- ,|".contains(character));
-    if names {
-        return matcher
-            .split(['|', ','])
-            .map(str::trim)
-            .any(|name| name == "new" || name == "load");
-    }
-    regex::Regex::new(matcher).map_or(true, |regex| {
-        regex.is_match("new") || regex.is_match("load")
+/// A field that asks for something: not absent, `null`, `false`, empty text, list or object.
+fn grok_hook_field_set(handler: &Value, field: &str) -> bool {
+    handler.get(field).is_some_and(|value| match value {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+        Value::Bool(true) | Value::Number(_) => true,
     })
 }
 
-/// A handler inside a matcher group.
+/// A handler inside a matcher group; `matcher` is the group's matcher as Grok reads it, or
+/// the reason Grok refuses it.
 fn grok_hook_handler(
     handler: &Value,
     key: &str,
     event: Option<&'static str>,
-    matcher: Option<String>,
+    matcher: (Option<String>, Result<Option<&GrokMatcher>, &str>),
     file: &HookFile,
     workspace_root: &Path,
 ) -> GrokHookHandler {
+    let (matcher_text, parsed) = matcher;
     let kind = handler.get("type").and_then(Value::as_str).unwrap_or("");
-    let text = |field: &str| handler.get(field).and_then(Value::as_str).unwrap_or("");
+    let text = |field: &str| {
+        handler
+            .get(field)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+    };
     let command = match kind {
         "http" => text("url").to_owned(),
         _ => {
@@ -475,12 +612,10 @@ fn grok_hook_handler(
                 .join(" ")
         }
     };
-    let asks_for_if = handler.get("if").is_some_and(|value| match value {
-        Value::Null | Value::Bool(false) => false,
-        Value::String(text) => !text.is_empty(),
-        Value::Array(items) => !items.is_empty(),
-        Value::Object(fields) => !fields.is_empty(),
-        _ => true,
+    let session_sources = GROK_SESSION_SOURCES.map(|source| {
+        parsed
+            .as_ref()
+            .is_ok_and(|matcher| matcher.is_none_or(|matcher| matcher.selects(source)))
     });
     let skipped = if event.is_none() {
         Some(format!("Grok does not know the {key} event"))
@@ -493,17 +628,25 @@ fn grok_hook_handler(
                 kind
             }
         ))
-    } else if asks_for_if {
+    } else if kind == "command" && text("command").is_empty() {
+        Some("Grok refuses a command handler without a command".into())
+    } else if kind == "http" && text("url").is_empty() {
+        Some("Grok refuses an http handler without a url".into())
+    } else if grok_hook_field_set(handler, "if") {
         Some("Grok skips a handler that sets `if`".into())
-    } else if event == Some("SessionStart")
-        && matcher
-            .as_deref()
-            .is_some_and(|matcher| !grok_session_start_matches(matcher))
-    {
+    } else if let Err(reason) = parsed {
+        Some(reason.to_owned())
+    } else if event == Some("SessionStart") && session_sources == [false, false] {
         Some("Grok's SessionStart matcher sees only new or load, never Claude's startup, resume, clear or compact, so this matcher never fires".into())
     } else {
         None
     };
+    // Grok compares the effective `env`, so a missing or empty one is the same.
+    let env = handler
+        .get("env")
+        .filter(|env| env.as_object().is_some_and(|env| !env.is_empty()))
+        .map(Value::to_string)
+        .unwrap_or_default();
     let identity = (file.vendor != GrokHookVendor::Plugin).then(|| {
         let target = if kind == "http" {
             command.clone()
@@ -511,21 +654,23 @@ fn grok_hook_handler(
             grok_hook_command_identity(text("command"), file, workspace_root)
         };
         format!(
-            "{}\u{0}{target}\u{0}{}\u{0}{}",
+            "{}\u{0}{kind}\u{0}{target}\u{0}{}\u{0}{env}",
             event.unwrap_or(key),
             handler
                 .get("args")
+                .filter(|args| !args.is_null())
                 .map(Value::to_string)
                 .unwrap_or_default(),
-            handler.get("env").map(Value::to_string).unwrap_or_default(),
         )
     });
     GrokHookHandler {
         event: event.unwrap_or(key).to_owned(),
-        matcher,
+        matcher: matcher_text,
         command,
         skipped,
+        note: None,
         identity,
+        session_sources,
         cursor_entry: false,
     }
 }
@@ -536,7 +681,7 @@ fn grok_hook_label(handler: &Value) -> String {
         handler
             .get(name)
             .and_then(Value::as_str)
-            .filter(|text| !text.is_empty())
+            .filter(|text| !text.trim().is_empty())
     };
     field("command").map_or_else(
         || {
@@ -571,6 +716,8 @@ fn cursor_hook_entry(
         Some(refusal.to_owned())
     } else if entry.get("type").and_then(Value::as_str) == Some("prompt") {
         Some("Grok does not run Cursor prompt entries yet".into())
+    } else if command == "(no command)" {
+        Some("Grok refuses a Cursor entry without a command".into())
     } else {
         None
     };
@@ -583,7 +730,9 @@ fn cursor_hook_entry(
             .map(str::to_owned),
         command,
         skipped,
+        note: None,
         identity: None,
+        session_sources: [true, true],
         cursor_entry: true,
     }
 }
@@ -629,8 +778,19 @@ fn grok_hook_handlers(
                     .and_then(Value::as_str)
                     .filter(|matcher| !matcher.is_empty() && *matcher != "*")
                     .map(str::to_owned);
+                let parsed = matcher.as_deref().map(GrokMatcher::parse).transpose();
                 handlers.extend(group.iter().map(|handler| {
-                    grok_hook_handler(handler, key, event, matcher.clone(), file, workspace_root)
+                    grok_hook_handler(
+                        handler,
+                        key,
+                        event,
+                        (
+                            matcher.clone(),
+                            parsed.as_ref().map(Option::as_ref).map_err(String::as_str),
+                        ),
+                        file,
+                        workspace_root,
+                    )
                 }));
             } else if file.vendor == GrokHookVendor::Cursor {
                 handlers.push(cursor_hook_entry(
@@ -650,7 +810,9 @@ fn grok_hook_handlers(
                         "an entry without a `hooks` list is a load error; Grok never runs it"
                             .into(),
                     ),
+                    note: None,
                     identity: None,
+                    session_sources: [true, true],
                     cursor_entry: false,
                 });
             }
@@ -659,10 +821,14 @@ fn grok_hook_handlers(
     Ok(handlers)
 }
 
-/// Marks every copy after the first of a handler Grok runs once, and every Cursor entry whose
-/// command another running hook already runs. Returns one duplicate warning per command.
+/// Applies Grok's run-once rule. For each call, Grok selects the matcher groups that match it
+/// and runs each command once, from the first copy in Grok's order. A later copy never runs
+/// when earlier copies select every call it selects: an earlier copy without a matcher, one
+/// with the same matcher, or for `SessionStart` earlier copies that cover its sources. Any
+/// other later copy runs for the calls the earlier ones leave, and gets a note. A Cursor entry
+/// gives way to any other running hook with the same shell words. Returns one warning per
+/// command registered more than once.
 fn mark_grok_hook_duplicates(sources: &mut [GrokHookSource]) -> Vec<String> {
-    // (source, handler) of each running handler that can merge, in Grok's order.
     let running = |sources: &[GrokHookSource]| {
         sources
             .iter()
@@ -677,37 +843,113 @@ fn mark_grok_hook_duplicates(sources: &mut [GrokHookSource]) -> Vec<String> {
             })
             .collect::<Vec<_>>()
     };
-    let mut first: HashMap<String, (usize, usize)> = HashMap::new();
-    // Each runner's (source, handler) with the sources of the copies it stands for.
-    let mut copies: Vec<((usize, usize), Vec<usize>)> = Vec::new();
-    let mut record = |runner: (usize, usize), copy: usize| match copies
-        .iter_mut()
-        .find(|(candidate, _)| *candidate == runner)
-    {
-        Some((_, sources)) => sources.push(copy),
-        None => copies.push((runner, vec![copy])),
-    };
+    // Copies of each command, in Grok's order.
+    let mut groups: Vec<(String, Vec<(usize, usize)>)> = Vec::new();
     for (source_index, handler_index) in running(sources) {
-        let Some(identity) = sources[source_index].handlers[handler_index]
-            .identity
-            .clone()
-        else {
+        let Some(identity) = &sources[source_index].handlers[handler_index].identity else {
             continue;
         };
-        match first.get(&identity) {
-            Some(&runner) => {
-                sources[source_index].handlers[handler_index].skipped = Some(format!(
-                    "same command as in {}; Grok runs it once, from there",
-                    sources[runner.0].display
-                ));
-                record(runner, source_index);
-            }
-            None => {
-                first.insert(identity, (source_index, handler_index));
-            }
+        match groups
+            .iter_mut()
+            .find(|(candidate, _)| candidate == identity)
+        {
+            Some((_, copies)) => copies.push((source_index, handler_index)),
+            None => groups.push((identity.clone(), vec![(source_index, handler_index)])),
         }
     }
-    // A Cursor entry gives way to any other running hook with the same shell words.
+    let mut warnings = Vec::new();
+    for (_, copies) in groups.iter().filter(|(_, copies)| copies.len() > 1) {
+        let mut always_first = true;
+        for (position, &(source_index, handler_index)) in copies.iter().enumerate().skip(1) {
+            let later = &sources[source_index].handlers[handler_index];
+            let earlier = &copies[..position];
+            let handler = |&(source, handler): &(usize, usize)| &sources[source].handlers[handler];
+            let covering = if later.event == "SessionStart" {
+                let covered = (0..GROK_SESSION_SOURCES.len()).all(|source| {
+                    !later.session_sources[source]
+                        || earlier
+                            .iter()
+                            .any(|copy| handler(copy).session_sources[source])
+                });
+                covered.then(|| {
+                    earlier
+                        .iter()
+                        .filter(|copy| {
+                            (0..GROK_SESSION_SOURCES.len()).any(|source| {
+                                later.session_sources[source]
+                                    && handler(copy).session_sources[source]
+                            })
+                        })
+                        .map(|copy| copy.0)
+                        .collect::<Vec<_>>()
+                })
+            } else {
+                earlier
+                    .iter()
+                    .find(|copy| {
+                        handler(copy).matcher.is_none() || handler(copy).matcher == later.matcher
+                    })
+                    .map(|copy| vec![copy.0])
+            };
+            let names = |indices: &mut dyn Iterator<Item = usize>| {
+                let mut seen = HashSet::new();
+                let names = indices
+                    .filter(|index| seen.insert(*index))
+                    .map(|index| sources[index].display.as_str())
+                    .collect::<Vec<_>>();
+                grok_join_names(&names)
+            };
+            match covering {
+                Some(indices) => {
+                    let skipped = format!(
+                        "same command as in {}, whose matcher selects every call this one does; Grok runs it once per call, from there",
+                        names(&mut indices.into_iter())
+                    );
+                    sources[source_index].handlers[handler_index].skipped = Some(skipped);
+                }
+                None => {
+                    always_first = false;
+                    let note = format!(
+                        "runs only for calls the matcher of the same command in {} does not select; Grok runs a command once per call, from the first file whose matcher selects the call",
+                        names(&mut earlier.iter().map(|copy| copy.0))
+                    );
+                    sources[source_index].handlers[handler_index].note = Some(note);
+                }
+            }
+        }
+        let (first_source, first_handler) = copies[0];
+        let first = &sources[first_source].handlers[first_handler];
+        let mut seen = HashSet::new();
+        let files = copies
+            .iter()
+            .filter(|copy| seen.insert(copy.0))
+            .map(|copy| sources[copy.0].display.as_str())
+            .collect::<Vec<_>>();
+        let mut warning = if always_first {
+            format!(
+                "Grok runs the {} hook `{}` once, from {}; it is also registered in {}",
+                first.event,
+                first.command,
+                files[0],
+                grok_join_names(&files[1..])
+            )
+        } else {
+            format!(
+                "Grok runs the {} hook `{}` once per call, from the first of {} whose matcher selects the call",
+                first.event,
+                first.command,
+                grok_join_names(&files)
+            )
+        };
+        if copies
+            .iter()
+            .any(|copy| sources[copy.0].vendor == GrokHookVendor::Cursor)
+        {
+            warning.push_str("; with a copy from a Cursor hooks.json, Grok reads its reply by Cursor's rules too and keeps the stricter result");
+        }
+        warnings.push(warning);
+    }
+
     let running_now = running(sources);
     for &(source_index, handler_index) in &running_now {
         let entry = &sources[source_index].handlers[handler_index];
@@ -725,34 +967,17 @@ fn mark_grok_hook_duplicates(sources: &mut [GrokHookSource]) -> Vec<String> {
                     && other.event == entry.event
                     && other.command.split_whitespace().eq(words.iter().copied())
             });
-        if let Some(runner) = runner {
-            sources[source_index].handlers[handler_index].skipped = Some(format!(
-                "Grok runs the same command from {} instead",
-                sources[runner.0].display
+        if let Some((runner_source, _)) = runner {
+            let runner = sources[runner_source].display.clone();
+            let entry = &mut sources[source_index].handlers[handler_index];
+            entry.skipped = Some(format!("Grok runs the same command from {runner} instead"));
+            warnings.push(format!(
+                "Grok runs the {} hook `{}` from {runner}, not as the Cursor entry in {}",
+                entry.event, entry.command, sources[source_index].display
             ));
-            record(runner, source_index);
         }
     }
-    copies
-        .into_iter()
-        .map(|((source_index, handler_index), others)| {
-            let runner = &sources[source_index];
-            let handler = &runner.handlers[handler_index];
-            let mut seen = HashSet::new();
-            let others = others
-                .into_iter()
-                .filter(|index| seen.insert(*index))
-                .map(|index| sources[index].display.as_str())
-                .collect::<Vec<_>>();
-            format!(
-                "Grok runs the {} hook `{}` once, from {}; it is also registered in {}",
-                handler.event,
-                handler.command,
-                runner.display,
-                grok_join_names(&others)
-            )
-        })
-        .collect()
+    warnings
 }
 
 fn grok_join_names(names: &[&str]) -> String {
@@ -764,20 +989,21 @@ fn grok_join_names(names: &[&str]) -> String {
 
 /// Grok's hook sources for a session launched in `directory`, in Grok's order, with warnings
 /// for Claude and Cursor hooks that run under Grok, commands registered in several sources,
-/// and an untrusted folder holding back an interactive session's hooks.
+/// and an untrusted folder holding back an interactive session's hooks. Reads and parses every
+/// hook file, so the TUI calls it only on its reload worker.
 pub(super) fn resolve_grok_hooks(
-    settings: &GrokSettings,
     directory: &Path,
     paths: &Paths,
 ) -> (Vec<GrokHookSource>, Vec<String>) {
+    let settings = grok_settings(paths);
     let (root, in_repo) = grok_workspace_root(directory, paths);
-    let trusted = grok_folder_trusted(settings, &root, in_repo, paths);
+    let trusted = grok_folder_trusted(&settings, &root, in_repo, paths);
     // The launch directory's own spelling, ".", would not say which folder to trust.
     let root_display = grok_home_display(&root, paths);
     let trust_file = grok_home_display(&settings.home.join("trusted_folders.toml"), paths);
     let mut loaded = HashMap::new();
     let mut sources = Vec::new();
-    for file in grok_hook_layout(settings, &root, directory, paths).files {
+    for file in grok_hook_files(&settings, &root, directory, paths) {
         let Ok(content) = fs::read_to_string(&file.path) else {
             continue;
         };
@@ -802,7 +1028,7 @@ pub(super) fn resolve_grok_hooks(
                     .map(|original: &String| format!("same file as {original}; Grok loads it once"))
             }
         });
-        let handlers = match grok_hook_handlers(&file, &content, settings, &root) {
+        let handlers = match grok_hook_handlers(&file, &content, &settings, &root) {
             // A file that registers no hooks, such as a settings file without `hooks`, is no
             // hook source.
             Ok(handlers) if handlers.is_empty() => continue,
@@ -828,6 +1054,7 @@ pub(super) fn resolve_grok_hooks(
         });
     }
 
+    let duplicates = mark_grok_hook_duplicates(&mut sources);
     let mut warnings = Vec::new();
     for (vendor, cell, variable) in [
         (
@@ -849,17 +1076,13 @@ pub(super) fn resolve_grok_hooks(
         if running.is_empty() {
             continue;
         }
-        let marker = match vendor {
-            GrokHookVendor::Claude => "no Claude marker such as CLAUDECODE",
-            _ => "no sign of Grok in their input",
-        };
         warnings.push(format!(
-            "Grok runs {} hooks from {}: they run with CLAUDE_PROJECT_DIR set and {marker}, so a hook cannot tell it runs under Grok unless it checks GROK_AGENT or GROK_HOOK_EVENT; {cell} = false or {variable}=0 turns them off",
+            "Grok runs {} hooks from {}: they run with CLAUDE_PROJECT_DIR set and no Claude marker such as CLAUDECODE, so a hook cannot tell it runs under Grok unless it checks GROK_AGENT or GROK_HOOK_EVENT; {cell} = false or {variable}=0 turns them off",
             vendor.label(),
             grok_join_names(&running),
         ));
     }
-    warnings.extend(mark_grok_hook_duplicates(&mut sources));
+    warnings.extend(duplicates);
     if !trusted && sources.iter().any(|source| source.running_handlers() > 0) {
         warnings.push(format!(
             "Grok waits until {root_display} is trusted in {trust_file} before an interactive session runs your own hooks; headless grok -p runs them anyway"
@@ -871,7 +1094,6 @@ pub(super) fn resolve_grok_hooks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::grok::grok_settings;
     use std::process::Command;
     use tempfile::TempDir;
 
@@ -935,7 +1157,7 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let config = "[[hooks.SessionStart]]\nhooks = [{ type = \"command\", command = \"/bin/h.sh config\" }, { type = \"command\", command = \"/bin/h.sh dup\" }]\n\n[plugins]\nenabled = [\"marker\"]\n";
+        let config = "[[hooks.SessionStart]]\nhooks = [{ type = \"command\", command = \"/bin/h.sh config\" }, { type = \"command\", command = \"/bin/h.sh dup\" }]\n\n[plugins]\nenabled = [\"marker\", \"demo\", \"claude-plugin\"]\npaths = [\"~/custom/tool\"]\n";
         write(&home.join(".grok/config.toml"), config);
         write(
             &home.join(".grok/hooks/b.json"),
@@ -989,7 +1211,27 @@ mod tests {
             &home.join(".grok/plugins/idle/hooks/hooks.json"),
             &hook_json(&[("Stop", &["idle"])]),
         );
-        let resolve = || resolve_grok_hooks(&grok_settings(&paths), &cwd, &paths);
+        // A project plugin hides a user plugin of the same name; `[plugins] paths` and
+        // `~/.claude/plugins` load plugins too.
+        for (folder, label) in [
+            (repo.join(".grok/plugins/demo-project"), "demo-project"),
+            (home.join(".grok/plugins/demo-user"), "demo-user"),
+        ] {
+            write(&folder.join("plugin.json"), r#"{"name":"demo"}"#);
+            write(
+                &folder.join("hooks/hooks.json"),
+                &hook_json(&[("Stop", &[label])]),
+            );
+        }
+        write(
+            &home.join(".claude/plugins/claude-plugin/hooks/hooks.json"),
+            &hook_json(&[("Stop", &["claude-plugin"])]),
+        );
+        write(
+            &home.join("custom/tool/hooks/hooks.json"),
+            &hook_json(&[("Stop", &["custom-tool"])]),
+        );
+        let resolve = || resolve_grok_hooks(&cwd, &paths);
 
         // Untrusted: project files wait for folder trust; your own hooks still run headless.
         let (sources, warnings) = resolve();
@@ -1029,8 +1271,12 @@ mod tests {
                 "~/work/repo/.grok/hooks/p.json",
                 "~/work/repo/.cursor/hooks.json",
                 "./.grok/hooks/s.json",
-                "~/.grok/installed-plugins/marker-1/hooks/hooks.json",
+                "~/work/repo/.grok/plugins/demo-project/hooks/hooks.json",
+                "~/.grok/plugins/demo-user/hooks/hooks.json",
                 "~/.grok/plugins/idle/hooks/hooks.json",
+                "~/.claude/plugins/claude-plugin/hooks/hooks.json",
+                "~/.grok/installed-plugins/marker-1/hooks/hooks.json",
+                "~/custom/tool/hooks/hooks.json",
             ]
         );
         assert_eq!(
@@ -1089,6 +1335,27 @@ mod tests {
             reason(&sources, "~/.grok/plugins/idle/hooks/hooks.json", "idle")
                 .is_some_and(|reason| reason.contains("[plugins] enabled"))
         );
+        assert!(
+            reason(
+                &sources,
+                "~/.grok/plugins/demo-user/hooks/hooks.json",
+                "demo-user"
+            )
+            .is_some_and(|reason| reason.contains("~/work/repo/.grok/plugins/demo-project"))
+        );
+        for (display, label) in [
+            (
+                "~/work/repo/.grok/plugins/demo-project/hooks/hooks.json",
+                "demo-project",
+            ),
+            (
+                "~/.claude/plugins/claude-plugin/hooks/hooks.json",
+                "claude-plugin",
+            ),
+            ("~/custom/tool/hooks/hooks.json", "custom-tool"),
+        ] {
+            assert_eq!(reason(&sources, display, label), None, "{display}");
+        }
         let foreign = |vendor: &str| {
             warnings
                 .iter()
@@ -1144,6 +1411,141 @@ mod tests {
             !warnings
                 .iter()
                 .any(|warning| warning.starts_with("Grok runs Claude hooks from"))
+        );
+    }
+
+    #[test]
+    fn grok_runs_each_command_once_per_call_from_the_first_matching_copy() {
+        let temp = TempDir::new().unwrap();
+        let home = fs::canonicalize(temp.path()).unwrap();
+        let paths = Paths::for_home(&home);
+        let group = |matcher: &str, handler: &str| {
+            format!(r#"{{"matcher":{matcher:?},"hooks":[{handler}]}}"#)
+        };
+        let command =
+            |label: &str| format!(r#"{{"type":"command","command":"/bin/h.sh {label}"}}"#);
+        let file = |event: &str, groups: &[String]| {
+            format!(r#"{{"hooks":{{"{event}":[{}]}}}}"#, groups.join(","))
+        };
+        write(
+            &home.join(".grok/hooks/a.json"),
+            &file(
+                "SessionStart",
+                &[
+                    group("load", &command("by-source")),
+                    group("", &command("covered")),
+                    group(
+                        "*",
+                        r#"{"type":"command","command":"/bin/h.sh","args":["env"]}"#,
+                    ),
+                ],
+            ),
+        );
+        write(
+            &home.join(".grok/hooks/b.json"),
+            &file(
+                "PreToolUse",
+                &[
+                    group("Bash", &command("tool")),
+                    group("Edit", &command("edit")),
+                ],
+            ),
+        );
+        write(
+            &home.join(".claude/settings.json"),
+            &format!(
+                r#"{{"hooks":{{"SessionStart":[{},{},{}],"PreToolUse":[{},{}]}}}}"#,
+                group("new", &command("by-source")),
+                group("new", &command("covered")),
+                group(
+                    "*",
+                    r#"{"type":"command","command":"/bin/h.sh","args":["env"],"env":{}}"#
+                ),
+                group("Edit", &command("tool")),
+                group("Edit", &command("edit")),
+            ),
+        );
+        write(
+            &home.join(".cursor/hooks.json"),
+            &file("sessionStart", &[group("load|new", &command("by-source"))]),
+        );
+        // Handlers and matchers Grok refuses, and a lookahead that never selects new or load.
+        write(
+            &home.join(".grok/hooks/c.json"),
+            &file(
+                "Stop",
+                &[
+                    group(
+                        "",
+                        r#"{"type":"command"},{"type":"command","command":" "},{"type":"http"}"#,
+                    ),
+                    group("(", &command("invalid")),
+                ],
+            )
+            .replace(
+                "]}}",
+                &format!(
+                    r#"],"SessionStart":[{}]}}}}"#,
+                    group("(?=startup)", &command("lookahead"))
+                ),
+            ),
+        );
+        let launch = home.join("work");
+        fs::create_dir_all(&launch).unwrap();
+        let (sources, warnings) = resolve_grok_hooks(&launch, &paths);
+        let (source, handler) = handler(&sources, "~/.claude/settings.json", "by-source");
+        // An earlier copy selects only `load`, so a new session runs the Claude copy.
+        assert_eq!(source.handler_reason(handler), None);
+        assert!(
+            handler
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("~/.grok/hooks/a.json"))
+        );
+        // Earlier copies covering both sources leave nothing for the Cursor copy.
+        assert!(
+            reason(&sources, "~/.cursor/hooks.json", "by-source").is_some_and(
+                |reason| reason.contains("~/.grok/hooks/a.json and ~/.claude/settings.json")
+            )
+        );
+        assert!(
+            reason(&sources, "~/.claude/settings.json", "covered")
+                .is_some_and(|reason| reason.contains("~/.grok/hooks/a.json"))
+        );
+        // A missing env and an empty one are the same handler.
+        assert!(reason(&sources, "~/.claude/settings.json", "env").is_some());
+        // On other events, only a missing or identical matcher covers a later copy.
+        assert_eq!(reason(&sources, "~/.claude/settings.json", "tool"), None);
+        assert!(reason(&sources, "~/.claude/settings.json", "edit").is_some());
+        assert!(warnings.iter().any(|warning| {
+            warning.contains("`/bin/h.sh by-source` once per call, from the first of")
+                && warning.contains("Cursor's rules")
+        }));
+        assert!(warnings.iter().any(|warning| {
+            warning.contains("`/bin/h.sh covered` once, from ~/.grok/hooks/a.json")
+        }));
+        let c = sources
+            .iter()
+            .find(|source| source.display == "~/.grok/hooks/c.json")
+            .unwrap();
+        assert_eq!(c.status(), "not run", "{:#?}", c.handlers);
+        assert!(
+            reason(&sources, "~/.grok/hooks/c.json", "invalid")
+                .is_some_and(|reason| reason.contains("not a valid regular expression"))
+        );
+        assert!(
+            reason(&sources, "~/.grok/hooks/c.json", "lookahead")
+                .is_some_and(|reason| reason.contains("new or load"))
+        );
+        // The Claude file still runs a hook, so its foreign-origin warning stays; a file whose
+        // every copy is merged away gets none.
+        assert!(warnings.iter().any(|warning| {
+            warning.starts_with("Grok runs Claude hooks from ~/.claude/settings.json")
+        }));
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning.starts_with("Grok runs Cursor hooks"))
         );
     }
 }

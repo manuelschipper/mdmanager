@@ -81,8 +81,18 @@ pub(super) fn render_context(
         ContextScanStatus::Complete { unreadable } => !unreadable.is_empty(),
         _ => false,
     };
+    let hooks = input
+        .inspection
+        .context
+        .hooks
+        .as_deref()
+        .unwrap_or_default();
+    // Grok's hooks are read on the reload worker after a runtime switch.
+    let hooks_pending = input.inspection.context.runtime == ContextRuntime::Grok
+        && input.inspection.context.hooks.is_none();
     if input.inspection.context.sources.is_empty()
-        && input.inspection.context.hooks.is_empty()
+        && hooks.is_empty()
+        && !hooks_pending
         && !scan_in_progress
         && input.inspection.context.warnings.is_empty()
         && !has_scan_errors
@@ -112,29 +122,28 @@ pub(super) fn render_context(
         );
         return None;
     }
-    let (list_area, detail_area) = if input.inspection.context.sources.is_empty()
-        && input.inspection.context.hooks.is_empty()
-    {
-        (area, None)
-    } else if area.width >= 100 {
-        let [list, _, detail] = Layout::horizontal([
-            Constraint::Percentage(45),
-            Constraint::Length(1),
-            Constraint::Min(40),
-        ])
-        .areas(area);
-        (list, Some(detail))
-    } else if area.height >= 30 {
-        let [list, _, detail] = Layout::vertical([
-            Constraint::Percentage(45),
-            Constraint::Length(1),
-            Constraint::Min(12),
-        ])
-        .areas(area);
-        (list, Some(detail))
-    } else {
-        (area, None)
-    };
+    let (list_area, detail_area) =
+        if input.inspection.context.sources.is_empty() && hooks.is_empty() {
+            (area, None)
+        } else if area.width >= 100 {
+            let [list, _, detail] = Layout::horizontal([
+                Constraint::Percentage(45),
+                Constraint::Length(1),
+                Constraint::Min(40),
+            ])
+            .areas(area);
+            (list, Some(detail))
+        } else if area.height >= 30 {
+            let [list, _, detail] = Layout::vertical([
+                Constraint::Percentage(45),
+                Constraint::Length(1),
+                Constraint::Min(12),
+            ])
+            .areas(area);
+            (list, Some(detail))
+        } else {
+            (area, None)
+        };
     (*context_preview) = detail_area.is_some();
     let entries = context_entries(&input.inspection.context, input.context_nested_expanded);
     let selected = entries.get(input.context_entry_index).copied();
@@ -266,8 +275,16 @@ pub(super) fn render_context(
         }
         items.push(ListItem::new(""));
     }
-    let hooks = &input.inspection.context.hooks;
-    if !hooks.is_empty() {
+    if hooks_pending {
+        items.push(ListItem::new(Line::styled(
+            "HOOKS",
+            Style::new().add_modifier(Modifier::BOLD),
+        )));
+        items.push(ListItem::new(Line::styled(
+            "  checking hook files…",
+            Style::new().fg(active_theme().muted),
+        )));
+    } else if !hooks.is_empty() {
         let running = hooks
             .iter()
             .map(GrokHookSource::running_handlers)
@@ -474,6 +491,9 @@ pub(super) fn hook_source_summary(source: &GrokHookSource) -> String {
             && let Some(reason) = &handler.skipped
         {
             lines.push(format!("           not run · {reason}"));
+        }
+        if let Some(note) = &handler.note {
+            lines.push(format!("           {note}"));
         }
     }
     lines.join("\n")
@@ -843,7 +863,7 @@ pub(super) fn context_entries(audit: &Audit, nested_expanded: bool) -> Vec<Conte
     if !audit.warnings.is_empty() {
         entries.insert(0, ContextEntry::Warnings);
     }
-    entries.extend((0..audit.hooks.len()).map(ContextEntry::Hook));
+    entries.extend((0..audit.hooks.as_ref().map_or(0, Vec::len)).map(ContextEntry::Hook));
     if audit.runtime == ContextRuntime::Claude
         && audit
             .sources
@@ -872,6 +892,7 @@ mod tests {
     use super::super::*;
     use super::*;
     use std::fs;
+    use std::time::{Duration, Instant};
 
     use ratatui::{Terminal, backend::TestBackend};
 
@@ -992,12 +1013,20 @@ mod tests {
                 .unwrap(),
         );
         app.open(View::Context);
+        // Switching reads no hook file on the input thread; the reload worker fills them in.
+        assert!(app.inspection.context.hooks.is_none());
+        assert!(draw_at(&mut app, 80, 24).contains("checking hook files"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.inspection.context.hooks.is_none() && Instant::now() < deadline {
+            app.poll_reload();
+            std::thread::yield_now();
+        }
         let hook_entry = |app: &App, path: &std::path::Path| {
+            let hooks = app.inspection.context.hooks.as_ref().unwrap();
             context_entries(&app.inspection.context, false)
                 .iter()
                 .position(|entry| {
-                    matches!(entry, ContextEntry::Hook(index)
-                        if app.inspection.context.hooks[*index].path == path)
+                    matches!(entry, ContextEntry::Hook(index) if hooks[*index].path == path)
                 })
                 .unwrap()
         };

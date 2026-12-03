@@ -8,12 +8,17 @@
   `hooks.json`, project files from the workspace root down, and enabled plugins. Each file shows
   its origin and every event and command, and says why a hook does not run: folder trust, a
   `[compat.claude] hooks` or `[compat.cursor] hooks` cell, Cursor's own entries while
-  `[features] cursor_hook_entries` is off, a plugin that is off, a Claude `SessionStart` matcher
-  such as `startup|resume` that never fires under Grok, or a later copy of a command Grok runs
-  once from its first file. Context warns when Claude or Cursor hooks run under Grok, which
+  `[features] cursor_hook_entries` is off, a plugin that is off or hidden by a higher-priority plugin
+  of the same name, a handler or matcher Grok refuses, a Claude `SessionStart` matcher such as
+  `startup|resume` that never fires under Grok, or a later copy of a command that earlier copies
+  always take. Grok runs a repeated command once per call, from the first copy whose matcher
+  selects it, and Context notes a later copy that still runs for the remaining calls. Plugins come
+  from `.grok/plugins` and `.claude/plugins` in the workspace root and home, installed plugins and
+  `[plugins] paths`. Context warns when Claude or Cursor hooks run under Grok, which
   they cannot tell unless they check `GROK_AGENT` or `GROK_HOOK_EVENT`, and names the file a
-  duplicated command runs from. The TUI reloads when hook files change. mdmanager reports hooks
-  only and never edits hook settings.
+  duplicated command runs from. The TUI reads hook files on its reload worker, showing
+  **checking hook files…** right after a switch to Grok, and reloads when hook files or plugin
+  folders change. mdmanager reports hooks only and never edits hook settings.
 - **Grok Context runtime replaces Cursor CLI** — `mdmanager context --runtime grok` and the TUI's
   **Grok** runtime report what Grok Build 2.0.9 loads: named files, `.claude/CLAUDE*.md` and
   top-level `*.md` rules from `$GROK_HOME`, `~/.claude`, `~/.cursor` and `extra_rule_dirs`, plus

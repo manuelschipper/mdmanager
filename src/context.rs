@@ -182,9 +182,10 @@ pub(crate) struct Audit {
     pub(crate) summary: String,
     // Warnings are data; summary formatting belongs to the public CLI boundary.
     pub(crate) warnings: Vec<String>,
-    /// The hook files the runtime runs, in its order. Context reports hooks for Grok only;
-    /// other runtimes leave this empty.
-    pub(crate) hooks: Vec<grok_hooks::GrokHookSource>,
+    /// The hook files Grok runs, in its order, once `add_grok_hooks` observed them. `None`
+    /// for other runtimes, whose hooks Context does not report, and for a Grok audit whose
+    /// hooks are still being read off the TUI's input thread.
+    pub(crate) hooks: Option<Vec<grok_hooks::GrokHookSource>>,
 }
 
 impl Audit {
@@ -218,6 +219,14 @@ impl Audit {
             audit.warnings.extend(warnings);
         }
         audit
+    }
+
+    /// Reads the hook files Grok runs for this Grok audit and adds their warnings. The TUI
+    /// calls it on its reload worker, since it reads and parses every hook file.
+    pub(crate) fn add_grok_hooks(&mut self, paths: &Paths) {
+        let (hooks, warnings) = grok_hooks::resolve_grok_hooks(&self.directory, paths);
+        self.hooks = Some(hooks);
+        self.warnings.extend(warnings);
     }
 
     pub(crate) fn add_claude_scan(
@@ -403,7 +412,7 @@ fn resolve_claude(directory: &Path, paths: &Paths) -> Audit {
         .filter(|source| matches!(source.state, SourceState::Startup))
         .count();
     Audit {
-        hooks: Vec::new(),
+        hooks: None,
         runtime: ContextRuntime::Claude,
         directory: directory.to_owned(),
         sources,
@@ -1112,7 +1121,7 @@ fn resolve_codex(directory: &Path, paths: &Paths) -> Audit {
         .count();
     let used = settings.max_bytes.saturating_sub(remaining);
     Audit {
-        hooks: Vec::new(),
+        hooks: None,
         runtime: ContextRuntime::Codex,
         directory: directory.to_owned(),
         sources,
@@ -1223,7 +1232,7 @@ fn resolve_cursor(directory: &Path, paths: &Paths) -> Audit {
         })
         .count();
     Audit {
-        hooks: Vec::new(),
+        hooks: None,
         runtime: ContextRuntime::Cursor,
         directory: directory.to_owned(),
         sources,
@@ -1588,7 +1597,7 @@ fn resolve_pi(directory: &Path, paths: &Paths) -> Audit {
         .filter(|source| matches!(source.state, SourceState::Startup))
         .count();
     Audit {
-        hooks: Vec::new(),
+        hooks: None,
         runtime: ContextRuntime::Pi,
         directory: directory.to_owned(),
         sources,
