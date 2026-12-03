@@ -129,8 +129,8 @@ points to adopt. Both initialize only the committed Project manifest, Sections, 
 target model. With both targets, put shared Sections only in `agents`: the rendered `CLAUDE.md`
 imports `AGENTS.md`, so Claude loads it once and Grok, which loads both files, gets each Section once.
 Adopting an existing `CLAUDE.md` beside a managed `agents` target requires it to start with an
-`@AGENTS.md` line. `project check` reports a `claude` target that repeats `agents` Sections and
-names the fix; mdmanager never rewrites the manifest.
+`@AGENTS.md` line. A `claude` target that also lists `agents` Sections renders without them;
+`project check` reports them and names the fix. mdmanager never rewrites the manifest.
 
 ~~~sh
 mdmanager project create [TARGET] --from FILE --yes

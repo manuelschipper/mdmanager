@@ -896,7 +896,10 @@ fn status(global: &GlobalConfig) -> Result<ExitCode, String> {
             view.path.display()
         );
     }
-    if let Some(warning) = crate::context::grok::grok_claude_global_warning(&global.paths, global) {
+    // Like Context, the Grok warning describes a launch in the current directory.
+    if let Some(warning) = std::env::current_dir().ok().and_then(|directory| {
+        crate::context::grok::grok_claude_global_status_warning(&directory, &global.paths, global)
+    }) {
         println!("Warning: {warning}");
     }
     if views

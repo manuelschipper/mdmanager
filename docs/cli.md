@@ -41,8 +41,8 @@ not every catalog Target. With no arguments `init` creates only the Personal Sec
 
 Project targets are `agents` (`AGENTS.md`, the default for `create` and `adopt`) and `claude`
 (`CLAUDE.md`). Beside `agents`, the rendered `CLAUDE.md` is an `@AGENTS.md` import plus the
-`claude` target's own Sections. `project check` exits non-zero when the `claude` target repeats
-`agents` Sections. Local targets render
+`claude` target's own Sections; Sections both targets list are left out of `CLAUDE.md`, and
+`project check` exits non-zero until the `claude` list drops them. Local targets render
 `AGENTS.override.md` and `CLAUDE.local.md`. `SECTION` names a Personal Section; Local compositions
 reference it without copying its Markdown.
 

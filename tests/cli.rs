@@ -341,50 +341,86 @@ fn grok_global_rule_deploys_and_names_the_claude_compat_fix() {
         "# Global Grok\n\n### Common\n\nShared rule.\n"
     );
 
-    // While Grok also reads the Claude Global file, Context and status name the compat fix.
     let repository = home.join("repo");
     fs::create_dir_all(&repository).unwrap();
-    for compat_claude_agents in [true, false] {
-        if !compat_claude_agents {
-            fs::write(
-                home.join(".grok/config.toml"),
-                "[compat.claude]\nagents = false\n",
-            )
-            .unwrap();
-        }
-        let output = mdmanager_in(
-            &home,
-            &repository,
-            &["context", "--runtime", "grok", "--json"],
-        );
-        assert!(output.status.success());
-        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        let source = json["sources"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|source| source["path"] == rule.to_str().unwrap())
-            .unwrap();
-        assert_eq!(source["status"], "at startup");
-        assert_eq!(source["managed"]["target"], "grok");
-        let summary = json["summary"].as_str().unwrap();
-        assert_eq!(
-            summary.contains("GROK_CLAUDE_AGENTS_ENABLED=0"),
-            compat_claude_agents,
-            "{summary}"
-        );
+    let output = mdmanager_in(
+        &home,
+        &repository,
+        &["context", "--runtime", "grok", "--json"],
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let source = json["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|source| source["path"] == rule.to_str().unwrap())
+        .unwrap();
+    assert_eq!(source["status"], "at startup");
+    assert_eq!(source["managed"]["target"], "grok");
 
-        let status = mdmanager(&home, &["status"]);
-        assert!(status.status.success());
-        assert_eq!(
-            String::from_utf8(status.stdout)
-                .unwrap()
-                .lines()
-                .any(|line| line.starts_with("Warning:")
-                    && line.contains("[compat.claude] agents = false")),
-            compat_claude_agents
-        );
-    }
+    // Context and status name the compat fix exactly while Grok loads both the Grok rule and the
+    // Claude Global file, whichever Profile is active.
+    let compat_fix_named = |grok_home: Option<&Path>| {
+        let run = |directory: &Path, arguments: &[&str]| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_mdmanager"));
+            command
+                .args(arguments)
+                .env("HOME", &home)
+                .env_remove("CODEX_HOME")
+                .env_remove("GROK_HOME")
+                .env_remove("GROK_CLAUDE_AGENTS_ENABLED")
+                .env_remove("CLAUDE_CONFIG_DIR")
+                .env_remove("PI_CODING_AGENT_DIR")
+                .current_dir(directory);
+            if let Some(grok_home) = grok_home {
+                command.env("GROK_HOME", grok_home);
+            }
+            command.output().unwrap()
+        };
+        let context = run(&repository, &["context", "--runtime", "grok", "--json"]);
+        assert!(context.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&context.stdout).unwrap();
+        let in_context = json["summary"]
+            .as_str()
+            .unwrap()
+            .contains("GROK_CLAUDE_AGENTS_ENABLED=0");
+        let in_status = String::from_utf8(run(&repository, &["status"]).stdout)
+            .unwrap()
+            .lines()
+            .any(|line| {
+                line.starts_with("Warning:") && line.contains("[compat.claude] agents = false")
+            });
+        assert_eq!(in_context, in_status, "{json:#}");
+        in_context
+    };
+    assert!(compat_fix_named(None));
+
+    let manifest = home.join(".mdmanager/mdmanager.toml");
+    let mut source = fs::read_to_string(&manifest).unwrap();
+    source.push_str("\n[profiles.claude-only]\nclaude = [\"common\"]\n");
+    fs::write(&manifest, source).unwrap();
+    assert!(
+        mdmanager(&home, &["apply", "claude-only", "--yes"])
+            .status
+            .success()
+    );
+    assert!(compat_fix_named(None));
+
+    let elsewhere = home.join("other-grok");
+    fs::create_dir_all(&elsewhere).unwrap();
+    assert!(!compat_fix_named(Some(&elsewhere)));
+
+    let aside = home.join("mdmanager.md.aside");
+    fs::rename(&rule, &aside).unwrap();
+    assert!(!compat_fix_named(None));
+    fs::rename(&aside, &rule).unwrap();
+
+    fs::write(
+        home.join(".grok/config.toml"),
+        "[compat.claude]\nagents = false\n",
+    )
+    .unwrap();
+    assert!(!compat_fix_named(None));
 }
 
 #[test]
@@ -1369,12 +1405,22 @@ fn project_create_authors_management_then_applies_the_root_file() {
     );
     assert!(plan_warnings(&["project", "apply"]).is_empty());
 
-    // A claude target that repeats agents Sections is reported with the fix, never rewritten.
+    // A claude target that also lists agents Sections renders without them, and the listing is
+    // reported with the fix, never rewritten.
     let repeating = manifest.replace(
         "[targets.claude]\nsections = [\"claude\"]",
         "[targets.claude]\nsections = [\"claude\", \"agents\"]",
     );
     fs::write(&manifest_path, &repeating).unwrap();
+    let rendered = mdmanager_in(
+        home.path(),
+        repository.path(),
+        &["project", "render", "claude"],
+    );
+    assert_eq!(
+        String::from_utf8(rendered.stdout).unwrap(),
+        "@AGENTS.md\n\n# Claude\n"
+    );
     let check = mdmanager_in(home.path(), repository.path(), &["project", "check"]);
     assert!(!check.status.success());
     let check = String::from_utf8(check.stdout).unwrap();

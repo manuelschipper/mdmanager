@@ -178,8 +178,9 @@ sections = ["claude"]
 repository that already has a `CLAUDE.md`. Beside an `agents` target, `CLAUDE.md` renders as an
 `@AGENTS.md` line followed by the `claude` Sections, and its list may be empty for an import-only
 file. Claude loads `AGENTS.md` once through the import; Grok does not expand imports and loads both
-files, so a Section listed in both targets would reach it twice. `project check` reports such a
-repeated Section, names the fix, and exits non-zero; mdmanager never rewrites the manifest.
+files. So that neither gets a Section twice, `CLAUDE.md` leaves out every Section the `agents` target
+also lists. `project check` reports such a listing, names the fix, and exits non-zero; mdmanager
+never rewrites the manifest.
 
 Project Section paths are relative to `.mdmanager/` and must resolve inside it, so a clone renders
 the same bytes; symlinks leading outside, including a symlinked `sections/` directory, are

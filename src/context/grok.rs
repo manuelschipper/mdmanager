@@ -684,31 +684,44 @@ fn grok_known_sections(directory: &Path, global: Option<&GlobalConfig>) -> Vec<(
     sections
 }
 
-/// The Grok duplicate warning for a Global Grok rule target: while `[compat.claude] agents` is
-/// on, Grok also loads the Claude Global file `~/.claude/CLAUDE.md`, so Grok gets both Global
-/// compositions. Names the fix; mdmanager never edits Grok's config. `None` unless the active
-/// Profile deploys a Grok rule target and Grok reads `~/.claude/CLAUDE.md`.
-pub(crate) fn grok_claude_global_warning(paths: &Paths, global: &GlobalConfig) -> Option<String> {
-    let profile = crate::deploy::active_profile(global).ok().flatten()?;
-    let (target, path) = global
-        .profile_target_names(&profile)
-        .ok()?
-        .filter_map(|id| Some((id, global.target_path(id).ok()?)))
-        .find(|(_, path)| crate::config::is_grok_rule(path, paths))?;
-    let claude = paths.home.join(".claude/CLAUDE.md");
-    let settings = grok_settings(paths);
-    if !regular_file(&claude)
-        || settings
-            .disabled_reason(GrokCompatCell::ClaudeAgents)
-            .is_some()
-    {
+/// The Grok duplicate warning for a Global Grok rule target: Grok loads both a catalog Grok rule
+/// target and the Claude Global file `~/.claude/CLAUDE.md`, which `[compat.claude] agents` lets
+/// in, so it gets both Global compositions. Read from `audit`'s startup files, not from the
+/// Profile, so the fix is named only while the Grok rule really loads. mdmanager never edits
+/// Grok's config.
+fn grok_claude_global_warning(
+    audit: &Audit,
+    paths: &Paths,
+    global: &GlobalConfig,
+) -> Option<String> {
+    let loads = |path: &Path| {
+        audit
+            .sources
+            .iter()
+            .any(|source| source.state == SourceState::Startup && source.path == path)
+    };
+    if !loads(&paths.home.join(".claude/CLAUDE.md")) {
         return None;
     }
+    let (target, path) = global
+        .target_names()
+        .filter_map(|id| Some((id, global.target_path(id).ok()?)))
+        .find(|(_, path)| crate::config::is_grok_rule(path, paths) && loads(path))?;
     Some(format!(
         "Grok loads ~/.claude/CLAUDE.md beside Global target {target} ({}); set [compat.claude] agents = false in {} or GROK_CLAUDE_AGENTS_ENABLED=0 so Grok reads only its own Global instructions",
         grok_home_display(&path, paths),
-        grok_home_display(&settings.home.join("config.toml"), paths),
+        grok_home_display(&grok_home(paths).join("config.toml"), paths),
     ))
+}
+
+/// The Global Grok rule warning `mdmanager status` prints: the same check as Context, on what
+/// Grok loads when launched in `directory`.
+pub(crate) fn grok_claude_global_status_warning(
+    directory: &Path,
+    paths: &Paths,
+    global: &GlobalConfig,
+) -> Option<String> {
+    grok_claude_global_warning(&resolve_grok(directory, paths), paths, global)
 }
 
 /// Warnings for instructions that reach Grok twice, one per group of loaded files: files with
@@ -722,7 +735,7 @@ pub(super) fn grok_duplicate_warnings(
     global: Option<&GlobalConfig>,
 ) -> Vec<String> {
     let mut warnings = grok_loaded_duplicate_warnings(audit, global);
-    warnings.extend(global.and_then(|global| grok_claude_global_warning(paths, global)));
+    warnings.extend(global.and_then(|global| grok_claude_global_warning(audit, paths, global)));
     warnings
 }
 

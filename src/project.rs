@@ -238,7 +238,7 @@ impl Workspace {
         if claude_imports_agents(&self.manifest, id) {
             contents.push(CLAUDE_AGENTS_IMPORT);
         }
-        for section in self.composition(id)? {
+        for section in self.rendered_sections(id)? {
             contents.push(
                 self.contents
                     .get(section)
@@ -249,21 +249,36 @@ impl Workspace {
         Ok(render_format_1(&contents))
     }
 
-    /// The problem `project check` reports when the `claude` target repeats Sections of the
-    /// `agents` target: the rendered `CLAUDE.md` already imports `AGENTS.md`, so those Sections
-    /// would reach Claude and Grok twice. Names the fix; the manifest is never rewritten.
+    /// The Sections a target's file contains, in composition order. Beside an `agents` target,
+    /// `CLAUDE.md` leaves out Sections the `agents` target already has, since it imports
+    /// `AGENTS.md`; a copy would reach Claude and Grok twice.
+    pub(crate) fn rendered_sections(&self, id: &str) -> Result<Vec<&String>, String> {
+        let shared = claude_imports_agents(&self.manifest, id)
+            .then(|| self.composition("agents"))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(self
+            .composition(id)?
+            .iter()
+            .filter(|section| !shared.contains(section))
+            .collect())
+    }
+
+    /// The problem `project check` reports when the `claude` target lists Sections of the
+    /// `agents` target, which its render leaves out. Names the fix; the manifest is never
+    /// rewritten.
     pub(crate) fn claude_repeats_agents_problem(&self) -> Option<String> {
-        let agents = self.manifest.targets.get("agents")?;
+        let rendered = self.rendered_sections("claude").ok()?;
         let repeated = self
             .composition("claude")
             .ok()?
             .iter()
-            .filter(|id| agents.sections.contains(id))
+            .filter(|id| !rendered.contains(id))
             .map(String::as_str)
             .collect::<Vec<_>>();
         (!repeated.is_empty()).then(|| {
             format!(
-                "the claude target repeats Sections {} of the agents target; CLAUDE.md already imports AGENTS.md, so remove them from [targets.claude] sections in {}",
+                "the claude target lists Sections {} of the agents target; CLAUDE.md imports AGENTS.md and leaves them out, so remove them from [targets.claude] sections in {}",
                 repeated.join(", "),
                 self.manifest_path.display()
             )
@@ -305,8 +320,8 @@ impl Workspace {
             status,
             diff,
             section_paths: self
-                .composition(id)?
-                .iter()
+                .rendered_sections(id)?
+                .into_iter()
                 .map(|id| self.section_path(id).unwrap())
                 .collect(),
             difference,

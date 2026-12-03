@@ -8,18 +8,20 @@
   runtime reads it, so Grok gets its Global instructions without borrowing Claude's. Any `.md`
   file directly in `~/.grok/rules` or `$GROK_HOME/rules` is now a valid Global target path; it
   renders plain Markdown, since Grok ignores rule frontmatter.
-- **Grok Claude-compat warning** — while the active Profile deploys a Grok rule target and Grok
-  still loads `~/.claude/CLAUDE.md` (`[compat.claude] agents` on), `mdmanager context --runtime
+- **Grok Claude-compat warning** — while Grok loads both a Global Grok rule target (from any
+  Profile) and `~/.claude/CLAUDE.md` (`[compat.claude] agents` on), `mdmanager context --runtime
   grok`, the TUI's Grok Context page and `mdmanager status` warn that Grok gets both Global
   compositions and name the fix: `[compat.claude] agents = false` in `~/.grok/config.toml` or
-  `GROK_CLAUDE_AGENTS_ENABLED=0`. mdmanager never edits Grok's configuration.
+  `GROK_CLAUDE_AGENTS_ENABLED=0`. The warning follows Grok's load model, so an unapplied rule or one
+  outside the current `GROK_HOME` gets none. mdmanager never edits Grok's configuration.
 - **Project CLAUDE.md imports AGENTS.md** — when a Project declares both targets, the rendered
   root `CLAUDE.md` is an `@AGENTS.md` line followed by only the `claude` target's Sections, and
   that list may be empty for an import-only file. Claude loads `AGENTS.md` once through the import,
   and Grok, which loads both files without expanding imports, no longer gets shared Sections twice.
-  Existing `CLAUDE.md` files go out of sync until applied. `project check` reports a `claude`
-  target that repeats `agents` Sections, names the fix and exits non-zero; `project apply` and the
-  TUI's managed `CLAUDE.md` page show the same problem. The manifest is never rewritten. Adopting
+  Existing `CLAUDE.md` files go out of sync until applied. A `claude` target that also lists
+  `agents` Sections renders without them; `project check` reports the listing, names the fix and
+  exits non-zero, `project apply` warns, and the TUI marks the `CLAUDE.md` row and shows the fix on
+  its page. The manifest is never rewritten. Adopting
   `CLAUDE.md` beside a managed `agents` target requires it to start with `@AGENTS.md`. Project
   apply's displaced-`AGENTS.md` warning now relies on that import.
 - **AGENTS.md is the default Project target** — `mdmanager project create` and `project adopt`

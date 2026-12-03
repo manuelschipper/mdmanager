@@ -177,8 +177,12 @@ Cursor's matcher and field checks. When in doubt, compare with `grok inspect`.
   ignores rule frontmatter. Any `.md` file directly in `~/.grok/rules` or `$GROK_HOME/rules` can be
   a Global target.
 - While `[compat.claude] agents` is on, Grok also reads the Claude Global target
-  `~/.claude/CLAUDE.md`, so it gets both Global compositions. With a `grok` target in the active
-  Profile, Context and `mdmanager status` warn and name the fix. Give Grok only its own target:
+  `~/.claude/CLAUDE.md`, so it gets both Global compositions. While Grok loads both that file and
+  a Global Grok rule target, from any Profile, Context and `mdmanager status` warn and name the fix.
+  Both check what Grok loads when launched in the current directory, so a Grok rule that is not
+  applied, or sits outside a `GROK_HOME` that moved, gets no warning: apply it first, because the
+  fix leaves Grok only its own rules.
+  Give Grok only its own target:
 
   ```toml
   # ~/.grok/config.toml
