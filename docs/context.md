@@ -35,7 +35,7 @@ to configure the runtime, then run Context again or watch the open TUI reload to
 
 mdmanager does not inspect or manage system prompts, generated memory, skills, hooks, slash
 commands, output styles, prompt arguments, tool/MCP output, explicit attachments, or conversation
-state. A runtime configuration file is read only to explain selection of persistent instruction
+state. The one exception is Grok: Context reports the hook files Grok runs, read-only. A runtime configuration file is read only to explain selection of persistent instruction
 Markdown.
 
 See `mdmanager docs claude`, `mdmanager docs codex`, `mdmanager docs cursor`,

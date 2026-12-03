@@ -53,8 +53,8 @@ or authorize Apply. The TUI has no editing or Apply mode.
 
 mdmanager owns only the Project, Local, and configured Global Markdown families below. Context may
 also report Claude and Cursor rules, nested files, imports, exclusions, and runtime selection as
-audit-only. System prompts, memory, skills, hooks, commands, output styles, tools, and conversations
-are outside its scope.
+audit-only, and Context lists the hook files Grok runs. System prompts, memory, skills, hooks,
+commands, output styles, tools, and conversations are otherwise outside its scope.
 
 ## Choose a scope
 

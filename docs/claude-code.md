@@ -82,4 +82,5 @@ composition references Personal Sections from `~/.mdmanager/sections/`; do not i
 content as `CLAUDE.md`, which would load those instructions twice.
 
 Claude system-prompt injection, memory, skills, hooks, commands, agents, and output styles are
-outside mdmanager's scope.
+outside mdmanager's scope. Grok runs the hooks in Claude's `settings.json` files, so
+`mdmanager context --runtime grok` reports them; see `mdmanager docs grok`.

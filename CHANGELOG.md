@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Grok hook sources in Context** — `mdmanager context --runtime grok`, its JSON (`hooks`) and the
+  TUI's Grok Context page list the hook files Grok Build runs in the launch directory, in Grok's
+  order: `config.toml`, `$GROK_HOME/hooks/*.json`, Claude's `settings*.json`, Cursor's
+  `hooks.json`, project files from the workspace root down, and enabled plugins. Each file shows
+  its origin and every event and command, and says why a hook does not run: folder trust, a
+  `[compat.claude] hooks` or `[compat.cursor] hooks` cell, Cursor's own entries while
+  `[features] cursor_hook_entries` is off, a plugin that is off, a Claude `SessionStart` matcher
+  such as `startup|resume` that never fires under Grok, or a later copy of a command Grok runs
+  once from its first file. Context warns when Claude or Cursor hooks run under Grok, which
+  they cannot tell unless they check `GROK_AGENT` or `GROK_HOOK_EVENT`, and names the file a
+  duplicated command runs from. The TUI reloads when hook files change. mdmanager reports hooks
+  only and never edits hook settings.
 - **Grok Context runtime replaces Cursor CLI** — `mdmanager context --runtime grok` and the TUI's
   **Grok** runtime report what Grok Build 2.0.9 loads: named files, `.claude/CLAUDE*.md` and
   top-level `*.md` rules from `$GROK_HOME`, `~/.claude`, `~/.cursor` and `extra_rule_dirs`, plus

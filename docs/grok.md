@@ -1,7 +1,7 @@
 # Grok context
 
-`mdmanager context --runtime grok` reports the instruction Markdown Grok Build loads. The model
-follows Grok Build 2.0.9: its bundled guides plus observed `grok inspect --json` rows and captured
+`mdmanager context --runtime grok` reports the instruction Markdown Grok Build loads and the hook
+files it runs. The model follows Grok Build 2.0.9: its bundled guides plus observed `grok inspect --json` rows and captured
 prompts. Context reads the files itself and never runs `grok`. A later Grok release can change
 this behavior.
 
@@ -99,6 +99,60 @@ text Grok sends, so rule frontmatter does not count. Two common causes:
   in `CLAUDE.md`, plus an `@AGENTS.md` line. Grok sends that line as plain text and loads
   `AGENTS.md` once.
 
+## Hooks
+
+Context lists every hook file Grok reads for the launch directory, after the instructions, under
+**HOOKS**. JSON output carries them in `hooks`. Each file shows its origin (Grok, Claude, Cursor or
+a plugin), the events and commands it registers, and whether each one runs. mdmanager only reports
+hooks. It never edits, deploys or turns off hook settings.
+
+Grok reads hook files in this order. When the same command is registered in several files, Grok
+runs it once, from the first file. Context marks the later copies as not run and warns, naming the
+file that runs it.
+
+1. `[[hooks.<Event>]]` tables in `$GROK_HOME/config.toml`.
+2. `$GROK_HOME/hooks/*.json`, alphabetically.
+3. `~/.claude/settings.json`, then `~/.claude/settings.local.json`.
+4. `~/.cursor/hooks.json`.
+5. For each directory from the workspace root to the launch directory: `.claude/settings.json`,
+   `.claude/settings.local.json`, `.grok/hooks/*.json`, then `.cursor/hooks.json`. Launched in
+   your home folder or at the filesystem root, Grok reads no project hook files.
+6. Each enabled plugin's `hooks/hooks.json`: plugins installed with `grok plugin install`, then
+   those in `$GROK_HOME/plugins/` and the workspace root's `.grok/plugins/`. A plugin runs only
+   while `[plugins] enabled` names it and `[plugins] disabled` does not. A plugin's copy of a
+   command is its own and always runs.
+
+What keeps a hook from running:
+
+- **Folder trust.** Project hook files and project plugins run only in a trusted folder, as for
+  project instructions. In an untrusted folder, Context also warns that an interactive session
+  holds back your own hooks until you trust the folder; headless `grok -p` runs them.
+- **Compatibility cells.** `[compat.claude] hooks = false` or `GROK_CLAUDE_HOOKS_ENABLED=0` turns
+  off every `.claude/settings*.json` file. `[compat.cursor] hooks = false` or
+  `GROK_CURSOR_HOOKS_ENABLED=0` turns off every `.cursor/hooks.json`. Context lists their hooks as
+  not run and names the cell. Neither cell affects plugins.
+- **Cursor's own entries.** Grok runs a `hooks.json` matcher group (an entry with a `hooks` list)
+  like any other hook. Cursor's own entries, written without a `hooks` list, run only under
+  `preToolUse`, only from `~/.cursor/hooks.json` or the root's `.cursor/hooks.json`, and only while
+  `[features] cursor_hook_entries` is on. It is off by default, and `GROK_CURSOR_HOOK_ENTRIES=1`
+  turns it on. Such an entry also gives way to any other hook that runs the same command.
+- **Handlers Grok cannot run.** Grok skips handlers that are not `command` or `http`, such as
+  Claude's `prompt` and `agent` hooks, handlers that set `if`, and events it does not know, such as
+  Claude's `PermissionRequest`.
+- **`SessionStart` matchers.** Grok's `SessionStart` matcher sees only `new` or `load`. A Claude
+  matcher such as `startup|resume|clear|compact` never fires under Grok, so Context lists it as
+  not run. Context does not check matchers on other events.
+
+Context warns when Claude or Cursor hooks run. Grok runs them with `CLAUDE_PROJECT_DIR` set and
+without `CLAUDECODE` or any other Claude marker. A hook written for Claude therefore believes it
+runs under Claude unless it checks `GROK_AGENT` or `GROK_HOOK_EVENT`.
+
+Context does not model organization hooks (`managed_config.toml`, `requirements.toml`,
+`/etc/grok`, `allow_managed_hooks_only`), `hooks-paths`, agent frontmatter `hooks:`, hooks you
+turned off in Grok's Hooks tab (`~/.grok/disabled-hooks`), `[plugins] paths`, `.claude/plugins/`,
+plugin IDs in `[plugins] enabled`, or Cursor's matcher and field checks. When in doubt, compare
+with `grok inspect`.
+
 ## Managed files
 
 - mdmanager has no Grok Global target. While `compat.claude.agents` is on, Grok reads the Claude
@@ -109,5 +163,4 @@ text Grok sends, so rule frontmatter does not count. Two common causes:
   `AGENTS.override.md`.
 
 Context does not read a project's `.grok/config.toml`, managed Grok configuration, or
-`requirements.toml`. Hooks, skills, text passed with `--rules`, and system prompts are outside its
-scope.
+`requirements.toml`. Skills, text passed with `--rules`, and system prompts are outside its scope.

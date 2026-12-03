@@ -185,7 +185,8 @@ Claude rule files and directories are followed. Cursor editor Context resolves
 `.cursor/rules/**/*.mdc`, `CLAUDE.md`, `CLAUDE.local.md`, and `AGENTS.md` from the workspace folder
 up to the filesystem root, plus `.cursorrules` at the Git root. Grok Context resolves its home roots
 and every directory from the Git root to the launch directory, and lists project files before home
-files in prompt order. Neither scans descendants below the launch directory.
+files in prompt order. Neither scans descendants below the launch directory. The Grok page lists
+Grok's hook files after the instructions; Enter shows a file's handlers and contents.
 
 ## Documents
 

@@ -48,5 +48,6 @@ folder outside a repository.
 - Local `CLAUDE.local.md` reaches Cursor as well as Claude.
 - Cursor has no equivalent of mdmanager's Local `AGENTS.override.md` mechanism.
 
-Cursor system instructions, User and Team Rule contents, skills, tools, and conversation state are
-outside mdmanager's scope.
+Cursor system instructions, User and Team Rule contents, skills, hooks, tools, and conversation
+state are outside mdmanager's scope. Grok runs matcher groups from Cursor's `hooks.json` files, so
+`mdmanager context --runtime grok` reports them; see `mdmanager docs grok`.
