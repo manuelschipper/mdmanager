@@ -747,21 +747,24 @@ pub(super) struct RefreshRequest {
 struct Finished {
     topology: Topology,
     listings: DirectoryListings,
+    // The watch signature differed from the compared one, or there was none to compare.
+    changed: bool,
     observations: Option<Observations>,
 }
 
-/// Compares the watch signature with `signature` and refreshes only when it changed; without
-/// a signature it refreshes unconditionally.
+/// Compares the watch signature with `signature` and refreshes when it changed or `force`
+/// asks; without a signature it refreshes unconditionally.
 fn check(
     request: RefreshRequest,
     signature: Option<WatchSignature>,
+    force: bool,
     mut topology: Topology,
     mut listings: DirectoryListings,
 ) -> Finished {
     let kept = topology.revalidate(&request.watch.directory);
     let baseline = topology.scope(|| WatchSignature::observe(&request.watch, &mut listings));
     let changed = signature.is_none_or(|signature| baseline != signature);
-    let observations = changed.then(|| {
+    let observations = (changed || force).then(|| {
         // A refresh asks Git once for its generation instead of trusting answers kept between
         // quiet checks; answers this check already asked for again are this generation's.
         if kept {
@@ -791,14 +794,27 @@ fn check(
     Finished {
         topology,
         listings,
+        changed,
         observations,
     }
+}
+
+/// How a refresh the session asked for is announced once accepted. Requests merged before the
+/// worker starts keep the louder notice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum RefreshNotice {
+    /// The session announces the change itself, such as a saved render mode.
+    Quiet,
+    /// Announces a disk change only when the files the accepted generation knew changed since
+    /// it was accepted, such as an edit just before a runtime switch.
+    WhenChanged,
 }
 
 struct Pending {
     generation: u64,
     runtime: ContextRuntime,
-    notify: bool,
+    // `None` is the session's periodic watch check, which refreshes only for a disk change.
+    requested: Option<RefreshNotice>,
     receiver: Receiver<Finished>,
 }
 
@@ -818,8 +834,8 @@ pub(super) struct ReloadWatcher {
     // while its generation is the latest.
     generation: u64,
     pending: Option<Pending>,
-    // A refresh the session asked for; `Some(true)` announces it as a disk change.
-    requested: Option<bool>,
+    // A refresh the session asked for, and how its acceptance is announced.
+    requested: Option<RefreshNotice>,
     last_watch: Instant,
 }
 
@@ -845,15 +861,13 @@ impl ReloadWatcher {
         &mut self.topology
     }
 
-    /// Discards the result of any running check.
-    pub(super) fn invalidate(&mut self) {
-        self.generation += 1;
-    }
-
     /// Discards any running check and refreshes as soon as the worker is free.
-    pub(super) fn request_refresh(&mut self, notify: bool) {
-        self.invalidate();
-        self.requested = Some(notify || self.requested == Some(true));
+    pub(super) fn request_refresh(&mut self, notice: RefreshNotice) {
+        self.generation += 1;
+        self.requested = Some(
+            self.requested
+                .map_or(notice, |requested| requested.max(notice)),
+        );
     }
 
     pub(super) fn due(&self) -> bool {
@@ -861,21 +875,27 @@ impl ReloadWatcher {
             && (self.requested.is_some() || self.last_watch.elapsed() >= AUTO_RELOAD_INTERVAL)
     }
 
-    pub(super) fn start(&mut self, request: RefreshRequest) {
+    pub(super) fn start(&mut self, mut request: RefreshRequest) {
         let requested = self.requested.take();
-        let signature = requested.is_none().then(|| self.signature.clone());
+        if requested == Some(RefreshNotice::WhenChanged) {
+            // A switched-to runtime's placeholder knows fewer files; compare the files the
+            // accepted generation knew, so an edit to one of them is still a difference.
+            request.watch.known = self.signature.known.keys().cloned().collect();
+        }
+        let signature = (requested != Some(RefreshNotice::Quiet)).then(|| self.signature.clone());
+        let force = requested.is_some();
         let topology = self.topology.clone();
         let listings = std::mem::take(&mut self.listings);
         let runtime = request.runtime;
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
-            let _ = sender.send(check(request, signature, topology, listings));
+            let _ = sender.send(check(request, signature, force, topology, listings));
         });
         self.generation += 1;
         self.pending = Some(Pending {
             generation: self.generation,
             runtime,
-            notify: requested.unwrap_or(true),
+            requested,
             receiver,
         });
     }
@@ -898,9 +918,10 @@ impl ReloadWatcher {
         self.listings = finished.listings;
         let observations = finished.observations?;
         self.signature = observations.signature.clone();
+        let notify = pending.requested != Some(RefreshNotice::Quiet) && finished.changed;
         Some(Refreshed {
             observations,
-            notify: pending.notify,
+            notify,
         })
     }
 
@@ -1027,35 +1048,51 @@ mod tests {
     }
 
     #[test]
-    fn runtime_switch_discards_a_running_check() {
+    fn runtime_switches_accept_only_the_selected_runtime() {
         let (_home, repository, _paths, mut app) = fixture();
         fs::write(repository.path().join("AGENTS.md"), "# Changed\n").unwrap();
-        app.watcher.request_refresh(true);
+        app.watcher.request_refresh(RefreshNotice::WhenChanged);
         app.poll_reload();
         assert!(app.watcher.is_pending());
-        let pi = ContextRuntime::ALL
-            .iter()
-            .position(|runtime| *runtime == ContextRuntime::Pi)
-            .unwrap();
-        app.select_runtime(pi);
-        while app.watcher.is_pending() {
-            std::thread::yield_now();
+        let index = |runtime| {
+            ContextRuntime::ALL
+                .iter()
+                .position(|candidate| *candidate == runtime)
+                .unwrap()
+        };
+        // Rapid switches while the Claude check runs; each switch resolves nothing itself.
+        for runtime in [
+            ContextRuntime::Pi,
+            ContextRuntime::Codex,
+            ContextRuntime::Pi,
+        ] {
+            app.select_runtime(index(runtime));
+            assert!(app.context.resolving);
+            assert_eq!(app.inspection.context.runtime, runtime);
+            assert!(app.inspection.context.sources.is_empty());
             app.poll_reload();
         }
-        // The Claude refresh finished but was discarded, so the change is still unaccepted
-        // and the next check finds it.
-        assert_eq!(app.context.audit.runtime, ContextRuntime::Pi);
-        assert!(app.message.is_none());
-        assert_ne!(
-            app.watcher.signature,
-            current_watch_signature(&app.watch_input())
-        );
-        app.reload_from_disk();
-        assert_eq!(app.inspection.context.runtime, ContextRuntime::Pi);
+        // The Claude and Codex checks finish but are discarded; only Pi's audit is accepted.
+        let mut accepted = Vec::new();
+        while app.context.resolving {
+            std::thread::yield_now();
+            if app.poll_reload() {
+                accepted.push(app.inspection.context.runtime);
+            }
+        }
+        assert_eq!(accepted, [ContextRuntime::Pi]);
+        assert!(!app.inspection.context.sources.is_empty());
+        // The discarded check never reported the edit, so the switch's refresh announces it.
+        assert!(matches!(app.message, Some((true, _))));
         assert_eq!(
             app.watcher.signature,
             current_watch_signature(&app.watch_input())
         );
+        // With disk unchanged, a switch is not announced as a disk change.
+        app.clear_message();
+        app.select_runtime_resolved(index(ContextRuntime::Codex));
+        assert_eq!(app.inspection.context.runtime, ContextRuntime::Codex);
+        assert!(app.message.is_none());
     }
 
     #[test]
@@ -1584,7 +1621,7 @@ custom = ["common"]
                 repository.path().to_owned(),
             )
             .unwrap();
-            app.select_runtime(
+            app.select_runtime_resolved(
                 ContextRuntime::ALL
                     .iter()
                     .position(|runtime| *runtime == ContextRuntime::Cursor)

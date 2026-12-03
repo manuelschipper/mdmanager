@@ -40,6 +40,8 @@ pub(super) struct ContextViewInput<'a> {
     pub(super) project_root: &'a PathBuf,
     pub(super) scan_spinner: Option<&'static str>,
     pub(super) scan_status: &'a ContextScanStatus,
+    // A runtime switch's audit is still being resolved on the reload worker.
+    pub(super) resolving: bool,
     pub(super) source_index: usize,
 }
 
@@ -87,25 +89,38 @@ pub(super) fn render_context(
         .hooks
         .as_deref()
         .unwrap_or_default();
-    // Grok's hooks are read on the reload worker after a runtime switch.
-    let hooks_pending = input.inspection.context.runtime == ContextRuntime::Grok
-        && input.inspection.context.hooks.is_none();
-    if input.inspection.context.sources.is_empty()
+    let notice = if input.resolving {
+        Some(Line::styled(
+            "checking instructions…",
+            Style::new().fg(active_theme().muted),
+        ))
+    } else if input.inspection.context.sources.is_empty()
         && hooks.is_empty()
-        && !hooks_pending
         && !scan_in_progress
         && input.inspection.context.warnings.is_empty()
         && !has_scan_errors
     {
+        Some(Line::raw(
+            "No persistent Markdown instructions found for this runtime.",
+        ))
+    } else {
+        None
+    };
+    if let Some(notice) = notice {
         (*context_preview) = false;
         document.max_scroll = 0;
         frame.render_widget(
-            Paragraph::new("No persistent Markdown instructions found for this runtime.")
+            Paragraph::new(notice)
                 .block(
                     Block::default()
                         .title(format!(
-                            " {} · resolved load chain ",
-                            input.inspection.context.runtime.label()
+                            " {} · {} ",
+                            input.inspection.context.runtime.label(),
+                            if input.resolving {
+                                "load chain"
+                            } else {
+                                "resolved load chain"
+                            }
                         ))
                         .title_style(
                             Style::new()
@@ -275,16 +290,7 @@ pub(super) fn render_context(
         }
         items.push(ListItem::new(""));
     }
-    if hooks_pending {
-        items.push(ListItem::new(Line::styled(
-            "HOOKS",
-            Style::new().add_modifier(Modifier::BOLD),
-        )));
-        items.push(ListItem::new(Line::styled(
-            "  checking hook files…",
-            Style::new().fg(active_theme().muted),
-        )));
-    } else if !hooks.is_empty() {
+    if !hooks.is_empty() {
         let running = hooks
             .iter()
             .map(GrokHookSource::running_handlers)
@@ -952,7 +958,7 @@ mod tests {
                 fs::write(path, format!("Shared instruction number {index}.\n")).unwrap();
             }
         }
-        app.select_runtime(
+        app.select_runtime_resolved(
             ContextRuntime::ALL
                 .iter()
                 .position(|runtime| *runtime == ContextRuntime::Grok)
@@ -1013,9 +1019,15 @@ mod tests {
                 .unwrap(),
         );
         app.open(View::Context);
-        // Switching reads no hook file on the input thread; the reload worker fills them in.
+        // Switching reads no instruction or hook file on the input thread; the reload worker
+        // resolves them.
+        assert!(app.context.resolving);
         assert!(app.inspection.context.hooks.is_none());
-        assert!(draw_at(&mut app, 80, 24).contains("checking hook files"));
+        for (width, height) in [(80, 24), (160, 40)] {
+            let screen = draw_at(&mut app, width, height);
+            assert!(screen.contains("checking instructions"), "{screen}");
+            assert!(!screen.contains("No persistent Markdown"), "{screen}");
+        }
         let deadline = Instant::now() + Duration::from_secs(5);
         while app.inspection.context.hooks.is_none() && Instant::now() < deadline {
             app.poll_reload();

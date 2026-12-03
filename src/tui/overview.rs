@@ -38,6 +38,8 @@ pub(super) struct OverviewInput<'a> {
     pub(super) project_root: &'a PathBuf,
     pub(super) scan_spinner: Option<&'static str>,
     pub(super) scan_status: &'a ContextScanStatus,
+    // A runtime switch's audit is still being resolved on the reload worker.
+    pub(super) context_resolving: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -271,6 +273,10 @@ pub(super) fn render_home(
 
 fn home_line(input: &OverviewInput<'_>, item: &HomeItem) -> Line<'static> {
     match item {
+        HomeItem::Context if input.context_resolving => Line::styled(
+            "  checking instructions…",
+            Style::new().fg(active_theme().muted),
+        ),
         HomeItem::Context => {
             let startup = input
                 .inspection
@@ -817,6 +823,7 @@ mod tests {
                 project_root: &app.project_root,
                 scan_spinner: app.context.scan_spinner(),
                 scan_status: &app.context.scan_status,
+                context_resolving: app.context.resolving,
             },
             "claude",
             &claude,
