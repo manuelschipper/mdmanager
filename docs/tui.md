@@ -65,7 +65,8 @@ Context resolves one runtime at a time. Wide terminals show the chain beside a n
 preview; narrower ones stack it below when height permits, or show only the chain. Up/Down
 selects, Shift+Up/Down scrolls the preview, and Enter opens the source full-screen.
 
-Only startup sources are numbered to show load order. Conditional rules say when they load.
+Only startup sources are numbered to show load order. For Grok that is prompt order: project
+files first, then home files. Conditional rules say when they load.
 Excluded, skipped, empty, truncated, and unreadable candidates stay visible with plain-language
 reasons. Claude subfolder files form an expandable **Subfolder Instructions** group; empty groups
 are hidden.
@@ -109,8 +110,8 @@ open difference.
 
 ## Automatic reload
 
-The TUI checks instruction Markdown, managed manifests and Sections, Claude and Cursor rules, and runtime
-settings that affect discovery. After a disk change it recomputes status and Context, preserving
+The TUI checks instruction Markdown, managed manifests and Sections, Claude, Cursor, and Grok rules,
+and runtime settings that affect discovery, including Grok folder trust and `.gitignore` files. After a disk change it recomputes status and Context, preserving
 the runtime, selected source, open view, and scroll position. Ordinary changes show a quiet
 **Updated from disk** message for three seconds without moving focus; a new configuration or
 deployment error opens its diagnostic. Recursive discovery reload is limited to Git worktrees.

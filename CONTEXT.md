@@ -44,21 +44,29 @@ scope.
 
 ## Cursor
 
-The Cursor CLI (`cursor-agent`) and the Cursor editor's agent share one rule loader, modeled on
-observed, undocumented behavior. It loads `.cursor/rules/**/*.mdc`, `CLAUDE.md`, `CLAUDE.local.md`,
-and `AGENTS.md` from every directory from the launch directory (the editor's workspace folder) up to
-the filesystem root, plus `.cursorrules` at the Git root. It decodes Markdown and cuts it at
-100 KiB, skips binary files, parses rule headers with its own rules, and attaches subfolder files on
-demand. Rules can load always, for matching globs, when Cursor decides they are relevant, or when
-selected manually.
-
-The CLI also skips Markdown already loaded from the same or a higher directory and always loads the
-Claude files. The editor keeps duplicates and loads the Claude files only when its third-party
-extensibility setting is on, so editor Context reports them as uncertain.
+The Cursor editor's agent rule loader is modeled on observed, undocumented behavior. It loads
+`.cursor/rules/**/*.mdc`, `CLAUDE.md`, `CLAUDE.local.md`, and `AGENTS.md` from every directory from
+the workspace folder up to the filesystem root, plus `.cursorrules` at the Git root. It decodes
+Markdown and cuts it at 100 KiB, skips binary files, parses rule headers with its own rules, and
+attaches subfolder files on demand. Rules can load always, for matching globs, when Cursor decides
+they are relevant, or when selected manually. The editor keeps duplicates and loads the Claude
+files only when its third-party extensibility setting is on, so Context reports them as uncertain.
 
 Cursor User and Team Rules live in Cursor settings and are not inspectable as Markdown files.
 Cursor's Global target is an always-applied rule at `~/.cursor/rules/mdmanager.mdc`; Cursor has no
-Local override target.
+Local override target. mdmanager has no Cursor CLI (`cursor-agent`) runtime.
+
+## Grok
+
+Grok Build loads every instruction file it finds. Home sources come from `$GROK_HOME`, `~/.claude`,
+and `~/.cursor` (named files, `.claude/CLAUDE*.md`, then top-level `rules/*.md`) and from
+`extra_rule_dirs`. Project sources come from each directory between the Git root and the launch
+directory: `.cursorrules` at the root, named files, `.claude/CLAUDE*.md`, and top-level `*.md` in
+`.grok/rules`, `.claude/rules`, and `.cursor/rules`. Project files load only in a trusted folder and
+skip `.gitignore`d files. Compatibility cells remove Claude or Cursor sources. Frontmatter, `@`
+imports, and size caps do not apply. The prompt carries project files first as workspace rules and
+home files last as user rules; Context lists them in that order and warns when the same
+instructions load twice.
 
 ## Ownership
 
@@ -68,6 +76,7 @@ Project  root CLAUDE.md / AGENTS.md
 Local    CLAUDE.local.md / AGENTS.override.md
 ```
 
-Claude and Cursor rules, imports, exclusions, ancestor files, and nested files remain observations.
+Claude, Cursor, and Grok rules, imports, exclusions, ancestor files, and nested files remain
+observations.
 Only the supported Global, Project, and Local instruction-file families can be adopted. Agents make
 runtime-side configuration changes; `mdmanager context` verifies their effect.

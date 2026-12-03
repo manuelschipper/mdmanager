@@ -30,12 +30,12 @@ mdmanager local restore RUNTIME [--yes]
 ```
 
 `context`, `docs`, the TUI, and Project commands need no personal configuration. Context accepts
-`claude` (default), `codex`, `cursor` (editor), `cursor-agent` (CLI), or `pi`; JSON reports the same
-resolution details.
+`claude` (default), `codex`, `cursor` (editor), `grok`, or `pi`; JSON reports the same resolution
+details.
 
 `init` accepts Global targets `claude`, `codex`, `cursor`, and `pi` and creates exactly those
 targets without deploying them. `cursor` is the rule `~/.cursor/rules/mdmanager.mdc`, which the
-Cursor CLI and editor load for projects below HOME. `apply PROFILE` writes that Profile's targets,
+Cursor editor loads for projects below HOME. `apply PROFILE` writes that Profile's targets,
 not every catalog Target. With no arguments `init` creates only the Personal Section library.
 
 Project targets are `agents` (`AGENTS.md`) and `claude` (`CLAUDE.md`). Local targets render

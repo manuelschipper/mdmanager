@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Grok Context runtime replaces Cursor CLI** — `mdmanager context --runtime grok` and the TUI's
+  **Grok** runtime report what Grok Build 2.0.9 loads: named files, `.claude/CLAUDE*.md` and
+  top-level `*.md` rules from `$GROK_HOME`, `~/.claude`, `~/.cursor` and `extra_rule_dirs`, plus
+  project files from the Git root to the launch directory. Sources are listed in prompt order,
+  project files before home files. Files that folder trust, `.gitignore`, out-of-repository
+  symlinks or a `[compat.claude]`/`[compat.cursor]` cell keep out stay listed as excluded with the
+  reason, and Context warns when the same instructions reach Grok twice. The `cursor-agent`
+  runtime is removed and `--runtime cursor-agent` is refused; `mdmanager docs grok` documents the
+  model and its compatibility cells, and `mdmanager docs cursor` now covers only the editor.
 - **Tabbed demo clips** — `/demo/` on mdmanager.ai, linked from the homepage, shows the demo
   as five short numbered scenes (Context, Library and Profiles, live reload, review, apply)
   instead of a one-minute video. The tabs are bordered buttons, and the demo plays through

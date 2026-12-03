@@ -46,6 +46,8 @@ by mdmanager so restore leaves repository-provided and pre-existing local rules 
 
 - Claude **.claude/rules/**/*.md**, including path-scoped rules.
 - Cursor **.cursor/rules/**/*.mdc**, including always, relevant, manual, and glob-scoped rules.
+- Grok top-level `*.md` rules in **.grok/rules**, **.claude/rules**, **.cursor/rules**, home rule
+  directories, and `extra_rule_dirs`, all always applied.
 - Direct Markdown imports from **CLAUDE.md** and **CLAUDE.local.md**.
 - Ancestor and nested instruction files.
 - Runtime exclusions and candidate selection that affect these Markdown files.
@@ -179,10 +181,11 @@ Below 100 columns, Context stacks the preview below the chain when the page body
 30 rows; shorter bodies show only the chain. An empty source list has no preview. Enter opens
 the source full-screen in every layout. Claude
 descendant scanning has no entry cap. It skips **.git** and non-rule symlinked directories; symlinked
-Claude rule files and directories are followed. Cursor editor and CLI Context resolve
-`.cursor/rules/**/*.mdc`, `CLAUDE.md`, `CLAUDE.local.md`, and `AGENTS.md` from the launch directory
-up to the filesystem root, plus `.cursorrules` at the Git root. Neither scans descendants below the
-launch directory.
+Claude rule files and directories are followed. Cursor editor Context resolves
+`.cursor/rules/**/*.mdc`, `CLAUDE.md`, `CLAUDE.local.md`, and `AGENTS.md` from the workspace folder
+up to the filesystem root, plus `.cursorrules` at the Git root. Grok Context resolves its home roots
+and every directory from the Git root to the launch directory, and lists project files before home
+files in prompt order. Neither scans descendants below the launch directory.
 
 ## Documents
 
