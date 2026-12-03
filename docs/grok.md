@@ -20,7 +20,8 @@ Home sources load in this order:
    `Agents.md` and `Claude.md` spellings), then `.claude/CLAUDE.md` and `.claude/CLAUDE.local.md`,
    then `rules/*.md`.
 2. Every entry in `[paths] extra_rule_dirs` in `$GROK_HOME/config.toml`, which must be absolute or
-   start with `~/`. Grok loads the top-level `*.md` files in each one.
+   start with `~/`. Grok loads the top-level `*.md` files in each one, regardless of folder trust,
+   `.gitignore`, or compatibility cells, even when the directory is inside a repository.
 
 Project sources come from each directory between the Git root and the launch directory. Outside a
 repository, or when the Git root is your home folder, only the launch directory counts. Each
@@ -52,13 +53,20 @@ the model follows if appropriate. Context lists sources in this prompt order. Gr
   folder does not trust a repository inside it. Your home folder and the filesystem root count as
   trusted. `GROK_FOLDER_TRUST=0` or `[folder_trust] enabled = false` turns the gate off. Home
   sources load in every folder. Context lists the project files of an untrusted folder as excluded.
-- **`.gitignore`.** Grok skips project files that a `.gitignore` in the repository ignores. It
-  does not honour `.git/info/exclude` or `core.excludesFile`, so a `CLAUDE.local.md` hidden only
-  through `.git/info/exclude` still reaches Grok. On a case-insensitive disk Grok matches each file
-  against the name it searched for, such as `Agents.md`. A pattern spelled `AGENTS.md` therefore
-  does not skip the file there, and Context reports what Grok does.
+- **`.gitignore`.** Grok skips project files that the repository's root `.gitignore` ignores.
+  It does not honour `.gitignore` files in subdirectories, `.git/info/exclude`, or
+  `core.excludesFile`, so a `CLAUDE.local.md` hidden only through `.git/info/exclude` still
+  reaches Grok. Grok matches each spelling it searches for on its own. On a case-insensitive disk a
+  pattern for `Agents.md` alone does not skip `AGENTS.md`, because the later `AGENTS.md` spelling
+  still finds it; only a pattern that matches every spelling skips the file.
 - **Symlinks.** Grok skips a project symlink whose target is outside the workspace root. It follows
   home symlinks to any location.
+- **Home routes.** A file that a gate keeps out as a project file still loads when a home source
+  also reaches it, such as an `extra_rule_dirs` entry inside the repository or a `GROK_HOME` there.
+- **Invalid `config.toml`.** While `$GROK_HOME/config.toml` cannot be parsed, Grok turns every
+  compatibility cell off unless its environment variable turns it on, and ignores
+  `extra_rule_dirs`. Context reports the parse error and lists the removed files with that
+  reason.
 
 ## Turn off another runtime's files
 
@@ -80,9 +88,10 @@ then confirm the result with `mdmanager context --runtime grok`.
 
 ## Duplicate instructions
 
-Context warns when the same instructions reach Grok twice. It names both files when they have
-identical text, when both contain the same Personal Section from your Global catalog, or when they
-share a paragraph. Two common causes:
+Context warns when the same instructions reach Grok twice, with one warning per group of files.
+It names the files that have identical text, that contain the same Personal Sections from your
+Global catalog or Project Sections from the repository, or that share a paragraph. It compares the
+text Grok sends, so rule frontmatter does not count. Two common causes:
 
 - The Claude Global target `~/.claude/CLAUDE.md` loads alongside a Grok home file that carries the
   same Sections. Turn off `[compat.claude] agents`, or keep Grok from getting a second copy.
