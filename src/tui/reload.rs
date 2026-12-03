@@ -14,6 +14,7 @@ use crate::config::{GlobalConfig, Paths};
 use crate::context::grok::{
     GROK_DOT_CLAUDE_CANDIDATES, GROK_INSTRUCTION_CANDIDATES, grok_extra_rule_dirs, grok_home,
 };
+use crate::context::grok_hooks::grok_hook_watch_paths;
 use crate::context::{
     Audit, ContextRuntime, ContextSource, NestedAgentsMd, SourceGroup, SourceState,
     claude_config_dir, claude_filename_matches, claude_managed_dir, claude_settings_files,
@@ -121,6 +122,8 @@ enum WatchTree {
     CursorRules,
     /// Grok's rule directories: top-level `*.md` files in any letter case, no subdirectories.
     GrokRules,
+    /// Grok's `hooks/` directories: top-level `*.json` files, no subdirectories.
+    GrokHooks,
 }
 
 impl WatchTree {
@@ -179,7 +182,7 @@ impl DirectoryListing {
         let rule_extension = match tree {
             WatchTree::ClaudeRules => Some("md"),
             WatchTree::CursorRules => Some("mdc"),
-            WatchTree::GrokRules => None,
+            WatchTree::GrokRules | WatchTree::GrokHooks => None,
             WatchTree::ClaudeDescendants => is_rule_path(directory).then_some("md"),
         };
         for entry in fs::read_dir(directory).ok()? {
@@ -196,7 +199,7 @@ impl DirectoryListing {
                 continue;
             }
             // A linked rule directory can appear even while this listing stays unchanged.
-            if tree != WatchTree::GrokRules
+            if !matches!(tree, WatchTree::GrokRules | WatchTree::GrokHooks)
                 && (kind.is_dir() || kind.is_symlink() && tree.follows_directory_link(&path))
             {
                 listing.directories.push(path.clone());
@@ -204,6 +207,9 @@ impl DirectoryListing {
             let candidate = if tree == WatchTree::GrokRules {
                 path.extension()
                     .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+            } else if tree == WatchTree::GrokHooks {
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
             } else if let Some(extension) = rule_extension {
                 path.extension().is_some_and(|value| value == extension)
             } else {
@@ -426,6 +432,14 @@ fn hash_candidates(paths: &Paths, directory: &Path, listings: &mut DirectoryList
     }
     for directory in grok_extra_rule_dirs(paths) {
         listings.hash_tree(&directory, WatchTree::GrokRules, &mut hasher, |_| true);
+    }
+    // Grok's hook files, so adding, editing or removing a hook refreshes its Context report.
+    let (hook_files, hook_directories) = grok_hook_watch_paths(paths, directory);
+    for path in hook_files {
+        hash_file(&path, &mut hasher);
+    }
+    for hooks in hook_directories {
+        listings.hash_tree(&hooks, WatchTree::GrokHooks, &mut hasher, |_| true);
     }
     // Claude's settings chain includes the main checkout's local settings from a linked
     // worktree; new managed drop-ins join it.
@@ -885,6 +899,9 @@ mod tests {
             ".swarmr/reviews/.cursorrules",
             ".swarmr/reviews/.mdmanager/build.log",
             ".swarmr/reviews/.claude/settings.json",
+            // Grok reads only top-level JSON hook files.
+            ".grok/hooks/nested/guard.json",
+            ".grok/hooks/notes.txt",
         ] {
             let path = repository.path().join(churn);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -911,6 +928,9 @@ mod tests {
             ".grok/rules/grok.md",
             ".cursor/rules/grok.md",
             ".gitignore",
+            // Grok's project hook files.
+            ".grok/hooks/guard.json",
+            ".cursor/hooks.json",
         ] {
             let nested = repository.path().join(nested);
             fs::create_dir_all(nested.parent().unwrap()).unwrap();
@@ -925,6 +945,9 @@ mod tests {
             ".grok/rules/team.md",
             ".grok/rules/upper.MD",
             ".grok/trusted_folders.toml",
+            ".grok/hooks/user.json",
+            ".cursor/hooks.json",
+            ".grok/installed-plugins/registry.json",
         ] {
             let global = home.path().join(global);
             fs::create_dir_all(global.parent().unwrap()).unwrap();

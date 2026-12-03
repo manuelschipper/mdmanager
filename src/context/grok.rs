@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::sync::Arc;
 
+use super::grok_hooks::resolve_grok_hooks;
 use super::{
     Audit, ContextRuntime, ContextSource, SourceGroup, SourceState, ancestors_from, display_path,
     push_source, regular_file, runtime_config_dir, scope_for,
@@ -35,22 +36,26 @@ pub(crate) const GROK_INSTRUCTION_CANDIDATES: [&str; 6] = [
 pub(crate) const GROK_DOT_CLAUDE_CANDIDATES: [&str; 2] =
     [".claude/CLAUDE.md", ".claude/CLAUDE.local.md"];
 
-/// A Grok harness-compatibility cell that gates another runtime's instruction files. Each
-/// defaults to on; its environment variable beats `$GROK_HOME/config.toml`.
+/// A Grok harness-compatibility cell that gates another runtime's instruction or hook files.
+/// Each defaults to on; its environment variable beats `$GROK_HOME/config.toml`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum GrokCompatCell {
+pub(super) enum GrokCompatCell {
     ClaudeAgents,
     ClaudeRules,
+    ClaudeHooks,
     CursorAgents,
     CursorRules,
+    CursorHooks,
 }
 
 impl GrokCompatCell {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 6] = [
         Self::ClaudeAgents,
         Self::ClaudeRules,
+        Self::ClaudeHooks,
         Self::CursorAgents,
         Self::CursorRules,
+        Self::CursorHooks,
     ];
 
     /// The cell's name in reasons, then its `[compat.<vendor>] <surface>` keys in `config.toml`.
@@ -58,8 +63,10 @@ impl GrokCompatCell {
         match self {
             Self::ClaudeAgents => ("[compat.claude] agents", "claude", "agents"),
             Self::ClaudeRules => ("[compat.claude] rules", "claude", "rules"),
+            Self::ClaudeHooks => ("[compat.claude] hooks", "claude", "hooks"),
             Self::CursorAgents => ("[compat.cursor] agents", "cursor", "agents"),
             Self::CursorRules => ("[compat.cursor] rules", "cursor", "rules"),
+            Self::CursorHooks => ("[compat.cursor] hooks", "cursor", "hooks"),
         }
     }
 
@@ -67,22 +74,40 @@ impl GrokCompatCell {
         match self {
             Self::ClaudeAgents => "GROK_CLAUDE_AGENTS_ENABLED",
             Self::ClaudeRules => "GROK_CLAUDE_RULES_ENABLED",
+            Self::ClaudeHooks => "GROK_CLAUDE_HOOKS_ENABLED",
             Self::CursorAgents => "GROK_CURSOR_AGENTS_ENABLED",
             Self::CursorRules => "GROK_CURSOR_RULES_ENABLED",
+            Self::CursorHooks => "GROK_CURSOR_HOOKS_ENABLED",
         }
     }
 }
 
-/// What Grok reads from `$GROK_HOME` to decide which instruction files load.
-struct GrokSettings {
-    home: PathBuf,
+/// What Grok reads from `$GROK_HOME` to decide which instruction and hook files load.
+pub(super) struct GrokSettings {
+    pub(super) home: PathBuf,
     /// Each turned-off compat cell with the reason Context reports for the files it removes.
-    disabled: Vec<(GrokCompatCell, String)>,
+    pub(super) disabled: Vec<(GrokCompatCell, String)>,
     extra_rule_dirs: Vec<PathBuf>,
     folder_trust: bool,
     /// Canonical folders `trusted_folders.toml` marks trusted.
     trusted_folders: Vec<PathBuf>,
-    warnings: Vec<String>,
+    /// `[features] cursor_hook_entries` (default off): whether Grok runs Cursor's own
+    /// `preToolUse` entries, the ones written without a `hooks` list.
+    pub(super) cursor_hook_entries: bool,
+    /// `[plugins] enabled` and `[plugins] disabled`: plugin names Grok turns on or skips.
+    pub(super) enabled_plugins: Vec<String>,
+    pub(super) disabled_plugins: Vec<String>,
+    pub(super) warnings: Vec<String>,
+}
+
+impl GrokSettings {
+    /// The reason a turned-off compat cell gives, if `cell` is off.
+    pub(super) fn disabled_reason(&self, cell: GrokCompatCell) -> Option<&str> {
+        self.disabled
+            .iter()
+            .find(|(disabled, _)| *disabled == cell)
+            .map(|(_, reason)| reason.as_str())
+    }
 }
 
 /// `GROK_HOME` (default `~/.grok`); like other runtime directories, the environment applies only
@@ -124,14 +149,14 @@ fn read_grok_toml(path: &Path, warnings: &mut Vec<String>) -> Option<toml::Table
 
 /// A path under the home folder as `~/…`, whatever the launch directory; Context reasons name
 /// Grok's own files this way so they never read as project files.
-fn grok_home_display(path: &Path, paths: &Paths) -> String {
+pub(super) fn grok_home_display(path: &Path, paths: &Paths) -> String {
     path.strip_prefix(&paths.home).map_or_else(
         |_| path.display().to_string(),
         |relative| format!("~/{}", relative.display()),
     )
 }
 
-fn grok_settings(paths: &Paths) -> GrokSettings {
+pub(super) fn grok_settings(paths: &Paths) -> GrokSettings {
     let home = grok_home(paths);
     let mut warnings = Vec::new();
     let config_path = home.join("config.toml");
@@ -181,6 +206,22 @@ fn grok_settings(paths: &Paths) -> GrokSettings {
     let folder_trust = grok_env_flag(paths, "GROK_FOLDER_TRUST").unwrap_or_else(|| {
         table("folder_trust").and_then(|section| section.get("enabled")?.as_bool()) != Some(false)
     });
+    let cursor_hook_entries =
+        grok_env_flag(paths, "GROK_CURSOR_HOOK_ENTRIES").unwrap_or_else(|| {
+            table("features").and_then(|section| section.get("cursor_hook_entries")?.as_bool())
+                == Some(true)
+        });
+    let plugin_names = |key: &str| {
+        table("plugins")
+            .and_then(|section| section.get(key)?.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(toml::Value::as_str)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let enabled_plugins = plugin_names("enabled");
+    let disabled_plugins = plugin_names("disabled");
     let trusted_folders = trust
         .get("folders")
         .and_then(toml::Value::as_table)
@@ -195,6 +236,9 @@ fn grok_settings(paths: &Paths) -> GrokSettings {
         extra_rule_dirs,
         folder_trust,
         trusted_folders,
+        cursor_hook_entries,
+        enabled_plugins,
+        disabled_plugins,
         warnings,
     }
 }
@@ -350,7 +394,7 @@ fn grok_home_candidates(settings: &GrokSettings, paths: &Paths) -> Vec<GrokCandi
 /// Grok's workspace root, spelled as the launch directory's ancestor: the Git worktree root, or
 /// the launch directory outside a repository or when Git's root is the home folder or the
 /// filesystem root. Returns whether `.gitignore` applies there.
-fn grok_workspace_root(directory: &Path, paths: &Paths) -> (PathBuf, bool) {
+pub(super) fn grok_workspace_root(directory: &Path, paths: &Paths) -> (PathBuf, bool) {
     let Ok(root) = git_worktree::worktree_root(directory) else {
         return (directory.to_owned(), false);
     };
@@ -403,7 +447,12 @@ fn grok_project_candidates(root: &Path, directory: &Path) -> Vec<GrokCandidate> 
 /// Whether a project folder is trusted: folder trust is off, the folder is the home folder or
 /// the filesystem root, or `trusted_folders.toml` trusts it or, for a linked worktree, its main
 /// checkout. Trusting a parent folder does not count.
-fn grok_folder_trusted(settings: &GrokSettings, root: &Path, in_repo: bool, paths: &Paths) -> bool {
+pub(super) fn grok_folder_trusted(
+    settings: &GrokSettings,
+    root: &Path,
+    in_repo: bool,
+    paths: &Paths,
+) -> bool {
     let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
     if !settings.folder_trust
         || canonical.parent().is_none()
@@ -431,7 +480,7 @@ fn grok_gitignore(root: &Path) -> Gitignore {
 
 /// One file's identity, so two paths to it load once.
 #[cfg(unix)]
-fn grok_file_identity(path: &Path) -> Option<(u64, u64)> {
+pub(super) fn grok_file_identity(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
 
     fs::metadata(path)
@@ -440,7 +489,7 @@ fn grok_file_identity(path: &Path) -> Option<(u64, u64)> {
 }
 
 #[cfg(not(unix))]
-fn grok_file_identity(path: &Path) -> Option<PathBuf> {
+pub(super) fn grok_file_identity(path: &Path) -> Option<PathBuf> {
     fs::canonicalize(path).ok()
 }
 
@@ -489,12 +538,11 @@ pub(super) fn resolve_grok(directory: &Path, paths: &Paths) -> Audit {
             })
         {
             Some("ignored by the repository's root .gitignore; Grok skips ignored files".into())
-        } else if let Some((_, reason)) = settings
-            .disabled
-            .iter()
-            .find(|(cell, _)| Some(*cell) == candidate.cell)
+        } else if let Some(reason) = candidate
+            .cell
+            .and_then(|cell| settings.disabled_reason(cell))
         {
-            Some(reason.clone())
+            Some(reason.to_owned())
         } else if candidate.project && !trusted {
             Some(format!(
                 "Grok skips project files until {root_display} is trusted in {trust_file}"
@@ -551,11 +599,15 @@ pub(super) fn resolve_grok(directory: &Path, paths: &Paths) -> Audit {
         .iter()
         .filter(|source| source.state == SourceState::Startup)
         .count();
+    let (hooks, hook_warnings) = resolve_grok_hooks(&settings, directory, paths);
+    let mut warnings = settings.warnings;
+    warnings.extend(hook_warnings);
     Audit {
         runtime: ContextRuntime::Grok,
         directory: directory.to_owned(),
         sources,
-        warnings: settings.warnings,
+        hooks,
+        warnings,
         summary: format!(
             "{startup} load at startup · project files come first as always-applied workspace rules, then home files as user rules followed if appropriate"
         ),

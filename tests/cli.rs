@@ -315,7 +315,7 @@ fn cursor_global_rule_deploys_and_loads_at_startup() {
 }
 
 #[test]
-fn grok_context_lists_project_files_before_home_files_and_refuses_cursor_agent() {
+fn grok_context_lists_project_files_before_home_files_hooks_last_and_refuses_cursor_agent() {
     let temp = TempDir::new().unwrap();
     let home = fs::canonicalize(temp.path()).unwrap();
     let repository = home.join("repo");
@@ -331,6 +331,12 @@ fn grok_context_lists_project_files_before_home_files_and_refuses_cursor_agent()
     fs::write(repository.join("AGENTS.md"), "# Project\n").unwrap();
     fs::create_dir_all(home.join(".grok/rules")).unwrap();
     fs::write(home.join(".grok/rules/team.md"), "# Team\n").unwrap();
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::write(
+        home.join(".claude/settings.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"swarmr ping"}]}]}}"#,
+    )
+    .unwrap();
     fs::write(
         home.join(".grok/trusted_folders.toml"),
         format!(
@@ -356,6 +362,21 @@ fn grok_context_lists_project_files_before_home_files_and_refuses_cursor_agent()
         .map(|source| source["display"].as_str().unwrap())
         .collect::<Vec<_>>();
     assert_eq!(loaded, ["./AGENTS.md", "~/.grok/rules/team.md"]);
+    let hook = &json["hooks"][0];
+    assert_eq!(hook["display"], "~/.claude/settings.json");
+    assert_eq!(hook["vendor"], "claude");
+    assert_eq!(hook["status"], "runs");
+    assert_eq!(hook["handlers"][0]["event"], "SessionStart");
+    assert_eq!(hook["handlers"][0]["command"], "swarmr ping");
+    assert_eq!(hook["handlers"][0]["runs"], true);
+    // Hooks are modeled for Grok only, so other runtimes carry no `hooks` key.
+    let claude = mdmanager_in(
+        &home,
+        &repository,
+        &["context", "--runtime", "claude", "--json"],
+    );
+    let claude: serde_json::Value = serde_json::from_slice(&claude.stdout).unwrap();
+    assert!(claude.get("hooks").is_none());
 
     let refused = mdmanager_in(
         &home,

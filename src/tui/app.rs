@@ -17,7 +17,7 @@ mod reload;
 
 use self::context_view::{
     ContextEntry, ContextViewInput, SourceAbout, context_entries, context_warnings_text,
-    render_context, render_source,
+    hook_source_summary, render_context, render_source,
 };
 use self::document::{
     COMPACT_WIDTH, DocumentState, LinePrompt, SearchPrompt, bounded, bounded_around,
@@ -445,7 +445,7 @@ impl App {
         }
     }
 
-    // The selected Context source path, or whether the nested-files row is selected.
+    // The selected Context source or hook file path, or whether the nested-files row is selected.
     fn context_selection(&self) -> (Option<PathBuf>, bool) {
         let entries = context_entries(&self.inspection.context, self.context_nested_expanded);
         match entries.get(self.context_entry_index) {
@@ -453,6 +453,14 @@ impl App {
                 self.inspection
                     .context
                     .sources
+                    .get(*index)
+                    .map(|source| source.path.clone()),
+                false,
+            ),
+            Some(ContextEntry::Hook(index)) => (
+                self.inspection
+                    .context
+                    .hooks
                     .get(*index)
                     .map(|source| source.path.clone()),
                 false,
@@ -468,12 +476,14 @@ impl App {
             .and_then(|path| {
                 context_entries(&self.inspection.context, self.context_nested_expanded)
                     .iter()
-                    .position(|entry| {
-                        matches!(
-                            entry,
-                            ContextEntry::Source(index)
-                                if self.inspection.context.sources[*index].path == path
-                        )
+                    .position(|entry| match entry {
+                        ContextEntry::Source(index) => {
+                            self.inspection.context.sources[*index].path == path
+                        }
+                        ContextEntry::Hook(index) => {
+                            self.inspection.context.hooks[*index].path == path
+                        }
+                        ContextEntry::Warnings | ContextEntry::Nested => false,
                     })
             })
             .or_else(|| {
@@ -730,6 +740,18 @@ impl App {
                 self.open(View::Source);
             }
             Some(ContextEntry::Nested) => self.context_nested_expanded ^= true,
+            Some(ContextEntry::Hook(index)) => {
+                let source = &self.inspection.context.hooks[index];
+                self.open(View::Info {
+                    kind: DiagnosticKind::General,
+                    title: format!("Grok hooks · {}", source.display),
+                    text: format!(
+                        "{}\n\nContents\n\n{}",
+                        hook_source_summary(source),
+                        source.content
+                    ),
+                });
+            }
             Some(ContextEntry::Warnings) => self.open(View::Info {
                 kind: DiagnosticKind::General,
                 title: format!("{} warnings", self.inspection.context.runtime.label()),

@@ -12,6 +12,7 @@ use crate::deploy;
 use crate::git_worktree;
 
 pub(crate) mod grok;
+pub(crate) mod grok_hooks;
 
 /// Pi candidate order: the first existing file wins, even an empty override.
 pub(crate) const PI_INSTRUCTION_CANDIDATES: [&str; 5] = [
@@ -181,6 +182,9 @@ pub(crate) struct Audit {
     pub(crate) summary: String,
     // Warnings are data; summary formatting belongs to the public CLI boundary.
     pub(crate) warnings: Vec<String>,
+    /// The hook files the runtime runs, in its order. Context reports hooks for Grok only;
+    /// other runtimes leave this empty.
+    pub(crate) hooks: Vec<grok_hooks::GrokHookSource>,
 }
 
 impl Audit {
@@ -399,6 +403,7 @@ fn resolve_claude(directory: &Path, paths: &Paths) -> Audit {
         .filter(|source| matches!(source.state, SourceState::Startup))
         .count();
     Audit {
+        hooks: Vec::new(),
         runtime: ContextRuntime::Claude,
         directory: directory.to_owned(),
         sources,
@@ -1107,6 +1112,7 @@ fn resolve_codex(directory: &Path, paths: &Paths) -> Audit {
         .count();
     let used = settings.max_bytes.saturating_sub(remaining);
     Audit {
+        hooks: Vec::new(),
         runtime: ContextRuntime::Codex,
         directory: directory.to_owned(),
         sources,
@@ -1217,6 +1223,7 @@ fn resolve_cursor(directory: &Path, paths: &Paths) -> Audit {
         })
         .count();
     Audit {
+        hooks: Vec::new(),
         runtime: ContextRuntime::Cursor,
         directory: directory.to_owned(),
         sources,
@@ -1581,6 +1588,7 @@ fn resolve_pi(directory: &Path, paths: &Paths) -> Audit {
         .filter(|source| matches!(source.state, SourceState::Startup))
         .count();
     Audit {
+        hooks: Vec::new(),
         runtime: ContextRuntime::Pi,
         directory: directory.to_owned(),
         sources,

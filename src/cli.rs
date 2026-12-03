@@ -354,6 +354,45 @@ fn print_context(audit: &Audit, paths: &Paths) {
             }
         }
     }
+    print_hooks(audit);
+}
+
+/// The runtime's hook files in its order, each handler with the reason it does not run.
+fn print_hooks(audit: &Audit) {
+    if audit.hooks.is_empty() {
+        return;
+    }
+    let running = audit
+        .hooks
+        .iter()
+        .map(|source| source.running_handlers())
+        .sum::<usize>();
+    println!("\nHOOKS · {running} run");
+    for source in &audit.hooks {
+        let origin = source.plugin.as_ref().map_or_else(
+            || source.vendor.label().to_owned(),
+            |plugin| format!("plugin {plugin}"),
+        );
+        println!("  {:<14} {:<36} {origin}", source.status(), source.display);
+        if let Some(reason) = &source.skipped {
+            println!("                 {reason}");
+        }
+        for handler in &source.handlers {
+            let matcher = handler
+                .matcher
+                .as_ref()
+                .map_or_else(String::new, |matcher| format!(" [{matcher}]"));
+            println!(
+                "                 {}{matcher}: {}",
+                handler.event, handler.command
+            );
+            if source.skipped.is_none()
+                && let Some(reason) = &handler.skipped
+            {
+                println!("                   not run: {reason}");
+            }
+        }
+    }
 }
 
 fn context_json(audit: &Audit, paths: &Paths) -> Result<String, String> {
@@ -381,13 +420,38 @@ fn context_json(audit: &Audit, paths: &Paths) -> Result<String, String> {
             })
         })
         .collect::<Vec<_>>();
-    serde_json::to_string_pretty(&serde_json::json!({
+    let mut context = serde_json::json!({
         "runtime": audit.runtime.id(),
         "directory": audit.directory,
         "summary": audit.formatted_summary(),
         "sources": sources,
-    }))
-    .map_err(|error| format!("cannot serialize Context: {error}"))
+    });
+    // Only Grok's hooks are modeled; an empty list for another runtime would claim it has none.
+    if audit.runtime == ContextRuntime::Grok {
+        context["hooks"] = audit
+            .hooks
+            .iter()
+            .map(|source| {
+                serde_json::json!({
+                    "path": source.path,
+                    "display": source.display,
+                    "vendor": source.vendor.id(),
+                    "plugin": source.plugin,
+                    "status": source.status(),
+                    "reason": source.skipped,
+                    "handlers": source.handlers.iter().map(|handler| serde_json::json!({
+                        "event": handler.event,
+                        "matcher": handler.matcher,
+                        "command": handler.command,
+                        "runs": source.handler_reason(handler).is_none(),
+                        "reason": source.handler_reason(handler),
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+    }
+    serde_json::to_string_pretty(&context)
+        .map_err(|error| format!("cannot serialize Context: {error}"))
 }
 
 fn local_command(paths: &Paths, command: LocalCommand) -> Result<ExitCode, String> {
