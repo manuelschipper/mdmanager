@@ -845,14 +845,9 @@ impl ReloadWatcher {
         &mut self.topology
     }
 
-    /// Discards the result of any running check.
-    pub(super) fn invalidate(&mut self) {
-        self.generation += 1;
-    }
-
     /// Discards any running check and refreshes as soon as the worker is free.
     pub(super) fn request_refresh(&mut self, notify: bool) {
-        self.invalidate();
+        self.generation += 1;
         self.requested = Some(notify || self.requested == Some(true));
     }
 
@@ -1027,31 +1022,42 @@ mod tests {
     }
 
     #[test]
-    fn runtime_switch_discards_a_running_check() {
+    fn runtime_switches_accept_only_the_selected_runtime() {
         let (_home, repository, _paths, mut app) = fixture();
         fs::write(repository.path().join("AGENTS.md"), "# Changed\n").unwrap();
         app.watcher.request_refresh(true);
         app.poll_reload();
         assert!(app.watcher.is_pending());
-        let pi = ContextRuntime::ALL
-            .iter()
-            .position(|runtime| *runtime == ContextRuntime::Pi)
-            .unwrap();
-        app.select_runtime(pi);
-        while app.watcher.is_pending() {
-            std::thread::yield_now();
+        let index = |runtime| {
+            ContextRuntime::ALL
+                .iter()
+                .position(|candidate| *candidate == runtime)
+                .unwrap()
+        };
+        // Rapid switches while the Claude check runs; each switch resolves nothing itself.
+        for runtime in [
+            ContextRuntime::Pi,
+            ContextRuntime::Codex,
+            ContextRuntime::Pi,
+        ] {
+            app.select_runtime(index(runtime));
+            assert!(app.context.resolving);
+            assert_eq!(app.inspection.context.runtime, runtime);
+            assert!(app.inspection.context.sources.is_empty());
             app.poll_reload();
         }
-        // The Claude refresh finished but was discarded, so the change is still unaccepted
-        // and the next check finds it.
-        assert_eq!(app.context.audit.runtime, ContextRuntime::Pi);
+        // The Claude and Codex checks finish but are discarded; only Pi's audit is accepted.
+        let mut accepted = Vec::new();
+        while app.context.resolving {
+            std::thread::yield_now();
+            if app.poll_reload() {
+                accepted.push(app.inspection.context.runtime);
+            }
+        }
+        assert_eq!(accepted, [ContextRuntime::Pi]);
+        assert!(!app.inspection.context.sources.is_empty());
+        // The switch's refresh observed the change, so no later check reports it again.
         assert!(app.message.is_none());
-        assert_ne!(
-            app.watcher.signature,
-            current_watch_signature(&app.watch_input())
-        );
-        app.reload_from_disk();
-        assert_eq!(app.inspection.context.runtime, ContextRuntime::Pi);
         assert_eq!(
             app.watcher.signature,
             current_watch_signature(&app.watch_input())
@@ -1584,7 +1590,7 @@ custom = ["common"]
                 repository.path().to_owned(),
             )
             .unwrap();
-            app.select_runtime(
+            app.select_runtime_resolved(
                 ContextRuntime::ALL
                     .iter()
                     .position(|runtime| *runtime == ContextRuntime::Cursor)

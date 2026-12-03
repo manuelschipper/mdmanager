@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Instant Context runtime switches** — Left/Right and the runtime picker no longer resolve the
+  new runtime's load chain on the TUI input thread (about 170 ms for Claude on a large home). The
+  page switches at once and shows **checking instructions…** while the reload worker resolves it;
+  only the result for the runtime still selected is shown, so rapid switching never displays a
+  previous runtime's chain.
 - **Grok hook sources in Context** — `mdmanager context --runtime grok`, its JSON (`hooks`) and the
   TUI's Grok Context page list the hook files Grok Build runs in the launch directory, in Grok's
   order: `config.toml`, `$GROK_HOME/hooks/*.json`, Claude's `settings*.json`, Cursor's
@@ -16,9 +21,8 @@
   from `.grok/plugins` and `.claude/plugins` in the workspace root and home, installed plugins and
   `[plugins] paths`. Context warns when Claude or Cursor hooks run under Grok, which
   they cannot tell unless they check `GROK_AGENT` or `GROK_HOOK_EVENT`, and names the file a
-  duplicated command runs from. The TUI reads hook files on its reload worker, showing
-  **checking hook files…** right after a switch to Grok, and reloads when hook files or plugin
-  folders change. mdmanager reports hooks only and never edits hook settings.
+  duplicated command runs from. The TUI reads hook files on its reload worker and reloads when
+  hook files or plugin folders change. mdmanager reports hooks only and never edits hook settings.
 - **Grok Context runtime replaces Cursor CLI** — `mdmanager context --runtime grok` and the TUI's
   **Grok** runtime report what Grok Build 2.0.9 loads: named files, `.claude/CLAUDE*.md` and
   top-level `*.md` rules from `$GROK_HOME`, `~/.claude`, `~/.cursor` and `extra_rule_dirs`, plus

@@ -159,9 +159,6 @@ runs under Claude unless it checks `GROK_AGENT` or `GROK_HOOK_EVENT`. When a rep
 copy in a Cursor `hooks.json`, Grok also reads its reply by Cursor's rules and keeps the stricter
 result; the duplicate warning says so.
 
-In the TUI, Grok's hook files are read on the reload worker: right after you switch to Grok the
-page shows **checking hook files…** until they arrive.
-
 Context does not model organization hooks (`managed_config.toml`, `requirements.toml`,
 `/etc/grok`, `allow_managed_hooks_only`), `hooks-paths`, agent frontmatter `hooks:`, hooks you
 turned off in Grok's Hooks tab (`~/.grok/disabled-hooks`), plugins loaded with `--plugin-dir`,

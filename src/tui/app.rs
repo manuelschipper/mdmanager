@@ -199,6 +199,7 @@ impl App {
             project_root: &self.project_root,
             scan_spinner: self.context.scan_spinner(),
             scan_status: &self.context.scan_status,
+            context_resolving: self.context.resolving,
         }
     }
 
@@ -440,6 +441,16 @@ impl App {
         self.watcher.request_refresh(true);
         self.poll_reload();
         while self.watcher.is_pending() {
+            std::thread::yield_now();
+            self.poll_reload();
+        }
+    }
+
+    // Tests switch runtime and wait for the reload worker's audit, as the session does.
+    #[cfg(test)]
+    fn select_runtime_resolved(&mut self, index: usize) {
+        self.select_runtime(index);
+        while self.context.resolving {
             std::thread::yield_now();
             self.poll_reload();
         }
@@ -823,19 +834,14 @@ impl App {
     }
 
     fn select_runtime(&mut self, index: usize) {
-        let (context, global) = (&mut self.context, self.global.as_ref());
-        context.select_runtime(index, global, self.watcher.topology());
+        // Resolving the runtime's audit and hook files waits for the reload worker, so the
+        // switch reads no file here. A running check of the previous runtime can no longer be
+        // accepted; a change it found is found again by the requested refresh, whose accepted
+        // observations also replace the watch signature.
+        self.context.select_runtime(index);
         self.inspection.observe_context(self.context.audit.clone());
         self.source_about = None;
-        // Only the known-files half of the signature depends on the runtime. A running check
-        // of the previous runtime can no longer be accepted; a change it found is found again
-        // by the next one.
-        self.watcher.invalidate();
-        self.watcher.signature.observe_known(&self.inspection);
-        // Reading Grok's hook files waits for the reload worker; its refresh fills them in.
-        if self.context.audit.runtime == ContextRuntime::Grok {
-            self.watcher.request_refresh(false);
-        }
+        self.watcher.request_refresh(false);
         self.context_entry_index = 0;
         self.context_nested_expanded = false;
         self.document.scroll = 0;
@@ -1752,6 +1758,7 @@ fn render_page(
                     project_root: &app.project_root,
                     scan_spinner: spinner,
                     scan_status: &app.context.scan_status,
+                    context_resolving: app.context.resolving,
                 },
                 &mut app.document,
                 &mut app.home_index,
@@ -1861,6 +1868,7 @@ fn render_page(
                 project_root: &app.project_root,
                 scan_spinner: spinner,
                 scan_status: &app.context.scan_status,
+                resolving: app.context.resolving,
                 source_index: app.context.source_index,
             };
             if matches!(app.view, View::Context) {
@@ -2650,10 +2658,12 @@ mod tests {
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.context.audit.runtime, ContextRuntime::Pi);
         assert!(app.picker.is_none());
+        // Home reports the switch as pending, not as a runtime without sources.
+        assert!(draw(&mut app).contains("checking instructions"));
         let settings = app.paths.home.join(".codex/config.toml");
         fs::create_dir_all(settings.parent().unwrap()).unwrap();
         fs::write(&settings, "invalid = [").unwrap();
-        app.select_runtime(
+        app.select_runtime_resolved(
             ContextRuntime::ALL
                 .iter()
                 .position(|runtime| *runtime == ContextRuntime::Codex)
@@ -3034,7 +3044,7 @@ mod tests {
     #[test]
     fn reload_preserves_the_selected_context_path() {
         let (_home, repository, _paths, mut app) = fixture();
-        app.select_runtime(
+        app.select_runtime_resolved(
             ContextRuntime::ALL
                 .iter()
                 .position(|runtime| *runtime == ContextRuntime::Pi)

@@ -186,9 +186,10 @@ Claude rule files and directories are followed. Cursor editor Context resolves
 up to the filesystem root, plus `.cursorrules` at the Git root. Grok Context resolves its home roots
 and every directory from the Git root to the launch directory, and lists project files before home
 files in prompt order. Neither scans descendants below the launch directory. The Grok page lists
-Grok's hook files after the instructions; Enter shows a file's handlers and contents. Hook files
-are read only on the reload worker: a runtime switch resolves instructions at once and requests a
-refresh that fills in the hooks.
+Grok's hook files after the instructions; Enter shows a file's handlers and contents. A runtime
+switch reads no file on the input thread: `ContextUi` keeps an empty `resolving` placeholder and
+the reload worker's refresh resolves the instructions and hook files, accepted only while that
+runtime is still selected.
 
 ## Documents
 

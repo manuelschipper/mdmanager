@@ -183,8 +183,8 @@ pub(crate) struct Audit {
     // Warnings are data; summary formatting belongs to the public CLI boundary.
     pub(crate) warnings: Vec<String>,
     /// The hook files Grok runs, in its order, once `add_grok_hooks` observed them. `None`
-    /// for other runtimes, whose hooks Context does not report, and for a Grok audit whose
-    /// hooks are still being read off the TUI's input thread.
+    /// for other runtimes, whose hooks Context does not report, and for the TUI's empty
+    /// placeholder while a runtime switch resolves on its reload worker.
     pub(crate) hooks: Option<Vec<grok_hooks::GrokHookSource>>,
 }
 

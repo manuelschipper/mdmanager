@@ -28,6 +28,9 @@ pub(crate) struct ContextUi {
     pub(crate) runtime_index: usize,
     pub(crate) source_index: usize,
     pub(crate) scan_status: ContextScanStatus,
+    /// True from a runtime switch until the reload worker's audit for that runtime is accepted;
+    /// meanwhile `audit` is an empty placeholder naming the selected runtime.
+    pub(crate) resolving: bool,
     scan_receiver: Option<Receiver<ClaudeScan>>,
     scan_started_at: Option<Instant>,
 }
@@ -43,6 +46,7 @@ impl ContextUi {
             audit,
             source_index: 0,
             scan_status: ContextScanStatus::NotStarted,
+            resolving: false,
             scan_receiver: None,
             scan_started_at: None,
         }
@@ -52,23 +56,22 @@ impl ContextUi {
         self.audit.sources.get(self.source_index)
     }
 
-    pub(crate) fn select_runtime(
-        &mut self,
-        index: usize,
-        global: Option<&GlobalConfig>,
-        topology: &mut Topology,
-    ) {
+    /// Selects a runtime without resolving it: the input thread reads nothing, and the reload
+    /// worker's refresh for this runtime replaces the empty placeholder audit through `reload`.
+    pub(crate) fn select_runtime(&mut self, index: usize) {
         self.runtime_index = index.min(ContextRuntime::ALL.len().saturating_sub(1));
         self.source_index = 0;
-        let audit = topology.scope(|| {
-            Audit::resolve(
-                ContextRuntime::ALL[self.runtime_index],
-                &self.audit.directory,
-                &self.paths,
-                global,
-            )
+        self.reload(Audit {
+            runtime: ContextRuntime::ALL[self.runtime_index],
+            directory: self.audit.directory.clone(),
+            sources: Vec::new(),
+            summary: String::new(),
+            warnings: Vec::new(),
+            hooks: None,
         });
-        self.reload_and_scan(audit, topology);
+        self.resolving = true;
+        // A descendant scan waits for the resolved audit, whose sources it skips.
+        self.scan_status = ContextScanStatus::NotApplicable;
     }
 
     /// Accepts the selected runtime's freshly resolved audit.
@@ -78,6 +81,7 @@ impl ContextUi {
         self.scan_receiver = None;
         self.scan_started_at = None;
         self.audit = audit;
+        self.resolving = false;
         self.source_index = selected
             .and_then(|path| {
                 self.audit
@@ -201,8 +205,6 @@ mod tests {
                         .iter()
                         .position(|runtime| *runtime == ContextRuntime::Pi)
                         .unwrap(),
-                    None,
-                    &mut Topology::default(),
                 );
             } else {
                 context.reload(context.audit.clone());
