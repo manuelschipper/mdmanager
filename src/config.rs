@@ -358,6 +358,14 @@ fn validate_manifest(manifest: &Manifest, paths: &Paths) -> Result<(), String> {
                 "target {id} path ~/.claude/AGENTS.md is not a Claude Global file: Claude reads it only as an ancestor project .claude/AGENTS.md for launches under HOME, beside ~/.claude/CLAUDE.md, and Grok loads both; use ~/.claude/CLAUDE.md"
             ));
         }
+        if output.parent().is_some_and(|parent| {
+            parent == paths.home.join(".grok") || parent == crate::context::grok::grok_home(paths)
+        }) {
+            return Err(format!(
+                "target {id} path {} is not a supported Grok Global file: Grok loads named files directly in ~/.grok or $GROK_HOME but does not document them, and only ~/.grok/rules/*.md is a documented Grok Global path; use ~/.grok/rules/mdmanager.md",
+                target.path
+            ));
+        }
         if !output_paths.insert(output) {
             return Err(format!("multiple targets use path {}", target.path));
         }
@@ -950,8 +958,23 @@ path = "sections/local.md"
         }
         // Claude has no user-level AGENTS.md; it would load as a project file beside CLAUDE.md.
         let source = VALID.replace("~/.claude/CLAUDE.md", "~/.claude/AGENTS.md");
-        let (_temp, global) = global(&source, &[("sections/common.md", "text")]);
-        assert!(global.unwrap_err().contains("use ~/.claude/CLAUDE.md"));
+        let (_temp, claude_agents) = global(&source, &[("sections/common.md", "text")]);
+        assert!(
+            claude_agents
+                .unwrap_err()
+                .contains("use ~/.claude/CLAUDE.md")
+        );
+        // Grok loads named files directly in its home, but only its rules directory is documented.
+        for path in ["~/.grok/AGENTS.md", "~/.grok/CLAUDE.md"] {
+            let source = VALID.replace("~/.claude/CLAUDE.md", path);
+            let (_temp, global) = global(&source, &[("sections/common.md", "text")]);
+            assert!(
+                global
+                    .unwrap_err()
+                    .contains("use ~/.grok/rules/mdmanager.md"),
+                "{path}"
+            );
+        }
     }
 
     #[test]
