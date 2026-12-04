@@ -472,13 +472,14 @@ pub(super) fn grok_folder_trusted(
     {
         return true;
     }
+    if settings.trusted_folders.contains(&canonical) {
+        return true;
+    }
+    // Only a linked worktree needs its main checkout's entry; finding that checkout runs Git.
     let main = in_repo
         .then(|| git_worktree::main_worktree(root).ok())
         .flatten();
-    settings
-        .trusted_folders
-        .iter()
-        .any(|folder| *folder == canonical || Some(folder) == main.as_ref())
+    main.is_some_and(|main| settings.trusted_folders.contains(&main))
 }
 
 /// The workspace root's `.gitignore`. Unsupported: `.gitignore` files in subdirectories,
@@ -992,6 +993,40 @@ mod tests {
         ] {
             assert_eq!(state(&audit, &absent), None, "{absent:?}");
         }
+
+        // A linked worktree is trusted through its main checkout's entry.
+        let linked = home.join("work/linked");
+        git_worktree::git(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        )
+        .unwrap();
+        git_worktree::git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                linked.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        write(&linked.join("AGENTS.md"), "linked\n");
+        assert_eq!(
+            state(&resolve_grok(&linked, &paths), &linked.join("AGENTS.md")),
+            Some(SourceState::Startup)
+        );
 
         // Grok turns every compatibility cell off while its config cannot be parsed.
         write(&home.join(".grok/config.toml"), "[compat.claude\n");

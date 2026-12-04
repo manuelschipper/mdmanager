@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use crate::config::{GlobalConfig, Paths, target_display_name};
 use crate::context::{Audit, ContextRuntime, SourceGroup, SourceState};
 use crate::deploy::{self, GlobalTargetStatus};
+use crate::git_worktree::Topology;
 use crate::local;
 use crate::project;
 use crate::scaffold;
@@ -280,25 +281,30 @@ fn context_command(paths: &Paths, runtime: &str, json: bool) -> Result<ExitCode,
         .exists()
         .then(|| GlobalConfig::load(paths).ok())
         .flatten();
-    let mut audit = Audit::resolve(runtime, &directory, paths, global.as_ref());
-    if runtime == ContextRuntime::Grok {
-        audit.add_grok_hooks(paths);
-    }
-    if runtime == ContextRuntime::Claude {
-        let seen = audit
-            .sources
-            .iter()
-            .map(|source| source.path.clone())
-            .collect();
-        let scan = crate::context::scan_claude_descendants(&directory, paths, seen);
-        // Unreadable descendants make subfolder discovery incomplete.
-        audit.warnings.extend(
-            scan.unreadable
+    // One Topology for the whole scan: instructions, hooks and settings ask Git the same
+    // worktree questions, and each Git process costs several milliseconds.
+    let audit = Topology::default().scope(|| {
+        let mut audit = Audit::resolve(runtime, &directory, paths, global.as_ref());
+        if runtime == ContextRuntime::Grok {
+            audit.add_grok_hooks(paths);
+        }
+        if runtime == ContextRuntime::Claude {
+            let seen = audit
+                .sources
                 .iter()
-                .map(|path| format!("cannot read {}", path.display())),
-        );
-        audit.add_claude_scan(scan, paths, global.as_ref());
-    }
+                .map(|source| source.path.clone())
+                .collect();
+            let scan = crate::context::scan_claude_descendants(&directory, paths, seen);
+            // Unreadable descendants make subfolder discovery incomplete.
+            audit.warnings.extend(
+                scan.unreadable
+                    .iter()
+                    .map(|path| format!("cannot read {}", path.display())),
+            );
+            audit.add_claude_scan(scan, paths, global.as_ref());
+        }
+        audit
+    });
     if json {
         println!("{}", context_json(&audit, paths)?);
     } else {
