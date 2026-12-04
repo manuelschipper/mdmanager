@@ -9,6 +9,26 @@
   Grok in about 15 to 25 ms, down from about 115 ms, without flashing "checking instructions…"; a
   runtime that takes longer than one frame still shows that state. Finished reloads and Claude
   subfolder scans also appear within a frame; idle CPU use is unchanged.
+- **Grok Global target only in rules** — a Global target at a Grok named file directly in
+  `~/.grok` or `$GROK_HOME`, such as `~/.grok/AGENTS.md` or `~/.grok/AGENT.md`, is now refused with a message naming `~/.grok/rules/mdmanager.md`.
+  Grok loads those named files but does not document them, so `~/.grok/rules/*.md` is the only
+  Grok Global target path. Move an existing `[targets.grok]` path there. Context still reports
+  `~/.grok/AGENTS.md` when it exists.
+- **Faster `mdmanager context` scans in Git repositories** — one scan now asks Git each worktree
+  question once. Grok's folder trust skips the main-worktree lookup when it trusts the folder
+  directly, and the lookup skips Git's second confirmation when the folder is its own main
+  worktree. In a small trusted repository `context --runtime grok` runs one Git process instead of
+  seven (65 ms to 13 ms median) and `--runtime claude` drops from 134 ms to 22 ms. Output is
+  unchanged.
+- **Context page layout at 80x24 and wide** — a source's About box now grows to fit its wrapped
+  fields while Contents keeps room, and wrapped values hang under their value column. When the
+  fields still do not fit, such as a long `paths` list or many imports, the last row counts the
+  hidden rows and **a** opens every field in a scrollable panel. Status names the state
+  (`excluded`, `skipped`, `path filter`) and Why alone gives the reason, instead of both repeating
+  it. The Grok hook overlay hangs a wrapped `Hook` value the same way and widens to its longest
+  line, up to the screen width, and the hook file preview beside the list shows JSON raw with its
+  indentation in Markdown mode too. Home's Global rows fit their paths to the row width, shortening
+  a long path from the start, so every status stays whole at 80 columns.
 - **Claude double load of a symlinked user CLAUDE.md** — when `~/.claude/CLAUDE.md` is a symlink
   resolving to the same file as an `AGENTS.md` that Claude also loads as a project file, such as
   `~/.claude/AGENTS.md` for a launch under home, `mdmanager context --runtime claude` now lists both

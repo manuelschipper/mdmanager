@@ -20,7 +20,7 @@ use self::context_view::{
     hook_source_summary, render_context, render_source,
 };
 use self::document::{
-    COMPACT_WIDTH, DocumentState, LinePrompt, SearchPrompt, bounded, bounded_around,
+    COMPACT_WIDTH, DocumentState, InfoLayout, LinePrompt, SearchPrompt, bounded, bounded_around,
     handle_line_prompt_key, handle_search_key, info_panel_geometry, relative_message,
     render_document, render_info, render_line_prompt, render_search, truncate_start,
 };
@@ -88,6 +88,18 @@ const INTRO_WORDMARK: [&str; 5] = [
 enum DiagnosticKind {
     General,
     Global,
+    /// Labeled rows, such as every About field of a Context source or a Grok hook
+    /// file's summary and JSON.
+    Labeled,
+}
+
+impl DiagnosticKind {
+    fn info_layout(self) -> InfoLayout {
+        match self {
+            Self::Labeled => InfoLayout::Labeled,
+            Self::General | Self::Global => InfoLayout::Prose,
+        }
+    }
 }
 
 enum ScanResultDraw {
@@ -809,7 +821,7 @@ impl App {
                     return;
                 };
                 self.open(View::Info {
-                    kind: DiagnosticKind::General,
+                    kind: DiagnosticKind::Labeled,
                     title: format!("Grok hooks · {}", source.display),
                     text: format!(
                         "{}\n\nContents\n\n{}",
@@ -893,6 +905,36 @@ impl App {
             self.history.pop();
             self.view = View::Context;
         }
+    }
+
+    /// Opens every About field of the Context source on screen, for an About panel too
+    /// short to show them all. Reports whether a source's About was on screen.
+    fn open_source_about(&mut self) -> bool {
+        let index = match self.view {
+            View::Source => self.context.source_index,
+            View::Context if self.context_preview => {
+                match context_entries(&self.inspection.context, self.context_nested_expanded)
+                    .get(self.context_entry_index)
+                {
+                    Some(ContextEntry::Source(index)) => *index,
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+        let (Some(source), Some(text)) = (
+            self.inspection.context.sources.get(index),
+            SourceAbout::text_for(&self.source_about, index),
+        ) else {
+            return false;
+        };
+        let view = View::Info {
+            kind: DiagnosticKind::Labeled,
+            title: format!("About · {}", source.display),
+            text: text.to_owned(),
+        };
+        self.open(view);
+        true
     }
 
     fn selected_source(&self) -> Option<&ContextSource> {
@@ -1225,6 +1267,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> SessionAction {
             app.select_runtime(index);
             SessionAction::Continue
         }
+        KeyCode::Char('a') if app.open_source_about() => SessionAction::Continue,
         KeyCode::Char('r') if matches!(app.view, View::Home | View::Context | View::Source) => {
             app.open_picker();
             SessionAction::Continue
@@ -1748,8 +1791,15 @@ fn render_page(
         render_picker(frame, app, frame.area());
         return (None, None);
     }
-    if let View::Info { title, text, .. } = app.view.clone() {
-        render_info(frame, &mut app.document, frame.area(), &title, &text);
+    if let View::Info { kind, title, text } = app.view.clone() {
+        render_info(
+            frame,
+            &mut app.document,
+            frame.area(),
+            &title,
+            &text,
+            kind.info_layout(),
+        );
         return (None, None);
     }
     if matches!(app.view, View::LibraryBrowser) {
@@ -2518,7 +2568,7 @@ fn render_theme_picker(frame: &mut Frame<'_>, app: &App, screen: Rect) {
 fn help_anchor_area(app: &App, screen: Rect) -> Rect {
     match &app.view {
         View::Home => canvas_area(screen, app),
-        View::Info { text, .. } => info_panel_geometry(screen, text).0,
+        View::Info { kind, text, .. } => info_panel_geometry(screen, text, kind.info_layout()).0,
         View::LibraryBrowser => {
             let entries = library_entries(&app.library_view_input());
             let groups = usize::from(
@@ -3027,7 +3077,7 @@ mod tests {
         let before = snapshot();
         let browse_keys = |app: &mut App| {
             draw(app);
-            for character in ['a', 's', 'c', 'x', ' ', 'y'] {
+            for character in ['w', 's', 'c', 'x', ' ', 'y'] {
                 handle_key(
                     app,
                     KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),

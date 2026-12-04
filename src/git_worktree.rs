@@ -11,8 +11,8 @@ thread_local! {
     static TOPOLOGY: RefCell<Option<Topology>> = const { RefCell::new(None) };
 }
 
-/// Worktree root and main worktree answers shared by every consumer in one TUI refresh or watch
-/// check, so each consumer does not spawn its own Git processes.
+/// Worktree root and main worktree answers shared by every consumer in one TUI refresh, watch
+/// check or CLI Context scan, so each consumer does not spawn its own Git processes.
 #[derive(Clone, Default)]
 pub(crate) struct Topology {
     marker: Option<u64>,
@@ -166,6 +166,11 @@ fn discover_main_worktree(root: &Path) -> Result<PathBuf, String> {
         .ok_or_else(|| "git did not report a main worktree".to_owned())?;
     let path = fs::canonicalize(path)
         .map_err(|error| format!("cannot resolve reported main worktree: {error}"))?;
+    // Callers pass a worktree root, so when Git names that root the main worktree, it needs no
+    // second check.
+    if fs::canonicalize(root).is_ok_and(|root| root == path) {
+        return Ok(path);
+    }
     let is_worktree = git(&path, &["rev-parse", "--is-inside-work-tree"])?;
     if is_worktree.trim() == "true" {
         Ok(path)
