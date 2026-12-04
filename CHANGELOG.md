@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Grok Global target only in rules** — a Global target at a Grok named file directly in
+  `~/.grok` or `$GROK_HOME`, such as `~/.grok/AGENTS.md` or `~/.grok/AGENT.md`, is now refused with a message naming `~/.grok/rules/mdmanager.md`.
+  Grok loads those named files but does not document them, so `~/.grok/rules/*.md` is the only
+  Grok Global target path. Move an existing `[targets.grok]` path there. Context still reports
+  `~/.grok/AGENTS.md` when it exists.
 - **Faster `mdmanager context` scans in Git repositories** — one scan now asks Git each worktree
   question once. Grok's folder trust skips the main-worktree lookup when it trusts the folder
   directly, and the lookup skips Git's second confirmation when the folder is its own main

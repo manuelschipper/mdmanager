@@ -173,7 +173,9 @@ Cursor's matcher and field checks. When in doubt, compare with `grok inspect`.
   `$GROK_HOME/rules/mdmanager.md` (default `~/.grok/rules/mdmanager.md`). Grok loads it in every
   folder, trusted or not, and no other runtime reads it. It renders plain Markdown, since Grok
   ignores rule frontmatter. Any `.md` file directly in `~/.grok/rules` or `$GROK_HOME/rules` can be
-  a Global target.
+  a Global target. A named file directly in `~/.grok` or `$GROK_HOME`, such as `~/.grok/AGENTS.md`
+  or `~/.grok/AGENT.md`, is refused: Grok loads those named files, but its documentation names only
+  `rules/*.md` as the user rule location. Context still lists a named file there when it exists.
 - While `[compat.claude] agents` is on, Grok also reads the Claude Global target
   `~/.claude/CLAUDE.md`, so it gets both Global compositions. While Grok loads both that file and
   a Global Grok rule target, from any Profile, Context and `mdmanager status` warn and name the fix.
