@@ -10,7 +10,7 @@ use ratatui::Frame;
 use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::{Alignment, Constraint, Flex, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -98,7 +98,7 @@ impl DocumentLayout {
         self.rows.clear();
         self.row_starts = vec![0];
         for line in &self.lines {
-            self.rows.extend(wrap_line(line, width, usize::MAX));
+            self.rows.extend(wrap_line(line, width));
             self.row_starts.push(self.rows.len());
         }
     }
@@ -106,6 +106,7 @@ impl DocumentLayout {
 
 /// One wrapped row as `Paragraph` draws it. Graphemes keep the boundaries and
 /// widths the line was segmented with; zero-width ones draw nothing and are left out.
+#[derive(Clone)]
 pub(super) struct Row {
     text: String,
     // (end byte in `text`, cell width) of each grapheme.
@@ -120,6 +121,38 @@ pub(super) struct Row {
 impl Row {
     pub(super) fn text(&self) -> &str {
         &self.text
+    }
+
+    /// This row drawn after `prefix`, such as a label or a hanging indent.
+    fn after(self, prefix: &Self) -> Self {
+        let bytes = u32::try_from(prefix.text.len()).unwrap();
+        let graphemes = u32::try_from(prefix.graphemes.len()).unwrap();
+        Self {
+            text: format!("{}{}", prefix.text, self.text),
+            graphemes: prefix
+                .graphemes
+                .iter()
+                .copied()
+                .chain(
+                    self.graphemes
+                        .iter()
+                        .map(|&(end, width)| (end + bytes, width)),
+                )
+                .collect(),
+            styles: prefix
+                .styles
+                .iter()
+                .copied()
+                .chain(
+                    self.styles
+                        .iter()
+                        .map(|&(first, style)| (first + graphemes, style)),
+                )
+                .collect(),
+            line_style: self.line_style,
+            alignment: self.alignment,
+            width: prefix.width + self.width,
+        }
     }
 
     fn offset(&self, width: u16) -> u16 {
@@ -161,7 +194,7 @@ impl Row {
 /// it. This restates `WordWrapper::process_input` from ratatui-widgets 0.3, which
 /// ratatui keeps private, so rows can be cached and drawn without rewrapping their
 /// line; `wrapped_rows_match_paragraph_wrapping` holds the two together.
-pub(super) fn wrap_line(line: &Line<'_>, width: u16, max_rows: usize) -> Vec<Row> {
+pub(super) fn wrap_line(line: &Line<'_>, width: u16) -> Vec<Row> {
     let mut rows = Vec::new();
     // Items are (span index, grapheme, cell width), so rows keep their spans' styles.
     let mut row = Vec::new();
@@ -171,7 +204,7 @@ pub(super) fn wrap_line(line: &Line<'_>, width: u16, max_rows: usize) -> Vec<Row
     let mut whitespace = VecDeque::new();
     let mut whitespace_width = 0;
     let mut after_word = false;
-    'spans: for (index, span) in line.spans.iter().enumerate() {
+    for (index, span) in line.spans.iter().enumerate() {
         for grapheme in span.styled_graphemes(Style::default()) {
             let is_whitespace = grapheme.is_whitespace();
             let symbol_width = grapheme.symbol.cell_width();
@@ -193,9 +226,6 @@ pub(super) fn wrap_line(line: &Line<'_>, width: u16, max_rows: usize) -> Vec<Row
             {
                 let mut remaining = width.saturating_sub(row_width);
                 rows.push(mem::take(&mut row));
-                if rows.len() == max_rows {
-                    break 'spans;
-                }
                 row_width = 0;
                 while let Some(&(_, _, item_width)) = whitespace.front() {
                     if item_width > remaining {
@@ -220,12 +250,10 @@ pub(super) fn wrap_line(line: &Line<'_>, width: u16, max_rows: usize) -> Vec<Row
             after_word = !is_whitespace;
         }
     }
-    if rows.len() < max_rows {
-        row.extend(whitespace);
-        row.append(&mut word);
-        if !row.is_empty() || rows.is_empty() {
-            rows.push(row);
-        }
+    row.extend(whitespace);
+    row.append(&mut word);
+    if !row.is_empty() || rows.is_empty() {
+        rows.push(row);
     }
     rows.into_iter()
         .map(|items| {
@@ -253,6 +281,42 @@ pub(super) fn wrap_line(line: &Line<'_>, width: u16, max_rows: usize) -> Vec<Row
                 row.width += width;
             }
             row
+        })
+        .collect()
+}
+
+/// Wraps a labeled row so its continuation rows hang under the value column, as in
+/// `Status     excluded · …`. A label wider than half the row wraps with its value.
+pub(super) fn wrap_labeled_line(label: Span<'_>, value: Line<'_>, width: u16) -> Vec<Row> {
+    let indent = u16::try_from(label.width()).unwrap_or(u16::MAX);
+    if indent == 0 || indent > width / 2 {
+        let mut line = value;
+        line.spans.insert(0, label);
+        return wrap_line(&line, width);
+    }
+    let label = wrap_line(&Line::from(label), u16::MAX).remove(0);
+    let hang = wrap_line(&Line::raw(" ".repeat(usize::from(indent))), u16::MAX).remove(0);
+    wrap_line(&value, width - indent)
+        .into_iter()
+        .enumerate()
+        .map(|(index, row)| row.after(if index == 0 { &label } else { &hang }))
+        .collect()
+}
+
+/// Wraps plain text whose rows hang under their value column: after a one-word label
+/// padded by two or more spaces (`Hook       Stop: …`), or under their own indentation.
+pub(super) fn wrap_labeled_text(text: &str, width: u16) -> Vec<Row> {
+    text.lines()
+        .flat_map(|line| {
+            let value = line.trim_start_matches(' ');
+            let mut start = line.len() - value.len();
+            if start == 0
+                && let Some(end) = value.find("  ")
+                && !value[..end].contains(char::is_whitespace)
+            {
+                start = line.len() - value[end..].trim_start_matches(' ').len();
+            }
+            wrap_labeled_line(Span::raw(&line[..start]), Line::raw(&line[start..]), width)
         })
         .collect()
 }
@@ -473,14 +537,25 @@ fn render_lines(
     }
 }
 
+/// How an Info panel lays out its text.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum InfoLayout {
+    /// Prose wrapped in a narrow panel.
+    Prose,
+    /// Labeled rows (`Status     runs`) hanging under their value column, then
+    /// preformatted text such as a hook file's JSON, at the readable document width.
+    Labeled,
+}
+
 pub(super) fn render_info(
     frame: &mut Frame<'_>,
     document: &mut DocumentState,
     screen: Rect,
     title: &str,
     text: &str,
+    layout: InfoLayout,
 ) {
-    let (area, wrapped_lines) = info_panel_geometry(screen, text);
+    let (area, wrapped_lines) = info_panel_geometry(screen, text, layout);
     let block = Block::default()
         .title(format!(" mdmanager.ai · {title} "))
         .title_style(
@@ -503,12 +578,24 @@ pub(super) fn render_info(
     document.max_scroll = wrapped_lines.saturating_sub(text_area.height);
     document.scroll = document.scroll.min(document.max_scroll);
     frame.render_widget(block, area);
-    frame.render_widget(
-        Paragraph::new(text)
-            .wrap(Wrap { trim: false })
-            .scroll((document.scroll, 0)),
-        text_area,
-    );
+    match layout {
+        InfoLayout::Prose => frame.render_widget(
+            Paragraph::new(text)
+                .wrap(Wrap { trim: false })
+                .scroll((document.scroll, 0)),
+            text_area,
+        ),
+        InfoLayout::Labeled => {
+            let rows = wrap_labeled_text(text, text_area.width.max(1));
+            for (row, y) in rows
+                .iter()
+                .skip(usize::from(document.scroll))
+                .zip(text_area.top()..text_area.bottom())
+            {
+                row.render(text_area, y, None, frame.buffer_mut());
+            }
+        }
+    }
     let controls = if document.max_scroll > 0 {
         "↑↓ scroll · Shift+↑/↓ page · Esc back"
     } else {
@@ -605,17 +692,23 @@ pub(super) fn bounded_around(screen: Rect, anchor: Rect, max_width: u16, max_hei
     )
 }
 
-pub(super) fn info_panel_geometry(screen: Rect, text: &str) -> (Rect, u16) {
-    let text_width = screen.width.min(88).saturating_sub(6).max(1);
-    let wrapped_lines = u16::try_from(
-        Paragraph::new(text)
+pub(super) fn info_panel_geometry(screen: Rect, text: &str, layout: InfoLayout) -> (Rect, u16) {
+    // The panel's text sits inside its border and two columns of padding on each side.
+    let max_width = match layout {
+        InfoLayout::Prose => 88,
+        InfoLayout::Labeled => READABLE_WIDTH + 6,
+    };
+    let text_width = screen.width.min(max_width).saturating_sub(6).max(1);
+    let wrapped_lines = u16::try_from(match layout {
+        InfoLayout::Prose => Paragraph::new(text)
             .wrap(Wrap { trim: false })
             .line_count(text_width),
-    )
+        InfoLayout::Labeled => wrap_labeled_text(text, text_width).len(),
+    })
     .unwrap_or(u16::MAX);
     let max_height = screen.height.saturating_sub(4).clamp(8, 30);
     let height = wrapped_lines.saturating_add(6).max(8).min(max_height);
-    (bounded(screen, 88, height), wrapped_lines)
+    (bounded(screen, max_width, height), wrapped_lines)
 }
 
 impl DocumentState {
@@ -1001,7 +1094,7 @@ mod tests {
                 let expected_rows = Paragraph::new(line.clone())
                     .wrap(Wrap { trim: false })
                     .line_count(width);
-                let rows = super::wrap_line(line, width, usize::MAX);
+                let rows = super::wrap_line(line, width);
                 assert_eq!(rows.len(), expected_rows, "{line} at {width}");
                 let area = Rect::new(0, 0, width, u16::try_from(rows.len()).unwrap());
                 let mut expected = Buffer::empty(area);
@@ -1013,14 +1106,6 @@ mod tests {
                     row.render(area, y, None, &mut actual);
                 }
                 assert_eq!(actual, expected, "{line} at {width}");
-
-                let prefix = super::wrap_line(line, width, 2);
-                assert_eq!(prefix.len(), rows.len().min(2));
-                let mut clipped = Buffer::empty(Rect::new(0, 0, width, prefix.len() as u16));
-                for (y, row) in (0..).zip(&prefix) {
-                    row.render(area, y, None, &mut clipped);
-                }
-                assert_eq!(clipped.content, actual.content[..clipped.content.len()]);
 
                 // The uncached highlight patched every span and replaced the line style.
                 let highlight = Style::new().fg(Color::Black).bg(Color::Yellow);

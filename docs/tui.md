@@ -79,7 +79,7 @@ from whether its resolved target is managed.
 ## Documents
 
 Documents and previews render Markdown by default: styled headings, lists, emphasis, code, and
-links. Press **m** to switch to raw source or back; differences always stay raw. The choice saves
+links. Press **m** to switch to raw source or back; differences and Grok hook files always stay raw. The choice saves
 as `[ui] render` in `~/.mdmanager/mdmanager.toml` and reloads after external edits. Invalid values
 keep the current mode. Rendering preserves source lines and paragraph breaks, including blank
 rows for removed delimiters, so **g** and **/** still navigate to the matching source line.

@@ -438,10 +438,17 @@ fn home_line(input: &OverviewInput<'_>, item: &HomeItem) -> Line<'static> {
                     || "existing · not managed by mdmanager.ai".into(),
                     |info| symlink_home_status(input, &info),
                 );
+                // Paths align on the longest one shown, leaving the status room at 80 columns.
+                let path_width = input
+                    .global_sources
+                    .iter()
+                    .map(|(_, source)| UnicodeWidthStr::width(source.display.as_str()))
+                    .max()
+                    .unwrap_or(0);
                 Line::raw(format!(
                     "  {} {} {status}",
                     pad_right(runtime.label(), 8),
-                    pad_right(&source.display, 28)
+                    pad_right(&source.display, path_width)
                 ))
             },
         ),

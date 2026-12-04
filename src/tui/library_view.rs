@@ -10,7 +10,8 @@ use unicode_width::UnicodeWidthStr;
 
 use super::active_theme;
 use super::document::{
-    COMPACT_WIDTH, DocumentState, bounded, fit_column, pad_right, render_info, truncate_end,
+    COMPACT_WIDTH, DocumentState, InfoLayout, bounded, fit_column, pad_right, render_info,
+    truncate_end,
 };
 use super::inspection::{ManagedRef, ManagedWorkspace, managed_workspace};
 use crate::config::{GlobalConfig, target_display_name};
@@ -130,6 +131,7 @@ pub(super) fn render_library(
             screen,
             "Library",
             "Global configuration is unavailable.",
+            InfoLayout::Prose,
         );
         return;
     }
@@ -326,6 +328,7 @@ pub(super) fn render_global_profile(
             screen,
             "Global Profile",
             "The Global Profile is unavailable.",
+            InfoLayout::Prose,
         );
         return;
     };

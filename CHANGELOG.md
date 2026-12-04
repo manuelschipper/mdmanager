@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Context page layout at 80x24 and wide** — a source's About box now grows to fit its wrapped
+  fields, so a long reason no longer hides the Ownership row, and wrapped values hang under their
+  value column. Status names the state (`excluded`, `skipped`, `path filter`) and Why alone gives
+  the reason, instead of both repeating it. The Grok hook overlay hangs a wrapped `Hook` value the
+  same way and widens to the document reader's 100 columns, and the hook file preview beside the
+  list shows JSON raw with its indentation in Markdown mode too. Home's Global rows align paths on
+  the longest one shown, so the status fits at 80 columns.
 - **Claude double load of a symlinked user CLAUDE.md** — when `~/.claude/CLAUDE.md` is a symlink
   resolving to the same file as an `AGENTS.md` that Claude also loads as a project file, such as
   `~/.claude/AGENTS.md` for a launch under home, `mdmanager context --runtime claude` now lists both
