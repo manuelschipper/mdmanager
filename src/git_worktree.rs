@@ -20,8 +20,9 @@ pub(crate) struct Topology {
 }
 
 impl Topology {
-    /// Keeps remembered answers only while the `.git` entries at and above `directory` are
-    /// unchanged; adding, removing or repointing one asks Git again. Returns whether the
+    /// Keeps remembered answers only while the `.git` entries at and above `directory` and their
+    /// repository configuration are unchanged; adding, removing or repointing one, or editing
+    /// its `config` (such as setting `core.bare`), asks Git again. Returns whether the
     /// remembered answers were kept.
     pub(crate) fn revalidate(&mut self, directory: &Path) -> bool {
         let marker = topology_marker(directory);
@@ -58,19 +59,26 @@ fn topology_marker(directory: &Path) -> u64 {
         ancestor.hash(&mut hasher);
         metadata.is_dir().hash(&mut hasher);
         if metadata.is_dir() {
+            fs::read(dot_git.join("config")).ok().hash(&mut hasher);
             continue;
         }
         // Linked worktrees and submodules point at their Git directory, whose `commondir`
-        // locates the main worktree.
+        // locates the main worktree and its shared `config`.
         let pointer = fs::read_to_string(&dot_git).ok();
         pointer.hash(&mut hasher);
         if let Some(git_dir) = pointer
             .as_deref()
             .and_then(|pointer| pointer.strip_prefix("gitdir:"))
         {
-            fs::read_to_string(ancestor.join(git_dir.trim()).join("commondir"))
+            let git_dir = ancestor.join(git_dir.trim());
+            let common_dir = fs::read_to_string(git_dir.join("commondir")).ok();
+            common_dir.hash(&mut hasher);
+            fs::read(git_dir.join("config.worktree"))
                 .ok()
                 .hash(&mut hasher);
+            let common_dir =
+                common_dir.map_or_else(|| git_dir.clone(), |dir| git_dir.join(dir.trim()));
+            fs::read(common_dir.join("config")).ok().hash(&mut hasher);
         }
     }
     hasher.finish()
@@ -204,5 +212,11 @@ mod tests {
             topology.scope(|| worktree_root(directory.path())).unwrap(),
             fs::canonicalize(directory.path()).unwrap()
         );
+        assert!(topology.revalidate(directory.path()));
+
+        // A configuration change that ends the worktree is a topology change too.
+        git(directory.path(), &["config", "core.bare", "true"]).unwrap();
+        assert!(!topology.revalidate(directory.path()));
+        assert!(topology.scope(|| worktree_root(directory.path())).is_err());
     }
 }

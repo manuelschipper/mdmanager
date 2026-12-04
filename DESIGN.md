@@ -262,7 +262,8 @@ and owns view history and dispatch. Its child modules live beside it:
   refresh generation (`Observations`) while the session keeps drawing and handling keys. App
   accepts a result only for the runtime it still shows and when no newer generation was
   requested. Within a check, worktree root and main worktree answers come from one
-  `git_worktree::Topology`, reused until a `.git` entry above the launch directory changes.
+  `git_worktree::Topology`, reused until a `.git` entry above the launch directory or its
+  repository `config` changes.
 - `context_view.rs` owns the source chain and detail browser, including wide, stacked, and
   chain-only layouts. `context_ui.rs` separately owns the asynchronous Context scan receiver
   and runtime selection.
