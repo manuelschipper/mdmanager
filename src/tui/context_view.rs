@@ -12,7 +12,8 @@ use super::active_theme;
 use super::context_ui::ContextScanStatus;
 use super::document::{
     DocumentState, Row, bounded, pad_right, relative_message, render_document,
-    render_plain_document, truncate_end, wrap_line,
+    render_plain_document, render_raw_document, truncate_end, wrap_labeled_line, wrap_labeled_text,
+    wrap_line,
 };
 use super::inspection::HomeItem;
 use super::inspection::{
@@ -60,8 +61,20 @@ pub(super) struct SourceAbout {
     source_index: usize,
     width: u16,
     theme: Theme,
-    lines: u16,
     rows: Vec<Row>,
+    /// Every field as `Label      value` text, for the full About overlay that `a` opens
+    /// when the panel cannot show every row.
+    text: String,
+}
+
+impl SourceAbout {
+    /// The full About text of the source at `source_index`, once a panel has shown it.
+    pub(super) fn text_for(about: &Option<Self>, source_index: usize) -> Option<&str> {
+        about
+            .as_ref()
+            .filter(|about| about.source_index == source_index)
+            .map(|about| about.text.as_str())
+    }
 }
 
 /// The chain stays selected while its preview appears beside it or below it when space permits.
@@ -425,7 +438,6 @@ fn wrapped_list_message(
     let rows = wrap_line(
         &Line::raw(message.to_owned()),
         width.saturating_sub(indent as u16).max(1),
-        usize::MAX,
     );
     rows.iter()
         .enumerate()
@@ -505,41 +517,60 @@ pub(super) fn hook_source_summary(source: &GrokHookSource) -> String {
     lines.join("\n")
 }
 
+/// A hook file's About rows above its contents, which are JSON and so never
+/// rendered as Markdown.
 fn render_hook_panel(
     frame: &mut Frame<'_>,
     source: &GrokHookSource,
     document: &mut DocumentState,
     area: Rect,
 ) {
-    let summary = hook_source_summary(source);
-    let lines = summary.lines().count() as u16;
+    let rows = wrap_labeled_text(&hook_source_summary(source), area.width.saturating_sub(2));
     let [about_area, _, contents_area] = Layout::vertical([
-        Constraint::Length((lines + 2).min(area.height / 2)),
+        Constraint::Length((rows.len() as u16 + 2).min(area.height / 2)),
         Constraint::Length(1),
         Constraint::Min(3),
     ])
     .areas(area);
-    frame.render_widget(
-        Paragraph::new(summary)
-            .block(
-                Block::default()
-                    .title(" About ")
-                    .title_style(Style::new().fg(active_theme().secondary))
-                    .border_style(Style::new().fg(active_theme().dim))
-                    .borders(Borders::ALL),
-            )
-            .wrap(Wrap { trim: false }),
-        about_area,
-    );
-    render_plain_document(
+    render_about_box(frame, &rows, about_area, "enter");
+    render_raw_document(
         frame,
         document,
         contents_area,
         " Contents ",
         &source.content,
-        true,
-        false,
     );
+}
+
+/// Draws pre-wrapped About rows in their bordered box. When they overflow it, the last
+/// row says how many are hidden and which key (`show_all_key`) shows every field.
+fn render_about_box(frame: &mut Frame<'_>, rows: &[Row], area: Rect, show_all_key: &str) {
+    let block = Block::default()
+        .title(" About ")
+        .title_style(Style::new().fg(active_theme().secondary))
+        .border_style(Style::new().fg(active_theme().dim))
+        .borders(Borders::ALL);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let height = usize::from(inner.height);
+    let shown = if rows.len() > height {
+        height.saturating_sub(1)
+    } else {
+        rows.len()
+    };
+    for (row, y) in rows[..shown].iter().zip(inner.top()..) {
+        row.render(inner, y, None, frame.buffer_mut());
+    }
+    if shown < rows.len() && height > 0 {
+        frame.render_widget(
+            Paragraph::new(format!(
+                "+{} more rows · {show_all_key} shows every field",
+                rows.len() - shown
+            ))
+            .style(Style::new().fg(active_theme().muted)),
+            Rect::new(inner.x, inner.y + shown as u16, inner.width, 1),
+        );
+    }
 }
 
 fn context_source_item(
@@ -589,29 +620,20 @@ pub(super) fn source_list_status(state: &SourceState) -> Option<(&'static str, S
     }
 }
 
-fn source_status(input: &ContextViewInput<'_>, source: &ContextSource) -> String {
+/// The source's state in a few words; its reason belongs to the About panel's Why row.
+fn source_status(source: &ContextSource) -> &'static str {
     match &source.state {
-        SourceState::Startup => source.scope.clone(),
-        SourceState::Conditional(reason)
-        | SourceState::Relevant(reason)
-        | SourceState::Nested(reason) => reason.clone(),
-        SourceState::Excluded(reason) => {
-            format!(
-                "excluded · {}",
-                relative_message(input.project_root, reason)
-            )
+        SourceState::Startup => "loads at startup",
+        SourceState::Conditional(_) | SourceState::Relevant(_) | SourceState::Nested(_) => {
+            source.state.label()
         }
-        SourceState::Shadowed(path) => format!(
-            "skipped · {} takes priority",
-            display_path(path, input.paths, &input.inspection.context.directory)
-        ),
-        SourceState::Empty => "empty · not loaded".into(),
-        SourceState::SelectedEmpty => "selected · empty".into(),
-        SourceState::Truncated { included, total } => {
-            format!("loads {included} of {total} bytes")
-        }
-        SourceState::Ambiguous(reason) => format!("needs verification · {reason}"),
-        SourceState::Unreadable(reason) => format!("cannot read · {reason}"),
+        SourceState::Excluded(_) => "excluded",
+        SourceState::Shadowed(_) => "skipped",
+        SourceState::Empty => "empty · not loaded",
+        SourceState::SelectedEmpty => "selected · empty",
+        SourceState::Truncated { .. } => "truncated",
+        SourceState::Ambiguous(_) => "needs verification",
+        SourceState::Unreadable(_) => "cannot read",
     }
 }
 
@@ -714,41 +736,34 @@ fn render_source_panel(
     if about.as_ref().is_none_or(|about| {
         about.source_index != source_index || about.width != width || about.theme != theme
     }) {
+        // The box grows to every wrapped row while Contents keeps room; past that,
+        // the full About overlay shows the rest.
         let metadata = source_metadata(input, source);
-        // The panel has room for at most one row per metadata field. Wrapping a
-        // field can push later fields offscreen, so stop when that space fills.
-        let mut rows = Vec::new();
-        for line in &metadata {
-            if rows.len() == metadata.len() {
-                break;
-            }
-            rows.extend(wrap_line(line, width, metadata.len() - rows.len()));
-        }
+        let text = metadata
+            .iter()
+            .map(|(label, value)| format!("{}{value}", label.content))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let rows = metadata
+            .into_iter()
+            .flat_map(|(label, value)| wrap_labeled_line(label, value, width))
+            .collect();
         *about = Some(SourceAbout {
             source_index,
             width,
             theme,
-            lines: metadata.len() as u16,
             rows,
+            text,
         });
     }
     let about = about.as_ref().unwrap();
     let [metadata_area, _, document_area] = Layout::vertical([
-        Constraint::Length((about.lines + 2).min(area.height.saturating_sub(4))),
+        Constraint::Length((about.rows.len() as u16 + 2).min(area.height.saturating_sub(4))),
         Constraint::Length(1),
         Constraint::Min(3),
     ])
     .areas(area);
-    let block = Block::default()
-        .title(" About ")
-        .title_style(Style::new().fg(theme.secondary))
-        .border_style(Style::new().fg(theme.dim))
-        .borders(Borders::ALL);
-    let inner = block.inner(metadata_area);
-    frame.render_widget(block, metadata_area);
-    for (row, y) in about.rows.iter().zip(inner.top()..inner.bottom()) {
-        row.render(inner, y, None, frame.buffer_mut());
-    }
+    render_about_box(frame, &about.rows, metadata_area, "a");
     render_plain_document(
         frame,
         document,
@@ -760,31 +775,39 @@ fn render_source_panel(
     );
 }
 
-fn source_metadata(input: &ContextViewInput<'_>, source: &ContextSource) -> Vec<Line<'static>> {
+/// The About fields of a source as (label, value) pairs. Status names the state;
+/// Why carries its reason, so the two never repeat each other.
+fn source_metadata(
+    input: &ContextViewInput<'_>,
+    source: &ContextSource,
+) -> Vec<(Span<'static>, Line<'static>)> {
+    let field = |label: &'static str, value: Line<'static>| {
+        (
+            Span::styled(
+                format!("{label:<11}"),
+                Style::new().fg(active_theme().muted),
+            ),
+            value,
+        )
+    };
     let reason = source
         .state
         .reason(input.paths, &input.inspection.context.directory)
-        .unwrap_or_else(|| "selected by the runtime".into());
+        .map_or_else(
+            || "selected by the runtime".into(),
+            |reason| relative_message(input.project_root, &reason),
+        );
     let link = symlink_info(input.inspection, &source.path);
     let ownership = source_ownership(input, source)
         .unwrap_or_else(|| "existing file · mdmanager.ai only inspects it".into());
-    let mut metadata = vec![Line::from(vec![
-        Span::styled("Path       ", Style::new().fg(active_theme().muted)),
-        Span::raw(source.display.clone()),
-    ])];
+    let mut metadata = vec![field("Path", Line::raw(source.display.clone()))];
     if let Some(info) = &link {
         metadata.extend([
-            Line::from(vec![
-                Span::styled("Type       ", Style::new().fg(active_theme().muted)),
-                Span::raw("symlink"),
-            ]),
-            Line::from(vec![
-                Span::styled("Points to  ", Style::new().fg(active_theme().muted)),
-                Span::raw(info.target.display().to_string()),
-            ]),
-            Line::from(vec![
-                Span::styled("Target     ", Style::new().fg(active_theme().muted)),
-                Span::raw(symlink_target_status(
+            field("Type", Line::raw("symlink")),
+            field("Points to", Line::raw(info.target.display().to_string())),
+            field(
+                "Target",
+                Line::raw(symlink_target_status(
                     input
                         .global
                         .as_ref()
@@ -796,37 +819,25 @@ fn source_metadata(input: &ContextViewInput<'_>, source: &ContextSource) -> Vec<
                     &source.path,
                     info,
                 )),
-            ]),
-            Line::from(vec![
-                Span::styled("Link       ", Style::new().fg(active_theme().muted)),
-                Span::raw("not managed by mdmanager.ai"),
-            ]),
+            ),
+            field("Link", Line::raw("not managed by mdmanager.ai")),
         ]);
     }
     metadata.extend([
-        Line::from(vec![
-            Span::styled("Status     ", Style::new().fg(active_theme().muted)),
-            Span::styled(source_status(input, source), source_style(&source.state)),
-        ]),
-        Line::from(vec![
-            Span::styled("Scope      ", Style::new().fg(active_theme().muted)),
-            Span::raw(source.scope.clone()),
-        ]),
-        Line::from(vec![
-            Span::styled("Why        ", Style::new().fg(active_theme().muted)),
-            Span::raw(reason),
-        ]),
+        field(
+            "Status",
+            Line::styled(source_status(source), source_style(&source.state)),
+        ),
+        field("Scope", Line::raw(source.scope.clone())),
+        field("Why", Line::raw(reason)),
     ]);
     if link.is_none() {
-        metadata.push(Line::from(vec![
-            Span::styled("Ownership  ", Style::new().fg(active_theme().muted)),
-            Span::raw(ownership),
-        ]));
+        metadata.push(field("Ownership", Line::raw(ownership)));
     }
     if !source.imports.is_empty() {
-        metadata.push(Line::from(vec![
-            Span::styled("Imports    ", Style::new().fg(active_theme().muted)),
-            Span::raw(
+        metadata.push(field(
+            "Imports",
+            Line::raw(
                 source
                     .imports
                     .iter()
@@ -836,7 +847,7 @@ fn source_metadata(input: &ContextViewInput<'_>, source: &ContextSource) -> Vec<
                     .collect::<Vec<_>>()
                     .join(", "),
             ),
-        ]));
+        ));
     }
     metadata
 }
@@ -940,6 +951,101 @@ mod tests {
     }
 
     #[test]
+    fn source_about_shows_every_field_at_80x24() {
+        // Grok excludes the project's AGENTS.md until the folder is trusted; that reason wraps.
+        let (_home, repository, _paths, mut app) = fixture();
+        app.select_runtime_resolved(
+            ContextRuntime::ALL
+                .iter()
+                .position(|runtime| *runtime == ContextRuntime::Grok)
+                .unwrap(),
+        );
+        app.open(View::Context);
+        app.context_entry_index = context_entries(&app.inspection.context, false)
+            .iter()
+            .position(|entry| {
+                matches!(entry, ContextEntry::Source(index)
+                    if matches!(app.inspection.context.sources[*index].state, SourceState::Excluded(_)))
+            })
+            .unwrap();
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let screen = draw_at(&mut app, 80, 24);
+        let rows = screen
+            .lines()
+            .map(|row| row.trim_matches('"').trim_matches('│').trim_end())
+            .collect::<Vec<_>>();
+        let row_starting = |label: &str| rows.iter().position(|row| row.starts_with(label));
+        // Status names the state; only Why gives the reason.
+        assert_eq!(rows[row_starting("Status").unwrap()], "Status     excluded");
+        let why = row_starting("Why").unwrap();
+        let ownership = row_starting("Ownership").unwrap();
+        assert!(ownership > why + 1, "{screen}");
+        for continuation in &rows[why + 1..ownership] {
+            assert!(
+                continuation.starts_with(&" ".repeat(11)) && !continuation[11..].starts_with(' '),
+                "{screen}"
+            );
+        }
+        assert!(rows[ownership + 1].starts_with('└'), "{screen}");
+
+        // Too many rows for the box: the last row says so, and `a` shows every field.
+        let imports = (1..=12)
+            .map(|index| format!("team/instructions/domain-guidance-{index:02}.md"))
+            .collect::<Vec<_>>();
+        for import in &imports {
+            let path = repository.path().join(import);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "Guidance.\n").unwrap();
+        }
+        fs::write(
+            repository.path().join("CLAUDE.md"),
+            imports
+                .iter()
+                .map(|import| format!("@{import}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.select_runtime_resolved(
+            ContextRuntime::ALL
+                .iter()
+                .position(|runtime| *runtime == ContextRuntime::Claude)
+                .unwrap(),
+        );
+        app.reload_from_disk();
+        finish_context_scan(&mut app);
+        app.context_entry_index = context_entries(&app.inspection.context, false)
+            .iter()
+            .position(|entry| {
+                matches!(entry, ContextEntry::Source(index)
+                    if app.inspection.context.sources[*index].path == repository.path().join("CLAUDE.md"))
+            })
+            .unwrap();
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let screen = draw_at(&mut app, 80, 24);
+        assert!(
+            screen.contains("more rows · a shows every field"),
+            "{screen}"
+        );
+        assert!(!screen.contains("domain-guidance-12"), "{screen}");
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        );
+        assert!(matches!(app.view, View::Info { .. }));
+        let mut seen = String::new();
+        for _ in 0..4 {
+            seen.push_str(&draw_at(&mut app, 80, 24));
+            handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        }
+        for import in &imports {
+            let name = import.rsplit('/').next().unwrap();
+            assert!(seen.contains(name), "{name}\n{seen}");
+        }
+        assert!(seen.contains("Ownership"), "{seen}");
+    }
+
+    #[test]
     fn grok_context_reaches_every_warning_at_narrow_and_wide_widths() {
         let (home, _repository, _paths, mut app) = fixture();
         // Four pairs of identical files give four warnings, more than fit above the sources.
@@ -1000,9 +1106,14 @@ mod tests {
         let (home, repository, _paths, mut app) = fixture();
         let settings = home.path().join(".claude/settings.json");
         fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        // Its labeled Hook row is 103 columns: whole in the preview at 200 columns.
+        let command =
+            "echo reviewing an intentionally longer but inert hook command for layout tests";
         fs::write(
             &settings,
-            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"swarmr ping"}]}]}}"#,
+            format!(
+                "{{\n  \"hooks\": {{\n    \"SessionStart\": [\n      {{ \"hooks\": [ {{ \"type\": \"command\", \"command\": \"{command}\" }} ] }}\n    ]\n  }}\n}}\n"
+            ),
         )
         .unwrap();
         let project_hooks = repository.path().join(".grok/hooks/guard.json");
@@ -1061,11 +1172,49 @@ mod tests {
         assert!(screen.contains("trusted_folders.toml"), "{screen}");
         handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
-        // Wide, the selected hook file's summary and contents sit beside the list.
+        // A wrapped Hook value hangs under its value column, below the label's padding.
         app.context_entry_index = hook_entry(&app, &settings);
-        let screen = draw_at(&mut app, 160, 40);
-        assert!(screen.contains("SessionStart: swarmr ping"), "{screen}");
-        assert!(screen.contains("Contents"), "{screen}");
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let screen = draw_at(&mut app, 80, 24);
+        let rows = screen
+            .lines()
+            .map(|row| row.trim_matches('"').trim_start().trim_start_matches('│'))
+            .collect::<Vec<_>>();
+        let hook = rows
+            .iter()
+            .position(|row| row.starts_with("  Hook       SessionStart: echo"))
+            .unwrap();
+        assert!(
+            rows[hook + 1].starts_with(&" ".repeat(13)) && !rows[hook + 1][13..].starts_with(' '),
+            "{screen}"
+        );
+        // Wide, the overlay widens to its longest row and keeps the line whole.
+        let screen = draw_at(&mut app, 200, 50);
+        assert!(
+            screen.contains(&format!("SessionStart: {command}")),
+            "{screen}"
+        );
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // Wide, the selected hook file's summary and contents sit beside the list, and the
+        // JSON keeps its indentation although Markdown is the render mode.
+        assert_eq!(app.document.render_mode, RenderMode::Markdown);
+        let screen = draw_at(&mut app, 200, 50);
+        assert!(
+            screen.contains(&format!("SessionStart: {command}")),
+            "{screen}"
+        );
+        let column = |text: &str| {
+            screen
+                .lines()
+                .find_map(|row| row.find(text).map(|byte| row[..byte].chars().count()))
+                .unwrap()
+        };
+        assert_eq!(
+            column("\"SessionStart\": ["),
+            column("\"hooks\": {") + 2,
+            "{screen}"
+        );
 
         // A refresh keeps the selected hook file and shows its new handlers.
         fs::write(

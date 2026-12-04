@@ -20,7 +20,7 @@ use self::context_view::{
     hook_source_summary, render_context, render_source,
 };
 use self::document::{
-    COMPACT_WIDTH, DocumentState, LinePrompt, SearchPrompt, bounded, bounded_around,
+    COMPACT_WIDTH, DocumentState, InfoLayout, LinePrompt, SearchPrompt, bounded, bounded_around,
     handle_line_prompt_key, handle_search_key, info_panel_geometry, relative_message,
     render_document, render_info, render_line_prompt, render_search, truncate_start,
 };
@@ -70,6 +70,11 @@ const PAGE_LINES: u16 = 8;
 // Queued input is applied for at most this long before the next draw, so a long
 // burst still shows progress.
 const INPUT_BUDGET: Duration = Duration::from_millis(50);
+// How long the session waits for input between draws while a worker result is outstanding,
+// and how long a runtime switch waits for its audit before drawing the checking state.
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+// How long the session waits for input between draws while no worker result is outstanding.
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const INTRO_DURATION: Duration = Duration::from_millis(1800);
 const INTRO_WORDMARK: [&str; 5] = [
     "███╗   ███╗ ██████╗ ",
@@ -83,6 +88,18 @@ const INTRO_WORDMARK: [&str; 5] = [
 enum DiagnosticKind {
     General,
     Global,
+    /// Labeled rows, such as every About field of a Context source or a Grok hook
+    /// file's summary and JSON.
+    Labeled,
+}
+
+impl DiagnosticKind {
+    fn info_layout(self) -> InfoLayout {
+        match self {
+            Self::Labeled => InfoLayout::Labeled,
+            Self::General | Self::Global => InfoLayout::Prose,
+        }
+    }
 }
 
 enum ScanResultDraw {
@@ -164,6 +181,9 @@ struct App {
     message_expires_at: Option<Instant>,
     message_drawn: bool,
     watcher: ReloadWatcher,
+    // When the last runtime switch started; the session holds that switch's first draw for at
+    // most one frame after it, waiting for the switched-to runtime's audit.
+    runtime_switched_at: Option<Instant>,
     // Set once by `run` at process start; cleared by expiry or the first key.
     // Nothing else ever sets it, so the intro cannot replay.
     intro_started: Option<Instant>,
@@ -334,6 +354,7 @@ impl App {
             message_expires_at: None,
             message_drawn: false,
             watcher: ReloadWatcher::new(signature, topology, listings),
+            runtime_switched_at: None,
             intro_started: None,
             timer_drawn: false,
             scan_result_draw: ScanResultDraw::Hidden,
@@ -715,7 +736,13 @@ impl App {
     }
 
     fn poll_reload(&mut self) -> bool {
-        let refreshed = self.watcher.poll(self.context.audit.runtime);
+        self.poll_reload_within(Duration::ZERO)
+    }
+
+    /// Accepts a current reload worker result that arrives within `wait`, then starts a due
+    /// check.
+    fn poll_reload_within(&mut self, wait: Duration) -> bool {
+        let refreshed = self.watcher.poll(self.context.audit.runtime, wait);
         let accepted = refreshed.is_some();
         if let Some(refreshed) = refreshed {
             self.accept_observations(refreshed.observations, refreshed.notify);
@@ -725,6 +752,33 @@ impl App {
             self.watcher.start(request);
         }
         accepted
+    }
+
+    /// Waits until one frame after the last runtime switch for its audit, so a runtime that
+    /// resolves that fast, such as Codex or Pi, draws its chain without first flashing the
+    /// checking state. A slower runtime draws the checking state once the frame has passed.
+    fn await_runtime_switch(&mut self) {
+        let Some(deadline) = self
+            .runtime_switched_at
+            .map(|switched| switched + FRAME_INTERVAL)
+        else {
+            return;
+        };
+        // A check started before the switch may still hold the worker; its discarded result
+        // frees it, and `poll_reload_within` then starts the switch's refresh.
+        while self.context.resolving && self.watcher.is_pending() {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                break;
+            }
+            self.poll_reload_within(wait);
+        }
+    }
+
+    /// A reload check or Claude subfolder scan is running, whose result the session draws as
+    /// soon as it is accepted.
+    fn awaiting_worker(&self) -> bool {
+        self.watcher.is_pending() || self.context.is_scanning()
     }
 
     /// The intro and the scan spinner change the screen as time passes, but only
@@ -767,7 +821,7 @@ impl App {
                     return;
                 };
                 self.open(View::Info {
-                    kind: DiagnosticKind::General,
+                    kind: DiagnosticKind::Labeled,
                     title: format!("Grok hooks · {}", source.display),
                     text: format!(
                         "{}\n\nContents\n\n{}",
@@ -843,6 +897,7 @@ impl App {
         self.inspection.observe_context(self.context.audit.clone());
         self.source_about = None;
         self.watcher.request_refresh(RefreshNotice::WhenChanged);
+        self.runtime_switched_at = Some(Instant::now());
         self.context_entry_index = 0;
         self.context_nested_expanded = false;
         self.document.scroll = 0;
@@ -850,6 +905,36 @@ impl App {
             self.history.pop();
             self.view = View::Context;
         }
+    }
+
+    /// Opens every About field of the Context source on screen, for an About panel too
+    /// short to show them all. Reports whether a source's About was on screen.
+    fn open_source_about(&mut self) -> bool {
+        let index = match self.view {
+            View::Source => self.context.source_index,
+            View::Context if self.context_preview => {
+                match context_entries(&self.inspection.context, self.context_nested_expanded)
+                    .get(self.context_entry_index)
+                {
+                    Some(ContextEntry::Source(index)) => *index,
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+        let (Some(source), Some(text)) = (
+            self.inspection.context.sources.get(index),
+            SourceAbout::text_for(&self.source_about, index),
+        ) else {
+            return false;
+        };
+        let view = View::Info {
+            kind: DiagnosticKind::Labeled,
+            title: format!("About · {}", source.display),
+            text: text.to_owned(),
+        };
+        self.open(view);
+        true
     }
 
     fn selected_source(&self) -> Option<&ContextSource> {
@@ -972,13 +1057,24 @@ fn session(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::R
         redraw |= app.poll_intro();
         redraw |= app.poll_context_scan();
         redraw |= app.poll_reload();
+        // The frame about to be drawn would otherwise show a fast runtime's checking state.
+        if redraw {
+            app.await_runtime_switch();
+        }
         redraw |= app.poll_message();
         redraw |= app.document.expire_highlight();
         if redraw || app.animating() {
             terminal.draw(|frame| render(frame, app))?;
             redraw = false;
         }
-        if !event::poll(Duration::from_millis(100))? {
+        // Worker results arrive on channels this poll cannot wait on, so the session checks them
+        // every frame while one is outstanding instead of after the idle timeout.
+        let timeout = if app.awaiting_worker() {
+            FRAME_INTERVAL
+        } else {
+            IDLE_POLL_INTERVAL
+        };
+        if !event::poll(timeout)? {
             continue;
         }
         // Apply every queued event before drawing once, so held keys and
@@ -1171,6 +1267,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> SessionAction {
             app.select_runtime(index);
             SessionAction::Continue
         }
+        KeyCode::Char('a') if app.open_source_about() => SessionAction::Continue,
         KeyCode::Char('r') if matches!(app.view, View::Home | View::Context | View::Source) => {
             app.open_picker();
             SessionAction::Continue
@@ -1694,8 +1791,15 @@ fn render_page(
         render_picker(frame, app, frame.area());
         return (None, None);
     }
-    if let View::Info { title, text, .. } = app.view.clone() {
-        render_info(frame, &mut app.document, frame.area(), &title, &text);
+    if let View::Info { kind, title, text } = app.view.clone() {
+        render_info(
+            frame,
+            &mut app.document,
+            frame.area(),
+            &title,
+            &text,
+            kind.info_layout(),
+        );
         return (None, None);
     }
     if matches!(app.view, View::LibraryBrowser) {
@@ -2464,7 +2568,7 @@ fn render_theme_picker(frame: &mut Frame<'_>, app: &App, screen: Rect) {
 fn help_anchor_area(app: &App, screen: Rect) -> Rect {
     match &app.view {
         View::Home => canvas_area(screen, app),
-        View::Info { text, .. } => info_panel_geometry(screen, text).0,
+        View::Info { kind, text, .. } => info_panel_geometry(screen, text, kind.info_layout()).0,
         View::LibraryBrowser => {
             let entries = library_entries(&app.library_view_input());
             let groups = usize::from(
@@ -2973,7 +3077,7 @@ mod tests {
         let before = snapshot();
         let browse_keys = |app: &mut App| {
             draw(app);
-            for character in ['a', 's', 'c', 'x', ' ', 'y'] {
+            for character in ['w', 's', 'c', 'x', ' ', 'y'] {
                 handle_key(
                     app,
                     KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
