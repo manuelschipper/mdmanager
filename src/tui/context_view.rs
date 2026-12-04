@@ -62,6 +62,19 @@ pub(super) struct SourceAbout {
     width: u16,
     theme: Theme,
     rows: Vec<Row>,
+    /// Every field as `Label      value` text, for the full About overlay that `a` opens
+    /// when the panel cannot show every row.
+    text: String,
+}
+
+impl SourceAbout {
+    /// The full About text of the source at `source_index`, once a panel has shown it.
+    pub(super) fn text_for(about: &Option<Self>, source_index: usize) -> Option<&str> {
+        about
+            .as_ref()
+            .filter(|about| about.source_index == source_index)
+            .map(|about| about.text.as_str())
+    }
 }
 
 /// The chain stays selected while its preview appears beside it or below it when space permits.
@@ -519,7 +532,7 @@ fn render_hook_panel(
         Constraint::Min(3),
     ])
     .areas(area);
-    render_about_box(frame, &rows, about_area);
+    render_about_box(frame, &rows, about_area, "enter");
     render_raw_document(
         frame,
         document,
@@ -529,8 +542,9 @@ fn render_hook_panel(
     );
 }
 
-/// Draws pre-wrapped About rows in their bordered box.
-fn render_about_box(frame: &mut Frame<'_>, rows: &[Row], area: Rect) {
+/// Draws pre-wrapped About rows in their bordered box. When they overflow it, the last
+/// row says how many are hidden and which key (`show_all_key`) shows every field.
+fn render_about_box(frame: &mut Frame<'_>, rows: &[Row], area: Rect, show_all_key: &str) {
     let block = Block::default()
         .title(" About ")
         .title_style(Style::new().fg(active_theme().secondary))
@@ -538,8 +552,24 @@ fn render_about_box(frame: &mut Frame<'_>, rows: &[Row], area: Rect) {
         .borders(Borders::ALL);
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    for (row, y) in rows.iter().zip(inner.top()..inner.bottom()) {
+    let height = usize::from(inner.height);
+    let shown = if rows.len() > height {
+        height.saturating_sub(1)
+    } else {
+        rows.len()
+    };
+    for (row, y) in rows[..shown].iter().zip(inner.top()..) {
         row.render(inner, y, None, frame.buffer_mut());
+    }
+    if shown < rows.len() && height > 0 {
+        frame.render_widget(
+            Paragraph::new(format!(
+                "+{} more rows · {show_all_key} shows every field",
+                rows.len() - shown
+            ))
+            .style(Style::new().fg(active_theme().muted)),
+            Rect::new(inner.x, inner.y + shown as u16, inner.width, 1),
+        );
     }
 }
 
@@ -706,8 +736,15 @@ fn render_source_panel(
     if about.as_ref().is_none_or(|about| {
         about.source_index != source_index || about.width != width || about.theme != theme
     }) {
-        // The box grows to every wrapped row, so a long value never hides later fields.
-        let rows = source_metadata(input, source)
+        // The box grows to every wrapped row while Contents keeps room; past that,
+        // the full About overlay shows the rest.
+        let metadata = source_metadata(input, source);
+        let text = metadata
+            .iter()
+            .map(|(label, value)| format!("{}{value}", label.content))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let rows = metadata
             .into_iter()
             .flat_map(|(label, value)| wrap_labeled_line(label, value, width))
             .collect();
@@ -716,6 +753,7 @@ fn render_source_panel(
             width,
             theme,
             rows,
+            text,
         });
     }
     let about = about.as_ref().unwrap();
@@ -725,7 +763,7 @@ fn render_source_panel(
         Constraint::Min(3),
     ])
     .areas(area);
-    render_about_box(frame, &about.rows, metadata_area);
+    render_about_box(frame, &about.rows, metadata_area, "a");
     render_plain_document(
         frame,
         document,
@@ -913,9 +951,9 @@ mod tests {
     }
 
     #[test]
-    fn source_about_hangs_wrapped_values_and_shows_every_field_at_80x24() {
+    fn source_about_shows_every_field_at_80x24() {
         // Grok excludes the project's AGENTS.md until the folder is trusted; that reason wraps.
-        let (_home, _repository, _paths, mut app) = fixture();
+        let (_home, repository, _paths, mut app) = fixture();
         app.select_runtime_resolved(
             ContextRuntime::ALL
                 .iter()
@@ -949,6 +987,62 @@ mod tests {
             );
         }
         assert!(rows[ownership + 1].starts_with('└'), "{screen}");
+
+        // Too many rows for the box: the last row says so, and `a` shows every field.
+        let imports = (1..=12)
+            .map(|index| format!("team/instructions/domain-guidance-{index:02}.md"))
+            .collect::<Vec<_>>();
+        for import in &imports {
+            let path = repository.path().join(import);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "Guidance.\n").unwrap();
+        }
+        fs::write(
+            repository.path().join("CLAUDE.md"),
+            imports
+                .iter()
+                .map(|import| format!("@{import}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.select_runtime_resolved(
+            ContextRuntime::ALL
+                .iter()
+                .position(|runtime| *runtime == ContextRuntime::Claude)
+                .unwrap(),
+        );
+        app.reload_from_disk();
+        finish_context_scan(&mut app);
+        app.context_entry_index = context_entries(&app.inspection.context, false)
+            .iter()
+            .position(|entry| {
+                matches!(entry, ContextEntry::Source(index)
+                    if app.inspection.context.sources[*index].path == repository.path().join("CLAUDE.md"))
+            })
+            .unwrap();
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let screen = draw_at(&mut app, 80, 24);
+        assert!(
+            screen.contains("more rows · a shows every field"),
+            "{screen}"
+        );
+        assert!(!screen.contains("domain-guidance-12"), "{screen}");
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        );
+        assert!(matches!(app.view, View::Info { .. }));
+        let mut seen = String::new();
+        for _ in 0..4 {
+            seen.push_str(&draw_at(&mut app, 80, 24));
+            handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        }
+        for import in &imports {
+            let name = import.rsplit('/').next().unwrap();
+            assert!(seen.contains(name), "{name}\n{seen}");
+        }
+        assert!(seen.contains("Ownership"), "{seen}");
     }
 
     #[test]
@@ -1012,7 +1106,9 @@ mod tests {
         let (home, repository, _paths, mut app) = fixture();
         let settings = home.path().join(".claude/settings.json");
         fs::create_dir_all(settings.parent().unwrap()).unwrap();
-        let command = "echo session-started >> /tmp/never-written-fixture-hook.log";
+        // Its labeled Hook row is 103 columns: whole in the preview at 200 columns.
+        let command =
+            "echo reviewing an intentionally longer but inert hook command for layout tests";
         fs::write(
             &settings,
             format!(
@@ -1089,11 +1185,11 @@ mod tests {
             .position(|row| row.starts_with("  Hook       SessionStart: echo"))
             .unwrap();
         assert!(
-            rows[hook + 1].starts_with(&format!("{}/tmp/", " ".repeat(13))),
+            rows[hook + 1].starts_with(&" ".repeat(13)) && !rows[hook + 1][13..].starts_with(' '),
             "{screen}"
         );
-        // Wide, the overlay takes the document reader's width and keeps the line whole.
-        let screen = draw_at(&mut app, 160, 40);
+        // Wide, the overlay widens to its longest row and keeps the line whole.
+        let screen = draw_at(&mut app, 200, 50);
         assert!(
             screen.contains(&format!("SessionStart: {command}")),
             "{screen}"
@@ -1103,7 +1199,7 @@ mod tests {
         // Wide, the selected hook file's summary and contents sit beside the list, and the
         // JSON keeps its indentation although Markdown is the render mode.
         assert_eq!(app.document.render_mode, RenderMode::Markdown);
-        let screen = draw_at(&mut app, 160, 40);
+        let screen = draw_at(&mut app, 200, 50);
         assert!(
             screen.contains(&format!("SessionStart: {command}")),
             "{screen}"

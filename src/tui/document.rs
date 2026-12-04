@@ -303,8 +303,8 @@ pub(super) fn wrap_labeled_line(label: Span<'_>, value: Line<'_>, width: u16) ->
         .collect()
 }
 
-/// Wraps plain text whose rows hang under their value column: after a one-word label
-/// padded by two or more spaces (`Hook       Stop: …`), or under their own indentation.
+/// Wraps plain text whose rows hang under their value column: after a label padded by
+/// two or more spaces (`Points to  …`), or under their own indentation.
 pub(super) fn wrap_labeled_text(text: &str, width: u16) -> Vec<Row> {
     text.lines()
         .flat_map(|line| {
@@ -312,7 +312,6 @@ pub(super) fn wrap_labeled_text(text: &str, width: u16) -> Vec<Row> {
             let mut start = line.len() - value.len();
             if start == 0
                 && let Some(end) = value.find("  ")
-                && !value[..end].contains(char::is_whitespace)
             {
                 start = line.len() - value[end..].trim_start_matches(' ').len();
             }
@@ -543,7 +542,8 @@ pub(super) enum InfoLayout {
     /// Prose wrapped in a narrow panel.
     Prose,
     /// Labeled rows (`Status     runs`) hanging under their value column, then
-    /// preformatted text such as a hook file's JSON, at the readable document width.
+    /// preformatted text such as a hook file's JSON. The panel widens to the longest
+    /// row, up to the screen width.
     Labeled,
 }
 
@@ -696,7 +696,13 @@ pub(super) fn info_panel_geometry(screen: Rect, text: &str, layout: InfoLayout) 
     // The panel's text sits inside its border and two columns of padding on each side.
     let max_width = match layout {
         InfoLayout::Prose => 88,
-        InfoLayout::Labeled => READABLE_WIDTH + 6,
+        InfoLayout::Labeled => text
+            .lines()
+            .map(|line| u16::try_from(line.width()).unwrap_or(u16::MAX))
+            .max()
+            .unwrap_or(0)
+            .saturating_add(6)
+            .max(88),
     };
     let text_width = screen.width.min(max_width).saturating_sub(6).max(1);
     let wrapped_lines = u16::try_from(match layout {

@@ -10,7 +10,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::active_theme;
 use super::context_ui::ContextScanStatus;
-use super::document::{COMPACT_WIDTH, DocumentState, pad_right, relative_message};
+use super::document::{COMPACT_WIDTH, DocumentState, pad_right, relative_message, truncate_start};
 use super::inspection::loaded_at_startup;
 use super::inspection::{
     InstructionInspection, InstructionStatus, ManagedRef, SymlinkInfo, SymlinkResolution,
@@ -98,7 +98,7 @@ pub(super) fn home_canvas_width(input: &OverviewInput<'_>, available: u16) -> u1
         .clone()
         .iter()
         .map(|item| {
-            home_line(input, item)
+            home_line(input, item, usize::MAX)
                 .width()
                 .max(home_group_title(input, home_group(item)).width())
                 + 4
@@ -225,6 +225,8 @@ pub(super) fn render_home(
     document.max_scroll = 0;
     let items = input.inspection.home_items.clone();
     (*home_index) = (*home_index).min(items.len().saturating_sub(1));
+    // Rows sit inside the border, after the two-column selection marker.
+    let line_width = usize::from(area.width.saturating_sub(4));
     let mut rows = Vec::new();
     let mut selected_row = 0;
     let mut context_row = None;
@@ -250,7 +252,7 @@ pub(super) fn render_home(
         if matches!(item, HomeItem::Context) {
             context_row = Some(rows.len());
         }
-        rows.push(ListItem::new(home_line(input, item)));
+        rows.push(ListItem::new(home_line(input, item, line_width)));
     }
     let mut state = ListState::default().with_selected(Some(selected_row));
     let block = Block::default()
@@ -271,7 +273,9 @@ pub(super) fn render_home(
         .then(|| Rect::new(inner.x, inner.y + row as u16, inner.width, 1))
 }
 
-fn home_line(input: &OverviewInput<'_>, item: &HomeItem) -> Line<'static> {
+/// One Home row. `width` is the columns the row may use; Global paths shorten to keep
+/// their status whole within it.
+fn home_line(input: &OverviewInput<'_>, item: &HomeItem, width: usize) -> Line<'static> {
     match item {
         HomeItem::Context if input.context_resolving => Line::styled(
             "  checking instructions…",
@@ -434,21 +438,27 @@ fn home_line(input: &OverviewInput<'_>, item: &HomeItem) -> Line<'static> {
         HomeItem::GlobalExternal(index) => input.global_sources.get(*index).map_or_else(
             || Line::raw("  unknown global source"),
             |(runtime, source)| {
-                let status = symlink_info(input.inspection, &source.path).map_or_else(
-                    || "existing · not managed by mdmanager.ai".into(),
-                    |info| symlink_home_status(input, &info),
-                );
-                // Paths align on the longest one shown, leaving the status room at 80 columns.
-                let path_width = input
-                    .global_sources
-                    .iter()
-                    .map(|(_, source)| UnicodeWidthStr::width(source.display.as_str()))
-                    .max()
-                    .unwrap_or(0);
+                // Paths align on the longest one shown, within what the widest status
+                // leaves of the row; a longer path loses its start.
+                let (longest_path, longest_status) =
+                    input
+                        .global_sources
+                        .iter()
+                        .fold((0, 0), |(path, status), (_, source)| {
+                            (
+                                path.max(UnicodeWidthStr::width(source.display.as_str())),
+                                status.max(UnicodeWidthStr::width(
+                                    global_source_status(input, source).as_str(),
+                                )),
+                            )
+                        });
+                // The indent, the runtime column and two separators take 12 columns.
+                let path_width = longest_path.min(width.saturating_sub(longest_status + 12));
                 Line::raw(format!(
-                    "  {} {} {status}",
+                    "  {} {} {}",
                     pad_right(runtime.label(), 8),
-                    pad_right(&source.display, path_width)
+                    pad_right(&truncate_start(&source.display, path_width), path_width),
+                    global_source_status(input, source)
                 ))
             },
         ),
@@ -540,6 +550,14 @@ fn home_line(input: &OverviewInput<'_>, item: &HomeItem) -> Line<'static> {
             ])
         }
     }
+}
+
+/// What Home says about a Global source mdmanager does not manage.
+fn global_source_status(input: &OverviewInput<'_>, source: &ContextSource) -> String {
+    symlink_info(input.inspection, &source.path).map_or_else(
+        || "existing · not managed by mdmanager.ai".into(),
+        |info| symlink_home_status(input, &info),
+    )
 }
 
 fn managed_home_signal(input: &OverviewInput<'_>, reference: &ManagedRef) -> HomeSignal {
@@ -691,7 +709,7 @@ pub(super) fn global_symlink_home_status(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{draw, fixture, global_fixture};
+    use super::super::tests::{draw, draw_at, fixture, global_fixture};
     use super::super::*;
     use super::*;
     use crate::deploy;
@@ -772,6 +790,37 @@ mod tests {
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(&app.view, View::File { path: selected, .. } if selected == &path));
         assert_eq!(&*app.searchable_text().unwrap(), "# Global\n");
+
+        // At 80 columns a long rule path shortens visibly, and every status stays whole.
+        let rules = home.path().join(".grok/rules");
+        fs::create_dir_all(&rules).unwrap();
+        fs::write(rules.join("style.md"), "# Style\n").unwrap();
+        fs::write(
+            rules.join("backend-engineering-conventions.md"),
+            "# Backend\n",
+        )
+        .unwrap();
+        app.reload_from_disk();
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.view, View::Home));
+        let screen = draw_at(&mut app, 80, 24);
+        let global_rows = screen
+            .lines()
+            .skip_while(|row| !row.contains("GLOBAL INSTRUCTIONS"))
+            .skip(1)
+            .take_while(|row| !row.contains('└'))
+            .collect::<Vec<_>>();
+        assert_eq!(global_rows.len(), 3, "{screen}");
+        for row in &global_rows {
+            assert!(
+                row.trim_matches('"')
+                    .trim_end_matches('│')
+                    .trim_end()
+                    .ends_with("mdmanager.ai"),
+                "{screen}"
+            );
+        }
+        assert!(screen.contains("…"), "{screen}");
     }
 
     #[test]

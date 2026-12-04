@@ -74,7 +74,8 @@ are hidden.
 
 Source metadata sits in a separate **About** border above **Contents**, so it cannot be mistaken
 for Markdown. A symlink row shows where it points; About reports the link's ownership separately
-from whether its resolved target is managed.
+from whether its resolved target is managed. When About has more rows than fit beside Contents,
+its last row counts the hidden ones and **a** opens every field in a scrollable panel.
 
 ## Documents
 
