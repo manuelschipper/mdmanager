@@ -3,10 +3,11 @@
 ## Unreleased
 
 - **Faster `mdmanager context` scans in Git repositories** — one scan now asks Git each worktree
-  question once, and skips the main-worktree lookup when Grok trusts the folder directly or the
-  folder is its own main worktree. In a small trusted repository `context --runtime grok` runs one
-  Git process instead of seven (65 ms to 13 ms median) and `--runtime claude` drops from 134 ms to
-  22 ms. Output is unchanged.
+  question once. Grok's folder trust skips the main-worktree lookup when it trusts the folder
+  directly, and the lookup skips Git's second confirmation when the folder is its own main
+  worktree. In a small trusted repository `context --runtime grok` runs one Git process instead of
+  seven (65 ms to 13 ms median) and `--runtime claude` drops from 134 ms to 22 ms. Output is
+  unchanged.
 - **Claude double load of a symlinked user CLAUDE.md** — when `~/.claude/CLAUDE.md` is a symlink
   resolving to the same file as an `AGENTS.md` that Claude also loads as a project file, such as
   `~/.claude/AGENTS.md` for a launch under home, `mdmanager context --runtime claude` now lists both
