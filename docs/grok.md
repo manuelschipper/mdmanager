@@ -90,8 +90,9 @@ then confirm the result with `mdmanager context --runtime grok`.
 
 Context warns when the same instructions reach Grok twice, with one warning per group of files.
 It names the files that have identical text, that contain the same Personal Sections from your
-Global catalog or Project Sections from the repository, or that share a paragraph. It compares the
-text Grok sends, so rule frontmatter does not count. Two common causes:
+Global catalog or Project Sections from the repository, or that share a paragraph of at least 40
+bytes; shorter shared paragraphs, such as a one-line heading, do not count. It compares the text
+Grok sends, so rule frontmatter does not count. Two common causes:
 
 - The Claude Global target `~/.claude/CLAUDE.md` loads alongside a Grok home file that carries the
   same Sections. Turn off `[compat.claude] agents`, or keep Grok from getting a second copy. A
