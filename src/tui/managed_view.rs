@@ -101,25 +101,31 @@ pub(super) fn render_managed(
             ]),
         ]);
     }
-    metadata.extend([
-        Line::from(vec![
-            Span::styled("Status       ", Style::new().fg(active_theme().muted)),
-            Span::raw(workspace.status.clone()),
-        ]),
-        Line::from(vec![
-            Span::styled("Composition  ", Style::new().fg(active_theme().muted)),
-            Span::raw(format!(
-                "{} Section{} · read-only",
-                workspace.sections.len(),
-                if workspace.sections.len() == 1 {
-                    ""
-                } else {
-                    "s"
-                }
-            )),
-        ]),
-    ]);
-    let metadata_height = u16::try_from(metadata.len())
+    metadata.extend([Line::from(vec![
+        Span::styled("Status       ", Style::new().fg(active_theme().muted)),
+        Span::raw(workspace.status.clone()),
+    ])]);
+    if let Some(problem) = &workspace.problem {
+        metadata.push(Line::from(vec![
+            Span::styled("Problem      ", Style::new().fg(active_theme().muted)),
+            Span::styled(problem.clone(), Style::new().fg(active_theme().warning)),
+        ]));
+    }
+    metadata.extend([Line::from(vec![
+        Span::styled("Composition  ", Style::new().fg(active_theme().muted)),
+        Span::raw(format!(
+            "{} Section{} · read-only",
+            workspace.sections.len(),
+            if workspace.sections.len() == 1 {
+                ""
+            } else {
+                "s"
+            }
+        )),
+    ])]);
+    // Long values, such as a problem's fix, wrap; size the box to the wrapped lines.
+    let metadata = Paragraph::new(metadata).wrap(Wrap { trim: false });
+    let metadata_height = u16::try_from(metadata.line_count(area.width.saturating_sub(2).max(1)))
         .unwrap_or(u16::MAX)
         .saturating_add(2);
     let [metadata_area, _, body] = Layout::vertical([
@@ -129,14 +135,12 @@ pub(super) fn render_managed(
     ])
     .areas(area);
     frame.render_widget(
-        Paragraph::new(metadata)
-            .block(
-                Block::default()
-                    .title(format!(" {} ", workspace.title))
-                    .border_style(Style::new().fg(active_theme().dim))
-                    .borders(Borders::ALL),
-            )
-            .wrap(Wrap { trim: false }),
+        metadata.block(
+            Block::default()
+                .title(format!(" {} ", workspace.title))
+                .border_style(Style::new().fg(active_theme().dim))
+                .borders(Borders::ALL),
+        ),
         metadata_area,
     );
     let mut rows = vec![ListItem::new("  Generated document")];
@@ -308,6 +312,26 @@ mod tests {
         let screen = draw(&mut app);
         assert!(screen.contains("Generated document"));
         assert!(screen.contains("Composition"));
+    }
+
+    #[test]
+    fn claude_listing_agents_sections_shows_the_whole_problem() {
+        let (_home, repository, paths, _app) = fixture();
+        fs::write(repository.path().join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
+        fs::write(repository.path().join("AGENTS.md"), "# Shared\n").unwrap();
+        project::adopt(repository.path(), "agents").unwrap();
+        let project = project::adopt(repository.path(), "claude").unwrap();
+        let source = fs::read_to_string(&project.manifest_path)
+            .unwrap()
+            .replace("sections = []", "sections = [\"agents\"]");
+        fs::write(&project.manifest_path, source).unwrap();
+        let mut app = App::new_at(paths, None, repository.path().to_owned()).unwrap();
+        app.open(View::Managed(ManagedRef::Project("claude".into())));
+
+        // The fix ends with the manifest path; a wrapped problem must not clip it.
+        let screen = draw_at(&mut app, 80, 30);
+        assert!(screen.contains("project.toml"), "{screen}");
+        assert!(screen.contains("current"));
     }
 
     #[test]

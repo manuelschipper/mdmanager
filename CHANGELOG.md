@@ -1,5 +1,79 @@
 # Changelog
 
+## Unreleased
+
+- **Claude double load of a symlinked user CLAUDE.md** — when `~/.claude/CLAUDE.md` is a symlink
+  resolving to the same file as an `AGENTS.md` that Claude also loads as a project file, such as
+  `~/.claude/AGENTS.md` for a launch under home, `mdmanager context --runtime claude` now lists both
+  files at startup and warns that Claude loads the same text twice. It previously reported one
+  source. A regular user `CLAUDE.md`, even one a project `AGENTS.md` links to, and an `@AGENTS.md`
+  import in the user `CLAUDE.md` still load once.
+- **Local CLAUDE.local.md guidance names Grok** — the TUI's missing `CLAUDE.local.md` page, the
+  `mdmanager local apply` plan for the `claude` composition and the setup guide now say that Grok
+  loads `CLAUDE.local.md` too unless a `.gitignore` rule ignores it, since Grok does not honour the
+  `.git/info/exclude` rule mdmanager writes.
+- **Grok Global target** — `mdmanager init grok` configures the Global target `grok`, the user
+  rule `~/.grok/rules/mdmanager.md` (under `$GROK_HOME` when set), with its own Section list per
+  Profile. Grok loads every top-level rule there in every folder, trusted or not, and no other
+  runtime reads it, so Grok gets its Global instructions without borrowing Claude's. Any `.md`
+  file directly in `~/.grok/rules` or `$GROK_HOME/rules` is now a valid Global target path; it
+  renders plain Markdown, since Grok ignores rule frontmatter.
+- **Grok Claude-compat warning** — while Grok loads both a Global Grok rule target (from any
+  Profile) and `~/.claude/CLAUDE.md` (`[compat.claude] agents` on), `mdmanager context --runtime
+  grok`, the TUI's Grok Context page and `mdmanager status` warn that Grok gets both Global
+  compositions and name the fix: `[compat.claude] agents = false` in `~/.grok/config.toml` or
+  `GROK_CLAUDE_AGENTS_ENABLED=0`. The warning follows Grok's load model, so an unapplied rule or one
+  outside the current `GROK_HOME` gets none. mdmanager never edits Grok's configuration.
+- **Project CLAUDE.md imports AGENTS.md** — when a Project declares both targets, the rendered
+  root `CLAUDE.md` is an `@AGENTS.md` line followed by only the `claude` target's Sections, and
+  that list may be empty for an import-only file. Claude loads `AGENTS.md` once through the import,
+  and Grok, which loads both files without expanding imports, no longer gets shared Sections twice.
+  Existing `CLAUDE.md` files go out of sync until applied. A `claude` target that also lists
+  `agents` Sections renders without them; `project check` reports the listing, names the fix and
+  exits non-zero, `project apply` warns, and the TUI marks the `CLAUDE.md` row and shows the fix on
+  its page. The manifest is never rewritten. Adopting
+  `CLAUDE.md` beside a managed `agents` target requires it to start with `@AGENTS.md`. Project
+  apply's displaced-`AGENTS.md` warning now relies on that import.
+- **AGENTS.md is the default Project target** — `mdmanager project create` and `project adopt`
+  default to `agents`, and the TUI no longer lists a missing root `CLAUDE.md` as an expected file.
+  A Project `CLAUDE.md` is written only when asked for or already present.
+- **`~/.claude/AGENTS.md` is refused as a Global target** — Claude has no user-level `AGENTS.md`:
+  it reads that file only as an ancestor project `.claude/AGENTS.md` for launches under home,
+  beside `~/.claude/CLAUDE.md`, and Grok loads both. Loading a manifest with that target path now
+  fails with the reason; use `~/.claude/CLAUDE.md`.
+- **Instant Context runtime switches** — Left/Right and the runtime picker no longer resolve the
+  new runtime's load chain on the TUI input thread (about 170 ms for Claude on a large home). The
+  page switches at once and shows **checking instructions…** while the reload worker resolves it;
+  only the result for the runtime still selected is shown, so rapid switching never displays a
+  previous runtime's chain.
+- **Grok hook sources in Context** — `mdmanager context --runtime grok`, its JSON (`hooks`) and the
+  TUI's Grok Context page list the hook files Grok Build runs in the launch directory, in Grok's
+  order: `config.toml`, `$GROK_HOME/hooks/*.json`, Claude's `settings*.json`, Cursor's
+  `hooks.json`, project files from the workspace root down, and enabled plugins. Each file shows
+  its origin and every event and command, and says why a hook does not run: folder trust, a
+  `[compat.claude] hooks` or `[compat.cursor] hooks` cell, Cursor's own entries while
+  `[features] cursor_hook_entries` is off, a plugin that is off or hidden by a higher-priority plugin
+  of the same name, a handler or matcher Grok refuses, a Claude `SessionStart` matcher such as
+  `startup|resume` that never fires under Grok, or a later copy of a command that earlier copies
+  always take. Grok runs a repeated command once per call, from the first copy whose matcher
+  selects it, and Context notes a later copy that still runs for the remaining calls. Plugins come
+  from `.grok/plugins` and `.claude/plugins` in the workspace root and home, installed plugins and
+  `[plugins] paths`. Context warns when Claude or Cursor hooks run under Grok, which
+  they cannot tell unless they check `GROK_AGENT` or `GROK_HOOK_EVENT`, and names the file a
+  duplicated command runs from. The TUI reads hook files on its reload worker and reloads when
+  hook files or plugin folders change. mdmanager reports hooks only and never edits hook settings.
+- **Grok Context runtime replaces Cursor CLI** — `mdmanager context --runtime grok` and the TUI's
+  **Grok** runtime report what Grok Build 2.0.9 loads: named files, `.claude/CLAUDE*.md` and
+  top-level `*.md` rules from `$GROK_HOME`, `~/.claude`, `~/.cursor` and `extra_rule_dirs`, plus
+  project files from the Git root to the launch directory. Sources are listed in prompt order,
+  project files before home files. Files that folder trust, `.gitignore`, out-of-repository
+  symlinks or a `[compat.claude]`/`[compat.cursor]` cell keep out stay listed as excluded with the
+  reason, and Context warns when identical text, shared Personal or Project Sections, or shared
+  paragraphs reach Grok twice. The TUI shows warnings in one row above the sources; Enter lists
+  every warning. The `cursor-agent`
+  runtime is removed and `--runtime cursor-agent` is refused; `mdmanager docs grok` documents the
+  model and its compatibility cells, and `mdmanager docs cursor` now covers only the editor.
+
 ## mdmanager 0.5.1 — Nov 23, 2026
 
 - **Tabbed demo clips** — `/demo/` on mdmanager.ai, linked from the homepage, shows the demo

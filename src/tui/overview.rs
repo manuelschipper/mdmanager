@@ -38,6 +38,8 @@ pub(super) struct OverviewInput<'a> {
     pub(super) project_root: &'a PathBuf,
     pub(super) scan_spinner: Option<&'static str>,
     pub(super) scan_status: &'a ContextScanStatus,
+    // A runtime switch's audit is still being resolved on the reload worker.
+    pub(super) context_resolving: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -271,6 +273,10 @@ pub(super) fn render_home(
 
 fn home_line(input: &OverviewInput<'_>, item: &HomeItem) -> Line<'static> {
     match item {
+        HomeItem::Context if input.context_resolving => Line::styled(
+            "  checking instructions…",
+            Style::new().fg(active_theme().muted),
+        ),
         HomeItem::Context => {
             let startup = input
                 .inspection
@@ -331,7 +337,13 @@ fn home_line(input: &OverviewInput<'_>, item: &HomeItem) -> Line<'static> {
                     )
                     .ok()
                 })
-                .map_or("invalid", |view| view.instruction_status.label());
+                .map_or("invalid".to_owned(), |view| match view.problem {
+                    Some(_) => format!(
+                        "{} · lists agents Sections · Enter details",
+                        view.instruction_status.label()
+                    ),
+                    None => view.instruction_status.label().to_owned(),
+                });
             home_status_line(
                 project::target_filename(id).expect("validated Project target"),
                 20,
@@ -525,6 +537,9 @@ fn home_line(input: &OverviewInput<'_>, item: &HomeItem) -> Line<'static> {
 
 fn managed_home_signal(input: &OverviewInput<'_>, reference: &ManagedRef) -> HomeSignal {
     managed_workspace(&input.inspection.managed, reference).map_or(HomeSignal::Invalid, |view| {
+        if view.problem.is_some() {
+            return HomeSignal::Changed;
+        }
         match view.instruction_status {
             InstructionStatus::Project(project::ProjectTargetStatus::Current)
             | InstructionStatus::Local(local::LocalTargetStatus::Current)
@@ -808,6 +823,7 @@ mod tests {
                 project_root: &app.project_root,
                 scan_spinner: app.context.scan_spinner(),
                 scan_status: &app.context.scan_status,
+                context_resolving: app.context.resolving,
             },
             "claude",
             &claude,

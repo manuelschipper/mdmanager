@@ -11,6 +11,12 @@ use walkdir::WalkDir;
 
 use super::inspection::{InspectionInput, InstructionInspection};
 use crate::config::{GlobalConfig, Paths};
+use crate::context::grok::{
+    GROK_DOT_CLAUDE_CANDIDATES, GROK_INSTRUCTION_CANDIDATES, grok_extra_rule_dirs, grok_home,
+};
+use crate::context::grok_hooks::{
+    GROK_HOOK_FILES, GROK_PLUGIN_DIRECTORIES, GROK_PROJECT_HOOK_DIRECTORY, grok_plugin_path_hooks,
+};
 use crate::context::{
     Audit, ContextRuntime, ContextSource, NestedAgentsMd, SourceGroup, SourceState,
     claude_config_dir, claude_filename_matches, claude_managed_dir, claude_settings_files,
@@ -58,6 +64,14 @@ fn known_paths(inspection: &InstructionInspection) -> Vec<PathBuf> {
         .sources
         .iter()
         .flat_map(|source| std::iter::once(&source.path).chain(&source.imports))
+        .chain(
+            inspection
+                .context
+                .hooks
+                .iter()
+                .flatten()
+                .map(|hooks| &hooks.path),
+        )
         .chain(inspection.files.keys())
         .cloned()
         .collect::<Vec<_>>();
@@ -116,6 +130,12 @@ enum WatchTree {
     ClaudeDescendants,
     ClaudeRules,
     CursorRules,
+    /// Grok's rule directories: top-level `*.md` files in any letter case, no subdirectories.
+    GrokRules,
+    /// Grok's `hooks/` directories: top-level `*.json` files, no subdirectories.
+    GrokHooks,
+    /// Folders of Grok plugins: each subfolder's `plugin.json` and `hooks/hooks.json`.
+    GrokPlugins,
 }
 
 impl WatchTree {
@@ -174,6 +194,7 @@ impl DirectoryListing {
         let rule_extension = match tree {
             WatchTree::ClaudeRules => Some("md"),
             WatchTree::CursorRules => Some("mdc"),
+            WatchTree::GrokRules | WatchTree::GrokHooks | WatchTree::GrokPlugins => None,
             WatchTree::ClaudeDescendants => is_rule_path(directory).then_some("md"),
         };
         for entry in fs::read_dir(directory).ok()? {
@@ -189,11 +210,28 @@ impl DirectoryListing {
             {
                 continue;
             }
+            if tree == WatchTree::GrokPlugins {
+                // A plugin's files are rechecked every time, so edits inside a plugin count
+                // without relisting the folder.
+                if kind.is_dir() || kind.is_symlink() {
+                    listing.candidates.push(path.join("plugin.json"));
+                    listing.candidates.push(path.join("hooks/hooks.json"));
+                }
+                continue;
+            }
             // A linked rule directory can appear even while this listing stays unchanged.
-            if kind.is_dir() || kind.is_symlink() && tree.follows_directory_link(&path) {
+            if !matches!(tree, WatchTree::GrokRules | WatchTree::GrokHooks)
+                && (kind.is_dir() || kind.is_symlink() && tree.follows_directory_link(&path))
+            {
                 listing.directories.push(path.clone());
             }
-            let candidate = if let Some(extension) = rule_extension {
+            let candidate = if tree == WatchTree::GrokRules {
+                path.extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+            } else if tree == WatchTree::GrokHooks {
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
+            } else if let Some(extension) = rule_extension {
                 path.extension().is_some_and(|value| value == extension)
             } else {
                 directory != root
@@ -336,15 +374,19 @@ impl WatchSignature {
     }
 }
 
-/// Names Claude, Codex, Cursor or Pi look for in the launch directory and every ancestor.
-const ANCESTOR_CANDIDATES: [&str; 8] = [
+/// Names Claude, Codex, Cursor, Grok or Pi look for in the launch directory and every ancestor.
+const ANCESTOR_CANDIDATES: [&str; 12] = [
     "AGENTS.override.md",
     "AGENTS.md",
     "AGENTS.MD",
+    "Agents.md",
+    "AGENT.md",
     "CLAUDE.md",
     "CLAUDE.MD",
+    "Claude.md",
     "CLAUDE.local.md",
     ".claude/CLAUDE.md",
+    ".claude/CLAUDE.local.md",
     ".claude/AGENTS.md",
 ];
 
@@ -387,6 +429,58 @@ fn hash_candidates(paths: &Paths, directory: &Path, listings: &mut DirectoryList
         &mut hasher,
         |_| true,
     );
+    // Grok's settings and trust, and each home root's named files and rules.
+    let grok_home = grok_home(paths);
+    hash_file(&grok_home.join("config.toml"), &mut hasher);
+    hash_file(&grok_home.join("trusted_folders.toml"), &mut hasher);
+    for root in [
+        grok_home,
+        paths.home.join(".claude"),
+        paths.home.join(".cursor"),
+    ] {
+        for name in GROK_INSTRUCTION_CANDIDATES
+            .iter()
+            .chain(&GROK_DOT_CLAUDE_CANDIDATES)
+        {
+            hash_file(&root.join(name), &mut hasher);
+        }
+        listings.hash_tree(
+            &root.join("rules"),
+            WatchTree::GrokRules,
+            &mut hasher,
+            |_| true,
+        );
+    }
+    for directory in grok_extra_rule_dirs(paths) {
+        listings.hash_tree(&directory, WatchTree::GrokRules, &mut hasher, |_| true);
+    }
+    // Grok's hook files and plugins at home, by name and metadata only: the reload worker
+    // reads and parses them during a refresh.
+    let grok_home = crate::context::grok::grok_home(paths);
+    listings.hash_tree(
+        &grok_home.join("hooks"),
+        WatchTree::GrokHooks,
+        &mut hasher,
+        |_| true,
+    );
+    for plugins in [
+        grok_home.join("plugins"),
+        grok_home.join("installed-plugins"),
+        paths.home.join(".claude/plugins"),
+    ] {
+        listings.hash_tree(&plugins, WatchTree::GrokPlugins, &mut hasher, |_| true);
+    }
+    hash_file(
+        &grok_home.join("installed-plugins/registry.json"),
+        &mut hasher,
+    );
+    for path in GROK_HOOK_FILES
+        .iter()
+        .map(|name| paths.home.join(name))
+        .chain(grok_plugin_path_hooks(paths))
+    {
+        hash_file(&path, &mut hasher);
+    }
     // Claude's settings chain includes the main checkout's local settings from a linked
     // worktree; new managed drop-ins join it.
     for path in claude_settings_files(directory, paths) {
@@ -413,6 +507,25 @@ fn hash_candidates(paths: &Paths, directory: &Path, listings: &mut DirectoryList
             &mut hasher,
             |_| true,
         );
+        // Grok reads top-level Markdown rules from all three runtimes' rule directories.
+        for rules in [".grok/rules", ".claude/rules", ".cursor/rules"] {
+            listings.hash_tree(
+                &ancestor.join(rules),
+                WatchTree::GrokRules,
+                &mut hasher,
+                |_| true,
+            );
+        }
+        // Grok's project hook files.
+        for name in GROK_HOOK_FILES {
+            hash_file(&ancestor.join(name), &mut hasher);
+        }
+        listings.hash_tree(
+            &ancestor.join(GROK_PROJECT_HOOK_DIRECTORY),
+            WatchTree::GrokHooks,
+            &mut hasher,
+            |_| true,
+        );
     }
 
     // A marker appearing or disappearing changes the resolved root. Missing markers leave
@@ -432,13 +545,20 @@ fn hash_candidates(paths: &Paths, directory: &Path, listings: &mut DirectoryList
     // subfolder scope.
     let worktree = crate::git_worktree::worktree_root(directory).ok();
     worktree.hash(&mut hasher);
-    hash_file(
-        &worktree
-            .as_deref()
-            .unwrap_or(directory)
-            .join(".cursorrules"),
-        &mut hasher,
-    );
+    // Grok skips project files the worktree root's .gitignore ignores, and reads project
+    // plugins from the root.
+    let project_root = worktree.as_deref().unwrap_or(directory);
+    for name in [".cursorrules", ".gitignore"] {
+        hash_file(&project_root.join(name), &mut hasher);
+    }
+    for plugins in GROK_PLUGIN_DIRECTORIES {
+        listings.hash_tree(
+            &project_root.join(plugins),
+            WatchTree::GrokPlugins,
+            &mut hasher,
+            |_| true,
+        );
+    }
     // Project discovery looks for a manifest from the launch directory up to the worktree root.
     let canonical = fs::canonicalize(directory).unwrap_or_else(|_| directory.to_owned());
     for ancestor in canonical.ancestors() {
@@ -536,7 +656,10 @@ impl Observations {
             global.as_ref(),
             global_active_profile.as_deref(),
         );
-        let context = Audit::resolve(runtime, directory, paths, global.as_ref());
+        let mut context = Audit::resolve(runtime, directory, paths, global.as_ref());
+        if runtime == ContextRuntime::Grok {
+            context.add_grok_hooks(paths);
+        }
         let inspection = InstructionInspection::observe(&InspectionInput {
             context: &context,
             global: &global,
@@ -587,17 +710,15 @@ fn discovered_global_sources(
     ContextRuntime::ALL
         .into_iter()
         .flat_map(|runtime| {
-            // Cursor has no user instruction file; its always-applied home rules play that role,
-            // and both Cursor runtimes report the same files.
-            let cursor = matches!(
-                runtime,
-                ContextRuntime::Cursor | ContextRuntime::CursorAgent
-            );
+            // Cursor has no user instruction file; its always-applied home rules play that role.
+            // Grok loads every home source it finds, named files and rules alike.
+            let every_home_source =
+                matches!(runtime, ContextRuntime::Cursor | ContextRuntime::Grok);
             Audit::resolve(runtime, directory, paths, None)
                 .sources
                 .into_iter()
                 .filter(move |source| {
-                    (source.scope == "user" || cursor && source.scope == "user rule")
+                    (source.scope == "user" || every_home_source && source.scope == "user rule")
                         && source.group == SourceGroup::Startup
                         && matches!(
                             source.state,
@@ -606,7 +727,7 @@ fn discovered_global_sources(
                                 | SourceState::Truncated { .. }
                         )
                 })
-                .take(if cursor { usize::MAX } else { 1 })
+                .take(if every_home_source { usize::MAX } else { 1 })
                 .map(move |source| (runtime, source))
         })
         .filter(|(_, source)| {
@@ -626,21 +747,24 @@ pub(super) struct RefreshRequest {
 struct Finished {
     topology: Topology,
     listings: DirectoryListings,
+    // The watch signature differed from the compared one, or there was none to compare.
+    changed: bool,
     observations: Option<Observations>,
 }
 
-/// Compares the watch signature with `signature` and refreshes only when it changed; without
-/// a signature it refreshes unconditionally.
+/// Compares the watch signature with `signature` and refreshes when it changed or `force`
+/// asks; without a signature it refreshes unconditionally.
 fn check(
     request: RefreshRequest,
     signature: Option<WatchSignature>,
+    force: bool,
     mut topology: Topology,
     mut listings: DirectoryListings,
 ) -> Finished {
     let kept = topology.revalidate(&request.watch.directory);
     let baseline = topology.scope(|| WatchSignature::observe(&request.watch, &mut listings));
     let changed = signature.is_none_or(|signature| baseline != signature);
-    let observations = changed.then(|| {
+    let observations = (changed || force).then(|| {
         // A refresh asks Git once for its generation instead of trusting answers kept between
         // quiet checks; answers this check already asked for again are this generation's.
         if kept {
@@ -670,14 +794,27 @@ fn check(
     Finished {
         topology,
         listings,
+        changed,
         observations,
     }
+}
+
+/// How a refresh the session asked for is announced once accepted. Requests merged before the
+/// worker starts keep the louder notice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum RefreshNotice {
+    /// The session announces the change itself, such as a saved render mode.
+    Quiet,
+    /// Announces a disk change only when the files the accepted generation knew changed since
+    /// it was accepted, such as an edit just before a runtime switch.
+    WhenChanged,
 }
 
 struct Pending {
     generation: u64,
     runtime: ContextRuntime,
-    notify: bool,
+    // `None` is the session's periodic watch check, which refreshes only for a disk change.
+    requested: Option<RefreshNotice>,
     receiver: Receiver<Finished>,
 }
 
@@ -697,8 +834,8 @@ pub(super) struct ReloadWatcher {
     // while its generation is the latest.
     generation: u64,
     pending: Option<Pending>,
-    // A refresh the session asked for; `Some(true)` announces it as a disk change.
-    requested: Option<bool>,
+    // A refresh the session asked for, and how its acceptance is announced.
+    requested: Option<RefreshNotice>,
     last_watch: Instant,
 }
 
@@ -724,15 +861,13 @@ impl ReloadWatcher {
         &mut self.topology
     }
 
-    /// Discards the result of any running check.
-    pub(super) fn invalidate(&mut self) {
-        self.generation += 1;
-    }
-
     /// Discards any running check and refreshes as soon as the worker is free.
-    pub(super) fn request_refresh(&mut self, notify: bool) {
-        self.invalidate();
-        self.requested = Some(notify || self.requested == Some(true));
+    pub(super) fn request_refresh(&mut self, notice: RefreshNotice) {
+        self.generation += 1;
+        self.requested = Some(
+            self.requested
+                .map_or(notice, |requested| requested.max(notice)),
+        );
     }
 
     pub(super) fn due(&self) -> bool {
@@ -740,21 +875,27 @@ impl ReloadWatcher {
             && (self.requested.is_some() || self.last_watch.elapsed() >= AUTO_RELOAD_INTERVAL)
     }
 
-    pub(super) fn start(&mut self, request: RefreshRequest) {
+    pub(super) fn start(&mut self, mut request: RefreshRequest) {
         let requested = self.requested.take();
-        let signature = requested.is_none().then(|| self.signature.clone());
+        if requested == Some(RefreshNotice::WhenChanged) {
+            // A switched-to runtime's placeholder knows fewer files; compare the files the
+            // accepted generation knew, so an edit to one of them is still a difference.
+            request.watch.known = self.signature.known.keys().cloned().collect();
+        }
+        let signature = (requested != Some(RefreshNotice::Quiet)).then(|| self.signature.clone());
+        let force = requested.is_some();
         let topology = self.topology.clone();
         let listings = std::mem::take(&mut self.listings);
         let runtime = request.runtime;
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
-            let _ = sender.send(check(request, signature, topology, listings));
+            let _ = sender.send(check(request, signature, force, topology, listings));
         });
         self.generation += 1;
         self.pending = Some(Pending {
             generation: self.generation,
             runtime,
-            notify: requested.unwrap_or(true),
+            requested,
             receiver,
         });
     }
@@ -777,9 +918,10 @@ impl ReloadWatcher {
         self.listings = finished.listings;
         let observations = finished.observations?;
         self.signature = observations.signature.clone();
+        let notify = pending.requested != Some(RefreshNotice::Quiet) && finished.changed;
         Some(Refreshed {
             observations,
-            notify: pending.notify,
+            notify,
         })
     }
 
@@ -828,13 +970,19 @@ mod tests {
             ".venv/lib/settings.json",
             ".swarmr/report.md",
             ".claude/rules/.seed.md.swp",
-            // Each rule directory loads only its own runtime's rule format.
+            // Each rule directory loads only its runtimes' rule formats.
             ".claude/rules/cursor-format.mdc",
-            ".cursor/rules/claude-format.md",
+            ".grok/rules/cursor-format.mdc",
+            // Grok reads only top-level rules.
+            ".grok/rules/nested/deep.md",
+            ".cursor/rules/notes.txt",
             // Runtime-like names count only where a resolver looks for them.
             ".swarmr/reviews/.cursorrules",
             ".swarmr/reviews/.mdmanager/build.log",
             ".swarmr/reviews/.claude/settings.json",
+            // Grok reads only top-level JSON hook files.
+            ".grok/hooks/nested/guard.json",
+            ".grok/hooks/notes.txt",
         ] {
             let path = repository.path().join(churn);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -848,15 +996,24 @@ mod tests {
         fs::remove_dir_all(&cursor).unwrap();
         assert_eq!(signature(), before_churn);
         fs::create_dir_all(cursor.join("rules")).unwrap();
-        fs::write(cursor.join("rules/first.md"), "churn\n").unwrap();
+        fs::write(cursor.join("rules/first.txt"), "churn\n").unwrap();
         assert_eq!(signature(), before_churn);
         fs::remove_dir_all(&cursor).unwrap();
 
         // Claude's subfolder scan reports instructions inside dependency and build directories.
+        // Grok reads Markdown rules from every runtime's rule directory and skips ignored files.
         for nested in [
             "notes/deep/existing/CLAUDE.md",
             "node_modules/a/CLAUDE.md",
             "target/a/CLAUDE.md",
+            ".grok/rules/grok.md",
+            ".cursor/rules/grok.md",
+            ".gitignore",
+            // Grok's project hook files and plugins.
+            ".grok/hooks/guard.json",
+            ".cursor/hooks.json",
+            ".grok/plugins/team/hooks/hooks.json",
+            ".claude/plugins/team/plugin.json",
         ] {
             let nested = repository.path().join(nested);
             fs::create_dir_all(nested.parent().unwrap()).unwrap();
@@ -867,41 +1024,75 @@ mod tests {
             assert_eq!(signature(), before_churn);
         }
 
+        for global in [
+            ".grok/rules/team.md",
+            ".grok/rules/upper.MD",
+            ".grok/trusted_folders.toml",
+            ".grok/hooks/user.json",
+            ".cursor/hooks.json",
+            ".grok/installed-plugins/registry.json",
+            ".grok/plugins/team/hooks/hooks.json",
+            ".claude/plugins/team/hooks/hooks.json",
+        ] {
+            let global = home.path().join(global);
+            fs::create_dir_all(global.parent().unwrap()).unwrap();
+            fs::write(&global, "# Global\n").unwrap();
+            assert_ne!(signature(), before_churn, "{global:?}");
+            fs::remove_file(&global).unwrap();
+            assert_eq!(signature(), before_churn);
+        }
+
         let instruction = home.path().join(".claude/CLAUDE.md");
         fs::write(instruction, "# Global instructions\n").unwrap();
         assert_ne!(signature(), initial);
     }
 
     #[test]
-    fn runtime_switch_discards_a_running_check() {
+    fn runtime_switches_accept_only_the_selected_runtime() {
         let (_home, repository, _paths, mut app) = fixture();
         fs::write(repository.path().join("AGENTS.md"), "# Changed\n").unwrap();
-        app.watcher.request_refresh(true);
+        app.watcher.request_refresh(RefreshNotice::WhenChanged);
         app.poll_reload();
         assert!(app.watcher.is_pending());
-        let pi = ContextRuntime::ALL
-            .iter()
-            .position(|runtime| *runtime == ContextRuntime::Pi)
-            .unwrap();
-        app.select_runtime(pi);
-        while app.watcher.is_pending() {
-            std::thread::yield_now();
+        let index = |runtime| {
+            ContextRuntime::ALL
+                .iter()
+                .position(|candidate| *candidate == runtime)
+                .unwrap()
+        };
+        // Rapid switches while the Claude check runs; each switch resolves nothing itself.
+        for runtime in [
+            ContextRuntime::Pi,
+            ContextRuntime::Codex,
+            ContextRuntime::Pi,
+        ] {
+            app.select_runtime(index(runtime));
+            assert!(app.context.resolving);
+            assert_eq!(app.inspection.context.runtime, runtime);
+            assert!(app.inspection.context.sources.is_empty());
             app.poll_reload();
         }
-        // The Claude refresh finished but was discarded, so the change is still unaccepted
-        // and the next check finds it.
-        assert_eq!(app.context.audit.runtime, ContextRuntime::Pi);
-        assert!(app.message.is_none());
-        assert_ne!(
-            app.watcher.signature,
-            current_watch_signature(&app.watch_input())
-        );
-        app.reload_from_disk();
-        assert_eq!(app.inspection.context.runtime, ContextRuntime::Pi);
+        // The Claude and Codex checks finish but are discarded; only Pi's audit is accepted.
+        let mut accepted = Vec::new();
+        while app.context.resolving {
+            std::thread::yield_now();
+            if app.poll_reload() {
+                accepted.push(app.inspection.context.runtime);
+            }
+        }
+        assert_eq!(accepted, [ContextRuntime::Pi]);
+        assert!(!app.inspection.context.sources.is_empty());
+        // The discarded check never reported the edit, so the switch's refresh announces it.
+        assert!(matches!(app.message, Some((true, _))));
         assert_eq!(
             app.watcher.signature,
             current_watch_signature(&app.watch_input())
         );
+        // With disk unchanged, a switch is not announced as a disk change.
+        app.clear_message();
+        app.select_runtime_resolved(index(ContextRuntime::Codex));
+        assert_eq!(app.inspection.context.runtime, ContextRuntime::Codex);
+        assert!(app.message.is_none());
     }
 
     #[test]
@@ -1430,7 +1621,7 @@ custom = ["common"]
                 repository.path().to_owned(),
             )
             .unwrap();
-            app.select_runtime(
+            app.select_runtime_resolved(
                 ContextRuntime::ALL
                     .iter()
                     .position(|runtime| *runtime == ContextRuntime::Cursor)

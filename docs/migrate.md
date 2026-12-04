@@ -36,13 +36,13 @@ separate. Do not copy an injected global target title into a Global Section.
 ## 3. Create and verify sources
 
 If no global source exists, `mdmanager init GLOBAL_TARGET...` creates only the selected Claude,
-Codex, Cursor, or Pi targets without deployment. Bare `mdmanager init` creates only the Personal Section
+Codex, Cursor, Grok, or Pi targets without deployment. Bare `mdmanager init` creates only the Personal Section
 library. Edit `~/.mdmanager/mdmanager.toml` and its Sections, then run
 `mdmanager render PROFILE TARGET` for every composition. Compare each result with the resolved old
 output and explain every difference.
 
-For a project file, `mdmanager project adopt agents|claude` verifies byte equality while creating the
-committed source model. `project create TARGET --from FILE` starts a new target without applying it.
+For a project file, `mdmanager project adopt [agents|claude]` verifies byte equality while creating the
+committed source model; `agents` is the default. `project create TARGET --from FILE` starts a new target without applying it.
 Review `.mdmanager/project.toml`, render each target, and run `mdmanager project check` after apply.
 
 ## 4. Apply and retire old paths

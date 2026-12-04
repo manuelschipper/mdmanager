@@ -229,7 +229,8 @@ impl InspectionInput<'_> {
                         id: id.into(),
                         path,
                     });
-                } else {
+                } else if id == "agents" {
+                    // AGENTS.md is the default Project file; CLAUDE.md is listed only once it exists.
                     items.push(HomeItem::ProjectMissing(id.into()));
                 }
             }
@@ -310,8 +311,8 @@ fn observe_managed_workspace(
                 .ok_or_else(|| "Project configuration is unavailable".to_owned())?;
             let inspected = project.inspect(id)?;
             let sections = project
-                .composition(id)?
-                .iter()
+                .rendered_sections(id)?
+                .into_iter()
                 .filter_map(|section_id| {
                     let section = project.section(section_id)?;
                     let path = project.section_path(section_id)?;
@@ -332,6 +333,9 @@ fn observe_managed_workspace(
                     project::target_filename(id).expect("validated Project target")
                 ),
                 status: inspected.status.label().into(),
+                problem: project
+                    .claude_repeats_agents_problem()
+                    .filter(|_| id == "claude"),
                 target: inspected.path,
                 rendered: inspected.expected.into(),
                 difference: inspected.difference.map(Arc::from),
@@ -367,6 +371,7 @@ fn observe_managed_workspace(
                 })
                 .collect();
             Ok(ManagedWorkspace {
+                problem: None,
                 title: format!("Local Instructions · {}", target.filename()),
                 status: inspected.status.label().into(),
                 target: inspected.path,
@@ -406,6 +411,7 @@ fn observe_managed_workspace(
                 })
                 .collect();
             Ok(ManagedWorkspace {
+                problem: None,
                 title: format!(
                     "Global Profile {profile}{} · {}",
                     if active { "" } else { " (not active)" },
@@ -445,6 +451,9 @@ pub(super) struct SymlinkInfo {
 pub(super) struct ManagedWorkspace {
     pub(super) title: String,
     pub(super) status: String,
+    /// A composition problem the target's status cannot show, such as a Project `claude`
+    /// target listing `agents` Sections; the full diagnosis with its fix.
+    pub(super) problem: Option<String>,
     pub(super) target: PathBuf,
     pub(super) rendered: Arc<str>,
     pub(super) difference: Option<Arc<str>>,

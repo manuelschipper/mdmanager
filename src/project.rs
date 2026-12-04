@@ -230,22 +230,59 @@ impl Workspace {
             .map(|section| self.root.join(".mdmanager").join(&section.path))
     }
 
+    /// Renders a root target. Beside an `agents` target, `CLAUDE.md` starts with the
+    /// `@AGENTS.md` import and holds only its own Sections, so Claude loads `AGENTS.md` once
+    /// through the import and Grok, which loads both files, gets only the Claude-only lines twice.
     pub(crate) fn render(&self, id: &str) -> Result<String, String> {
-        let sections = self.composition(id)?;
-        self.render_sections(sections)
-    }
-
-    pub(crate) fn render_sections(&self, sections: &[String]) -> Result<String, String> {
-        let contents = sections
-            .iter()
-            .map(|section| {
+        let mut contents = Vec::new();
+        if claude_imports_agents(&self.manifest, id) {
+            contents.push(CLAUDE_AGENTS_IMPORT);
+        }
+        for section in self.rendered_sections(id)? {
+            contents.push(
                 self.contents
                     .get(section)
                     .map(AsRef::as_ref)
-                    .ok_or_else(|| format!("section {section} has no loaded content"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+                    .ok_or_else(|| format!("section {section} has no loaded content"))?,
+            );
+        }
         Ok(render_format_1(&contents))
+    }
+
+    /// The Sections a target's file contains, in composition order. Beside an `agents` target,
+    /// `CLAUDE.md` leaves out Sections the `agents` target already has, since it imports
+    /// `AGENTS.md`; a copy would reach Claude and Grok twice.
+    pub(crate) fn rendered_sections(&self, id: &str) -> Result<Vec<&String>, String> {
+        let shared = claude_imports_agents(&self.manifest, id)
+            .then(|| self.composition("agents"))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(self
+            .composition(id)?
+            .iter()
+            .filter(|section| !shared.contains(section))
+            .collect())
+    }
+
+    /// The problem `project check` reports when the `claude` target lists Sections of the
+    /// `agents` target, which its render leaves out. Names the fix; the manifest is never
+    /// rewritten.
+    pub(crate) fn claude_repeats_agents_problem(&self) -> Option<String> {
+        let rendered = self.rendered_sections("claude").ok()?;
+        let repeated = self
+            .composition("claude")
+            .ok()?
+            .iter()
+            .filter(|id| !rendered.contains(id))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        (!repeated.is_empty()).then(|| {
+            format!(
+                "the claude target lists Sections {} of the agents target; CLAUDE.md imports AGENTS.md and leaves them out, so remove them from [targets.claude] sections in {}",
+                repeated.join(", "),
+                self.manifest_path.display()
+            )
+        })
     }
 
     pub(crate) fn inspect(&self, id: &str) -> Result<TargetView, String> {
@@ -283,8 +320,8 @@ impl Workspace {
             status,
             diff,
             section_paths: self
-                .composition(id)?
-                .iter()
+                .rendered_sections(id)?
+                .into_iter()
                 .map(|id| self.section_path(id).unwrap())
                 .collect(),
             difference,
@@ -462,19 +499,52 @@ pub(crate) fn adopt(root: &Path, id: &str) -> Result<Workspace, String> {
     if section_path.exists() {
         return Err(format!("refusing to overwrite {}", section_path.display()));
     }
-    let appended = format!(
-        "{}\n[[sections]]\nid = \"{id}\"\nname = \"{}\"\npath = \"{section_relative}\"\n\n[targets.{id}]\nsections = [\"{id}\"]\n",
-        workspace.source.trim_end(),
-        target_display_name(id)
-    );
+    // Beside a managed agents target, CLAUDE.md renders as the import plus its own Section.
+    let imports_agents = claude_imports_agents(&workspace.manifest, id);
+    let section = if imports_agents {
+        content
+            .strip_prefix(CLAUDE_AGENTS_IMPORT)
+            .ok_or_else(|| {
+                format!(
+                    "{} does not start with an @AGENTS.md line; beside the managed agents target, CLAUDE.md imports AGENTS.md and holds only Claude-only instructions",
+                    target.display()
+                )
+            })?
+            .trim_start_matches(['\r', '\n'])
+    } else {
+        content.as_str()
+    };
+    let appended = if section.is_empty() {
+        format!(
+            "{}\n[targets.{id}]\nsections = []\n",
+            workspace.source.trim_end()
+        )
+    } else {
+        format!(
+            "{}\n[[sections]]\nid = \"{id}\"\nname = \"{}\"\npath = \"{section_relative}\"\n\n[targets.{id}]\nsections = [\"{id}\"]\n",
+            workspace.source.trim_end(),
+            target_display_name(id)
+        )
+    };
     let parsed = parse_source(&appended)?;
-    let rendered = render_format_1(&[content.as_str()]);
+    let mut parts = Vec::new();
+    if imports_agents {
+        parts.push(CLAUDE_AGENTS_IMPORT);
+    }
+    if !section.is_empty() {
+        parts.push(section);
+    }
+    let rendered = render_format_1(&parts);
     if rendered.as_bytes() != content.as_bytes() {
         return Err("adoption render is not byte-identical; no files were changed".into());
     }
-    atomic_create(&section_path, content.as_bytes())?;
+    if !section.is_empty() {
+        atomic_create(&section_path, section.as_bytes())?;
+    }
     if let Err(error) = atomic_write(&manifest_path, appended.as_bytes()) {
-        let _ = fs::remove_file(&section_path);
+        if !section.is_empty() {
+            let _ = fs::remove_file(&section_path);
+        }
         return Err(error);
     }
     let loaded = Workspace::load(&manifest_path)?;
@@ -511,7 +581,8 @@ fn validate(manifest: &Manifest) -> Result<(), String> {
     }
     for (id, target) in &manifest.targets {
         target_filename(id)?;
-        if target.sections.is_empty() {
+        // An import-only CLAUDE.md is a complete render beside the agents target.
+        if target.sections.is_empty() && !claude_imports_agents(manifest, id) {
             return Err(format!(
                 "project target {id} must contain at least one Section"
             ));
@@ -588,7 +659,17 @@ fn read_sections(root: &Path, manifest: &Manifest) -> Result<IndexMap<String, Ar
     Ok(contents)
 }
 
-/// Supported Project targets and their root filenames; unknown target ids are errors.
+/// The line that opens a rendered `CLAUDE.md` beside an `agents` target. Claude expands it and
+/// loads `AGENTS.md` once; Grok does not expand imports and reads the line as text.
+const CLAUDE_AGENTS_IMPORT: &str = "@AGENTS.md\n";
+
+/// Whether target `id` renders as `CLAUDE.md` importing the managed root `AGENTS.md`.
+fn claude_imports_agents(manifest: &Manifest, id: &str) -> bool {
+    id == "claude" && manifest.targets.contains_key("agents")
+}
+
+/// Supported Project targets and their root filenames, `agents` first: it is the default
+/// Project target, and `claude` is written only when asked for or already present.
 pub(crate) const PROJECT_TARGETS: [(&str, &str); 2] =
     [("agents", "AGENTS.md"), ("claude", "CLAUDE.md")];
 
@@ -905,6 +986,42 @@ mod tests {
         let error = create_plan(repository.path(), "agents", "# Again\n").unwrap_err();
 
         assert_eq!(error, "project already manages agents");
+    }
+
+    #[test]
+    fn claude_adoption_beside_agents_keeps_the_import_out_of_its_section() {
+        for (claude, section) in [
+            ("@AGENTS.md\n\n# Claude\n", Some("# Claude\n")),
+            ("@AGENTS.md\n", None),
+        ] {
+            let repository = TempDir::new().unwrap();
+            fs::write(repository.path().join("AGENTS.md"), "# Shared\n").unwrap();
+            adopt(repository.path(), "agents").unwrap();
+
+            // A CLAUDE.md that copies AGENTS.md instead of importing it is not adopted.
+            fs::write(repository.path().join("CLAUDE.md"), "# Shared\n").unwrap();
+            assert!(
+                adopt(repository.path(), "claude")
+                    .unwrap_err()
+                    .contains("@AGENTS.md")
+            );
+
+            fs::write(repository.path().join("CLAUDE.md"), claude).unwrap();
+            let workspace = adopt(repository.path(), "claude").unwrap();
+            assert_eq!(
+                workspace.inspect("claude").unwrap().status,
+                ProjectTargetStatus::Current
+            );
+            assert_eq!(
+                workspace
+                    .composition("claude")
+                    .unwrap()
+                    .iter()
+                    .map(|id| workspace.section_content(id).unwrap().as_ref())
+                    .collect::<Vec<_>>(),
+                Vec::from_iter(section)
+            );
+        }
     }
 
     #[cfg(unix)]

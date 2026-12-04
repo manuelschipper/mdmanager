@@ -118,6 +118,10 @@ pub(super) struct Row {
 }
 
 impl Row {
+    pub(super) fn text(&self) -> &str {
+        &self.text
+    }
+
     fn offset(&self, width: u16) -> u16 {
         match self.alignment.unwrap_or(Alignment::Left) {
             Alignment::Left => 0,

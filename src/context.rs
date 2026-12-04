@@ -11,6 +11,9 @@ use crate::config::{GlobalConfig, Paths};
 use crate::deploy;
 use crate::git_worktree;
 
+pub(crate) mod grok;
+pub(crate) mod grok_hooks;
+
 /// Pi candidate order: the first existing file wins, even an empty override.
 pub(crate) const PI_INSTRUCTION_CANDIDATES: [&str; 5] = [
     "AGENTS.override.md",
@@ -27,7 +30,7 @@ pub(crate) enum ContextRuntime {
     Claude,
     Codex,
     Cursor,
-    CursorAgent,
+    Grok,
     Pi,
 }
 
@@ -36,7 +39,7 @@ impl ContextRuntime {
         Self::Claude,
         Self::Codex,
         Self::Cursor,
-        Self::CursorAgent,
+        Self::Grok,
         Self::Pi,
     ];
 
@@ -45,7 +48,7 @@ impl ContextRuntime {
             Self::Claude => "Claude",
             Self::Codex => "Codex",
             Self::Cursor => "Cursor editor",
-            Self::CursorAgent => "Cursor CLI",
+            Self::Grok => "Grok",
             Self::Pi => "Pi",
         }
     }
@@ -55,10 +58,10 @@ impl ContextRuntime {
             "claude" => Ok(Self::Claude),
             "codex" => Ok(Self::Codex),
             "cursor" => Ok(Self::Cursor),
-            "cursor-agent" => Ok(Self::CursorAgent),
+            "grok" => Ok(Self::Grok),
             "pi" => Ok(Self::Pi),
             _ => Err(format!(
-                "unknown runtime {raw}; expected claude, codex, cursor, cursor-agent, or pi"
+                "unknown runtime {raw}; expected claude, codex, cursor, grok, or pi"
             )),
         }
     }
@@ -68,7 +71,7 @@ impl ContextRuntime {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Cursor => "cursor",
-            Self::CursorAgent => "cursor-agent",
+            Self::Grok => "grok",
             Self::Pi => "pi",
         }
     }
@@ -179,6 +182,10 @@ pub(crate) struct Audit {
     pub(crate) summary: String,
     // Warnings are data; summary formatting belongs to the public CLI boundary.
     pub(crate) warnings: Vec<String>,
+    /// The hook files Grok runs, in its order, once `add_grok_hooks` observed them. `None`
+    /// for other runtimes, whose hooks Context does not report, and for the TUI's empty
+    /// placeholder while a runtime switch resolves on its reload worker.
+    pub(crate) hooks: Option<Vec<grok_hooks::GrokHookSource>>,
 }
 
 impl Audit {
@@ -200,15 +207,26 @@ impl Audit {
         let mut audit = match runtime {
             ContextRuntime::Claude => resolve_claude(&directory, paths),
             ContextRuntime::Codex => resolve_codex(&directory, paths),
-            ContextRuntime::Cursor | ContextRuntime::CursorAgent => {
-                resolve_cursor_agent(runtime, &directory, paths)
-            }
+            ContextRuntime::Cursor => resolve_cursor(&directory, paths),
+            ContextRuntime::Grok => grok::resolve_grok(&directory, paths),
             ContextRuntime::Pi => resolve_pi(&directory, paths),
         };
         if let Some(global) = global {
             annotate_managed(&mut audit, global);
         }
+        if runtime == ContextRuntime::Grok {
+            let warnings = grok::grok_duplicate_warnings(&audit, paths, global);
+            audit.warnings.extend(warnings);
+        }
         audit
+    }
+
+    /// Reads the hook files Grok runs for this Grok audit and adds their warnings. The TUI
+    /// calls it on its reload worker, since it reads and parses every hook file.
+    pub(crate) fn add_grok_hooks(&mut self, paths: &Paths) {
+        let (hooks, warnings) = grok_hooks::resolve_grok_hooks(&self.directory, paths);
+        self.hooks = Some(hooks);
+        self.warnings.extend(warnings);
     }
 
     pub(crate) fn add_claude_scan(
@@ -371,7 +389,7 @@ fn resolve_claude(directory: &Path, paths: &Paths) -> Audit {
     skip_agents_md_loaded_through_claude_md(&mut sources, paths);
     sort_sources(&mut sources);
 
-    let warnings = claude_settings_files(directory, paths)
+    let mut warnings = claude_settings_files(directory, paths)
         .into_iter()
         .filter(|path| path.starts_with(claude_managed_dir()))
         .filter_map(|path| {
@@ -388,12 +406,14 @@ fn resolve_claude(directory: &Path, paths: &Paths) -> Audit {
                     )
                 })
         })
-        .collect();
+        .collect::<Vec<_>>();
+    warnings.extend(claude_user_symlink_warning(&sources, paths, directory));
     let startup = sources
         .iter()
         .filter(|source| matches!(source.state, SourceState::Startup))
         .count();
     Audit {
+        hooks: None,
         runtime: ContextRuntime::Claude,
         directory: directory.to_owned(),
         sources,
@@ -674,7 +694,12 @@ fn annotate_claude_imports(sources: &mut [ContextSource], paths: &Paths) {
 /// Drops an AGENTS.md that a loading CLAUDE file already reads by symlink or import;
 /// Claude reads it once, through that CLAUDE file. A subfolder CLAUDE file loads only on
 /// demand, so it can hide only a subfolder AGENTS.md, never one that loads at startup.
+/// A user `CLAUDE.md` that is itself a symlink hides one only by import: Claude loads its
+/// target and a project AGENTS.md resolving to the same file twice (see
+/// `claude_user_symlink_warning`). A regular user file still hides an AGENTS.md symlinked to it.
 fn skip_agents_md_loaded_through_claude_md(sources: &mut Vec<ContextSource>, paths: &Paths) {
+    let user = claude_config_dir(paths).join("CLAUDE.md");
+    let user_is_symlink = claude_user_md_is_symlink(&user);
     let loaded_by = |nested: bool| {
         let mut loaded = HashSet::new();
         for source in sources.iter().filter(|source| {
@@ -686,9 +711,14 @@ fn skip_agents_md_loaded_through_claude_md(sources: &mut Vec<ContextSource>, pat
                     SourceState::Excluded(_) | SourceState::Shadowed(_)
                 )
         }) {
-            loaded.extend(
-                claude_loaded_paths(&source.path, &source.content, &paths.home).into_keys(),
-            );
+            let mut reads = claude_loaded_paths(&source.path, &source.content, &paths.home);
+            if user_is_symlink
+                && source.path == user
+                && let Ok(target) = fs::canonicalize(&source.path)
+            {
+                reads.remove(&target);
+            }
+            loaded.extend(reads.into_keys());
         }
         loaded
     };
@@ -701,6 +731,38 @@ fn skip_agents_md_loaded_through_claude_md(sources: &mut Vec<ContextSource>, pat
                     || source.group == SourceGroup::Nested && nested.contains(&path))
             })
     });
+}
+
+/// Whether the user `CLAUDE.md` is a symlink. Claude then reads it and any project AGENTS.md
+/// resolving to the same file separately; a regular user file is read once.
+fn claude_user_md_is_symlink(user: &Path) -> bool {
+    fs::symlink_metadata(user).is_ok_and(|metadata| metadata.file_type().is_symlink())
+}
+
+/// Warns when the user `CLAUDE.md` is a symlink resolving to the same file as an AGENTS.md that
+/// also loads at startup as a project file, such as `~/.claude/AGENTS.md` for a launch under
+/// home: Claude loads the same text twice, once per path.
+fn claude_user_symlink_warning(
+    sources: &[ContextSource],
+    paths: &Paths,
+    directory: &Path,
+) -> Option<String> {
+    let user = sources.iter().find(|source| {
+        source.path == claude_config_dir(paths).join("CLAUDE.md")
+            && source.state == SourceState::Startup
+            && claude_user_md_is_symlink(&source.path)
+    })?;
+    let target = fs::canonicalize(&user.path).ok()?;
+    let agents = sources.iter().find(|source| {
+        source.state == SourceState::Startup
+            && claude_filename_matches(&source.path, "AGENTS.md")
+            && fs::canonicalize(&source.path).ok().as_ref() == Some(&target)
+    })?;
+    Some(format!(
+        "Claude loads the same text twice: {} is a symlink to the same file as {}, which also loads as a project AGENTS.md",
+        user.display,
+        display_path(&agents.path, paths, directory)
+    ))
 }
 
 fn claude_loaded_paths(path: &Path, content: &str, home: &Path) -> HashMap<PathBuf, PathBuf> {
@@ -946,13 +1008,12 @@ fn has_claude_md(directory: &Path, exclusions: &[(String, glob::Pattern, PathBuf
 }
 
 /// Loaded `AGENTS.md` files a Claude write would displace under the default
-/// **Project instructions** setting. Project supplies whether its Claude Sections
-/// cover its managed root AGENTS.md, including before that file exists.
+/// **Project instructions** setting. An `AGENTS.md` that `content` imports, even one that
+/// does not exist yet, is kept rather than displaced.
 pub(crate) fn agents_md_displaced_by_claude(
     claude_path: &Path,
     content: &str,
     paths: &Paths,
-    managed_agents_covered: Option<bool>,
 ) -> Vec<PathBuf> {
     let directory = claude_path.parent().unwrap();
     if claude_instruction_files(directory, paths) != ClaudeInstructionFiles::ClaudeMdOrAgentsMd
@@ -989,18 +1050,6 @@ pub(crate) fn agents_md_displaced_by_claude(
         }
     }
     loaded.retain(|canonical, _| regular_file(canonical) && !retained.contains(canonical));
-    if let Some(covered) = managed_agents_covered {
-        let agents = directory.join("AGENTS.md");
-        let canonical = if agents.exists() {
-            fs::canonicalize(&agents).unwrap()
-        } else {
-            fs::canonicalize(directory).unwrap().join("AGENTS.md")
-        };
-        loaded.remove(&canonical);
-        if !covered && !rendered.contains_key(&canonical) {
-            loaded.insert(canonical, agents);
-        }
-    }
     let mut displaced = loaded.into_values().collect::<Vec<_>>();
     displaced.sort();
     displaced
@@ -1102,6 +1151,7 @@ fn resolve_codex(directory: &Path, paths: &Paths) -> Audit {
         .count();
     let used = settings.max_bytes.saturating_sub(remaining);
     Audit {
+        hooks: None,
         runtime: ContextRuntime::Codex,
         directory: directory.to_owned(),
         sources,
@@ -1114,21 +1164,20 @@ fn resolve_codex(directory: &Path, paths: &Paths) -> Audit {
 }
 
 /// Cursor includes only the first 100 KiB of each instruction Markdown file's decoded text.
-const CURSOR_AGENT_MAX_MARKDOWN_BYTES: usize = 100 * 1024;
+const CURSOR_MAX_MARKDOWN_BYTES: usize = 100 * 1024;
 
 /// Cursor's per-directory Markdown collection order.
-const CURSOR_AGENT_MARKDOWN: [&str; 3] = ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md"];
+const CURSOR_MARKDOWN: [&str; 3] = ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md"];
 
-/// Cursor's agent rule loader, observed in `cursor-agent` 2026.10.16 and the Cursor 3.25.9
-/// editor's bundled agent; Cursor documents only root `AGENTS.md`, `CLAUDE.md` and
-/// `.cursor/rules`. Every directory from the launch directory (the editor's workspace folder) up
-/// to the filesystem root contributes, so files above the project, such as
-/// `~/.cursor/rules/*.mdc`, load too. Subfolder files below the launch directory attach on demand
-/// and are not scanned. The editor keeps duplicate Markdown and loads `CLAUDE.md` and
+/// The Cursor editor's agent rule loader, observed in the Cursor 3.25.9 editor's bundled agent;
+/// Cursor documents only root `AGENTS.md`, `CLAUDE.md` and `.cursor/rules`. Every directory from
+/// the workspace folder up to the filesystem root contributes, so files above the project, such
+/// as `~/.cursor/rules/*.mdc`, load too. Subfolder files below the workspace folder attach on
+/// demand and are not scanned. The editor keeps duplicate Markdown and loads `CLAUDE.md` and
 /// `CLAUDE.local.md` only when its third-party setting is on, which Context cannot read.
-fn resolve_cursor_agent(runtime: ContextRuntime, directory: &Path, paths: &Paths) -> Audit {
-    // Cursor CLI asks Git for the project root and falls back to the launch directory. Git
-    // reports a resolved path; keep the launch directory's spelling for display.
+fn resolve_cursor(directory: &Path, paths: &Paths) -> Audit {
+    // Cursor asks Git for the project root and falls back to the workspace folder. Git reports a
+    // resolved path; keep the workspace folder's spelling for display.
     let root = git_worktree::worktree_root(directory).map_or_else(
         |_| directory.to_owned(),
         |root| {
@@ -1138,38 +1187,16 @@ fn resolve_cursor_agent(runtime: ContextRuntime, directory: &Path, paths: &Paths
                 .map_or(root, Path::to_owned)
         },
     );
-    let markdown = directory
-        .ancestors()
-        .flat_map(|ancestor| CURSOR_AGENT_MARKDOWN.map(|name| ancestor.join(name)))
-        .filter(|path| regular_file(path))
-        .map(|path| {
-            let text = cursor_agent_read(&path);
-            (path, text)
-        })
-        .collect::<Vec<_>>();
-    let cli = runtime == ContextRuntime::CursorAgent;
-    let mut states = cursor_agent_markdown_states(&markdown, cli);
-    if !cli {
-        for ((path, _), state) in markdown.iter().zip(&mut states) {
-            if !path.ends_with("AGENTS.md")
-                && matches!(state, SourceState::Startup | SourceState::Truncated { .. })
-            {
-                *state = SourceState::Ambiguous(
-                    "loaded only when Cursor's third-party extensibility setting is on".into(),
-                );
-            }
-        }
-    }
 
     let mut sources = Vec::new();
     let rules = root.join(".cursorrules");
     if regular_file(&rules) {
-        let (state, content) = match cursor_agent_read(&rules) {
+        let (state, content) = match cursor_read(&rules) {
             Ok(text) => (SourceState::Startup, text),
             Err(state) => (state, String::new()),
         };
         let scope = scope_for(&root, directory);
-        push_cursor_agent_source(
+        push_cursor_source(
             &mut sources,
             &rules,
             scope,
@@ -1179,12 +1206,12 @@ fn resolve_cursor_agent(runtime: ContextRuntime, directory: &Path, paths: &Paths
             directory,
         );
     }
-    // Cursor CLI collects from the launch directory upward: each directory's rules first, then
-    // its Markdown in `CURSOR_AGENT_MARKDOWN` order.
+    // Cursor collects from the workspace folder upward: each directory's rules first, then its
+    // Markdown in `CURSOR_MARKDOWN` order.
     for ancestor in directory.ancestors() {
         for rule in cursor_rule_files(&ancestor.join(".cursor/rules")) {
-            let (state, content) = match cursor_agent_read(&rule) {
-                Ok(text) => (cursor_agent_rule_state(&text), text),
+            let (state, content) = match cursor_read(&rule) {
+                Ok(text) => (cursor_rule_state(&text), text),
                 Err(state) => (state, String::new()),
             };
             let scope = if ancestor == paths.home {
@@ -1192,7 +1219,7 @@ fn resolve_cursor_agent(runtime: ContextRuntime, directory: &Path, paths: &Paths
             } else {
                 "project rule"
             };
-            push_cursor_agent_source(
+            push_cursor_source(
                 &mut sources,
                 &rule,
                 scope.to_owned(),
@@ -1202,20 +1229,25 @@ fn resolve_cursor_agent(runtime: ContextRuntime, directory: &Path, paths: &Paths
                 directory,
             );
         }
-        for ((path, text), state) in markdown.iter().zip(&states) {
-            if path.parent() == Some(ancestor) {
-                let content = text.as_ref().cloned().unwrap_or_default();
-                let scope = scope_for(ancestor, directory);
-                push_cursor_agent_source(
-                    &mut sources,
-                    path,
-                    scope,
-                    state.clone(),
-                    content,
-                    paths,
-                    directory,
-                );
+        for path in CURSOR_MARKDOWN.map(|name| ancestor.join(name)) {
+            if !regular_file(&path) {
+                continue;
             }
+            let (state, content) = match cursor_read(&path) {
+                Ok(text) => (cursor_markdown_state(&text), text),
+                Err(state) => (state, String::new()),
+            };
+            let state = if !path.ends_with("AGENTS.md")
+                && matches!(state, SourceState::Startup | SourceState::Truncated { .. })
+            {
+                SourceState::Ambiguous(
+                    "loaded only when Cursor's third-party extensibility setting is on".into(),
+                )
+            } else {
+                state
+            };
+            let scope = scope_for(ancestor, directory);
+            push_cursor_source(&mut sources, &path, scope, state, content, paths, directory);
         }
     }
 
@@ -1230,7 +1262,8 @@ fn resolve_cursor_agent(runtime: ContextRuntime, directory: &Path, paths: &Paths
         })
         .count();
     Audit {
-        runtime,
+        hooks: None,
+        runtime: ContextRuntime::Cursor,
         directory: directory.to_owned(),
         sources,
         warnings: Vec::new(),
@@ -1240,55 +1273,10 @@ fn resolve_cursor_agent(runtime: ContextRuntime, directory: &Path, paths: &Paths
     }
 }
 
-/// With `dedup`, as in the Cursor CLI, a Markdown file whose file identity or trimmed loaded body
-/// (after truncation) matches one already kept is dropped. Winners are chosen from the highest
-/// directory down, `AGENTS.md` first within a directory; this does not change the collection order.
-fn cursor_agent_markdown_states(
-    markdown: &[(PathBuf, Result<String, SourceState>)],
-    dedup: bool,
-) -> Vec<SourceState> {
-    let mut states = markdown
-        .iter()
-        .map(|(_, text)| text.as_ref().err().cloned())
-        .collect::<Vec<_>>();
-    let mut order = (0..markdown.len())
-        .filter(|index| markdown[*index].1.is_ok())
-        .collect::<Vec<_>>();
-    order.sort_by_key(|index| {
-        let path = &markdown[*index].0;
-        (path.components().count(), !path.ends_with("AGENTS.md"))
-    });
-    let mut kept: Vec<(&Path, String)> = Vec::new();
-    for index in order {
-        let (path, Ok(text)) = &markdown[index] else {
-            continue;
-        };
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy())
-            .unwrap_or_default();
-        let (body, state) = cursor_agent_body(text, &name);
-        let body = body.trim().to_owned();
-        states[index] =
-            Some(
-                match kept.iter().filter(|_| dedup).find(|(other, other_body)| {
-                    *other_body == body || priority_same_file(path, other)
-                }) {
-                    Some((original, _)) => SourceState::Shadowed(original.to_path_buf()),
-                    None => {
-                        kept.push((path, body));
-                        state
-                    }
-                },
-            );
-    }
-    states.into_iter().flatten().collect()
-}
-
-fn cursor_agent_read(path: &Path) -> Result<String, SourceState> {
+fn cursor_read(path: &Path) -> Result<String, SourceState> {
     fs::read(path)
         .map_err(|error| SourceState::Unreadable(error.to_string()))
-        .and_then(|bytes| cursor_agent_text(&bytes))
+        .and_then(|bytes| cursor_text(&bytes))
 }
 
 /// Cursor's text reader for instruction Markdown and rules: it skips files it detects as
@@ -1296,7 +1284,7 @@ fn cursor_agent_read(path: &Path) -> Result<String, SourceState> {
 /// to LF when at least 5% of line endings are CRLF. UTF-8 counts line endings across the file;
 /// UTF-16 counts them in its first 8 KiB only. Its statistical detection of BOM-less UTF-16 and
 /// legacy encodings is not modeled; such files are read as lossy UTF-8.
-fn cursor_agent_text(bytes: &[u8]) -> Result<String, SourceState> {
+fn cursor_text(bytes: &[u8]) -> Result<String, SourceState> {
     const SAMPLE_BYTES: usize = 8192;
     let utf16 = |bytes: &[u8], decode: fn([u8; 2]) -> u16| {
         let units = bytes
@@ -1344,30 +1332,23 @@ fn mostly_crlf(text: &str) -> bool {
     newlines > 0 && text.matches("\r\n").count() * 100 >= newlines * 5
 }
 
-/// The body Cursor loads for an instruction Markdown file, with its truncation notice.
-fn cursor_agent_body(text: &str, name: &str) -> (String, SourceState) {
-    if text.len() <= CURSOR_AGENT_MAX_MARKDOWN_BYTES {
-        return (text.to_owned(), SourceState::Startup);
+/// Cursor cuts decoded instruction Markdown at 100 KiB on a UTF-8 boundary.
+fn cursor_markdown_state(text: &str) -> SourceState {
+    if text.len() <= CURSOR_MAX_MARKDOWN_BYTES {
+        return SourceState::Startup;
     }
-    let mut included = CURSOR_AGENT_MAX_MARKDOWN_BYTES;
+    let mut included = CURSOR_MAX_MARKDOWN_BYTES;
     while !text.is_char_boundary(included) {
         included -= 1;
     }
-    let notice = format!(
-        "[truncated: {name} is {} KB; only the first 100 KB is included]",
-        (text.len() as f64 / 1024.0).round()
-    );
-    (
-        format!("{}\n\n{notice}", &text[..included]),
-        SourceState::Truncated {
-            included,
-            total: text.len(),
-        },
-    )
+    SourceState::Truncated {
+        included,
+        total: text.len(),
+    }
 }
 
 /// Pushes a source with Cursor's decoded text, which a strict UTF-8 reread would lose.
-fn push_cursor_agent_source(
+fn push_cursor_source(
     sources: &mut Vec<ContextSource>,
     path: &Path,
     scope: String,
@@ -1388,7 +1369,7 @@ fn push_cursor_agent_source(
     });
 }
 
-enum CursorAgentValue {
+enum CursorRuleValue {
     Bool(bool),
     Text(String),
     List(Vec<String>),
@@ -1397,7 +1378,7 @@ enum CursorAgentValue {
 /// Port of Cursor's rule header parser. It accepts a header after leading whitespace, needs
 /// some text, even a newline, after the closing `---`, types only unquoted `true`/`false` as
 /// booleans, reads list items only when indented, and lets a repeated key win.
-fn cursor_agent_rule_state(content: &str) -> SourceState {
+fn cursor_rule_state(content: &str) -> SourceState {
     let trimmed = content.trim_start();
     let parts = trimmed
         .split("---")
@@ -1408,16 +1389,16 @@ fn cursor_agent_rule_state(content: &str) -> SourceState {
             "Cursor skips rules that lack a `---` header with text after it".into(),
         );
     }
-    let mut fields: HashMap<String, CursorAgentValue> = HashMap::new();
+    let mut fields: HashMap<String, CursorRuleValue> = HashMap::new();
     let mut in_metadata = false;
     let mut list: Option<String> = None;
     for line in parts[0].trim().split('\n') {
         let line = line.strip_suffix('\r').unwrap_or(line);
         if let Some(key) = &list
-            && let Some(item) = cursor_agent_list_item(line)
+            && let Some(item) = cursor_rule_list_item(line)
         {
-            if let Some(CursorAgentValue::List(items)) = fields.get_mut(key) {
-                items.push(cursor_agent_unquote(item).to_owned());
+            if let Some(CursorRuleValue::List(items)) = fields.get_mut(key) {
+                items.push(cursor_rule_unquote(item).to_owned());
             }
             continue;
         }
@@ -1428,9 +1409,9 @@ fn cursor_agent_rule_state(content: &str) -> SourceState {
             let (key, value) = (format!("metadata.{}", key.trim()), value.trim());
             list = value.is_empty().then(|| key.clone());
             let value = if value.is_empty() {
-                CursorAgentValue::List(Vec::new())
+                CursorRuleValue::List(Vec::new())
             } else {
-                cursor_agent_scalar(value)
+                cursor_rule_scalar(value)
             };
             fields.insert(key, value);
             continue;
@@ -1444,22 +1425,19 @@ fn cursor_agent_rule_state(content: &str) -> SourceState {
         if value.is_empty() && key == "metadata" {
             in_metadata = true;
         } else if value.is_empty() && key == "globs" {
-            fields.insert(key.into(), CursorAgentValue::List(Vec::new()));
+            fields.insert(key.into(), CursorRuleValue::List(Vec::new()));
             list = Some(key.into());
         } else {
-            fields.insert(key.into(), cursor_agent_scalar(value));
+            fields.insert(key.into(), cursor_rule_scalar(value));
         }
     }
 
-    if matches!(
-        fields.get("alwaysApply"),
-        Some(CursorAgentValue::Bool(true))
-    ) {
+    if matches!(fields.get("alwaysApply"), Some(CursorRuleValue::Bool(true))) {
         return SourceState::Startup;
     }
     let globs = match fields.get("globs") {
-        Some(CursorAgentValue::Text(raw)) => cursor_agent_globs(raw),
-        Some(CursorAgentValue::List(items)) => items
+        Some(CursorRuleValue::Text(raw)) => cursor_rule_globs(raw),
+        Some(CursorRuleValue::List(items)) => items
             .iter()
             .map(|item| item.trim().to_owned())
             .filter(|item| !item.is_empty())
@@ -1469,7 +1447,7 @@ fn cursor_agent_rule_state(content: &str) -> SourceState {
     if !globs.is_empty() {
         return SourceState::Conditional(format!("declares globs: {}", globs.join(", ")));
     }
-    if let Some(CursorAgentValue::Text(description)) = fields.get("description")
+    if let Some(CursorRuleValue::Text(description)) = fields.get("description")
         && !description.trim().is_empty()
     {
         return SourceState::Relevant(format!(
@@ -1479,15 +1457,15 @@ fn cursor_agent_rule_state(content: &str) -> SourceState {
     SourceState::Relevant("loaded when explicitly selected in Cursor".into())
 }
 
-fn cursor_agent_scalar(value: &str) -> CursorAgentValue {
+fn cursor_rule_scalar(value: &str) -> CursorRuleValue {
     match value {
-        "true" => CursorAgentValue::Bool(true),
-        "false" => CursorAgentValue::Bool(false),
-        _ => CursorAgentValue::Text(cursor_agent_unquote(value).to_owned()),
+        "true" => CursorRuleValue::Bool(true),
+        "false" => CursorRuleValue::Bool(false),
+        _ => CursorRuleValue::Text(cursor_rule_unquote(value).to_owned()),
     }
 }
 
-fn cursor_agent_unquote(value: &str) -> &str {
+fn cursor_rule_unquote(value: &str) -> &str {
     ['"', '\'']
         .into_iter()
         .find_map(|quote| value.strip_prefix(quote)?.strip_suffix(quote))
@@ -1495,7 +1473,7 @@ fn cursor_agent_unquote(value: &str) -> &str {
 }
 
 /// An indented `- item` line; Cursor ignores unindented list items.
-fn cursor_agent_list_item(line: &str) -> Option<&str> {
+fn cursor_rule_list_item(line: &str) -> Option<&str> {
     let rest = line.trim_start();
     let after = rest.strip_prefix('-').filter(|_| rest.len() < line.len())?;
     let item = after.trim_start();
@@ -1503,7 +1481,7 @@ fn cursor_agent_list_item(line: &str) -> Option<&str> {
 }
 
 /// Splits a `globs` string on commas outside `{...}` alternatives, as Cursor does.
-fn cursor_agent_globs(raw: &str) -> Vec<String> {
+fn cursor_rule_globs(raw: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let (mut start, mut depth) = (0, 0_usize);
     for (index, character) in raw.char_indices() {
@@ -1649,6 +1627,7 @@ fn resolve_pi(directory: &Path, paths: &Paths) -> Audit {
         .filter(|source| matches!(source.state, SourceState::Startup))
         .count();
     Audit {
+        hooks: None,
         runtime: ContextRuntime::Pi,
         directory: directory.to_owned(),
         sources,
@@ -2346,7 +2325,7 @@ mod tests {
         ));
         assert_eq!(state(&audit, &cwd.join("docs/AGENTS.md")), None);
         assert_eq!(
-            agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "claude", &home, None),
+            agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "claude", &home),
             [root.join("AGENTS.md"), cwd.join("AGENTS.md")]
         );
         fs::write(cwd.join("docs/shared.md"), "@../AGENTS.md").unwrap();
@@ -2361,20 +2340,19 @@ mod tests {
             "@docs/third.md",
         ] {
             assert_eq!(
-                agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), content, &home, None),
+                agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), content, &home),
                 [root.join("AGENTS.md")]
             );
         }
         assert_eq!(
-            agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "@../AGENTS.md", &home, None),
+            agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "@../AGENTS.md", &home),
             [cwd.join("AGENTS.md")]
         );
         assert!(
             agents_md_displaced_by_claude(
                 &cwd.join("CLAUDE.md"),
                 "@AGENTS.md\n@../AGENTS.md",
-                &home,
-                None
+                &home
             )
             .is_empty()
         );
@@ -2382,8 +2360,7 @@ mod tests {
             agents_md_displaced_by_claude(
                 &cwd.join("CLAUDE.md"),
                 "`@AGENTS.md`\n<!-- @../AGENTS.md -->\n@docs/fourth.md",
-                &home,
-                None
+                &home
             ),
             [root.join("AGENTS.md"), cwd.join("AGENTS.md")]
         );
@@ -2402,9 +2379,7 @@ mod tests {
             Some(SourceState::Shadowed(root.join("CLAUDE.local.md")))
         );
         assert_eq!(state(&audit, &cwd.join("lib/AGENTS.md")), None);
-        assert!(
-            agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "claude", &home, None).is_empty()
-        );
+        assert!(agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "claude", &home).is_empty());
 
         // An AGENTS.md that a CLAUDE.md imports is read once, through the import.
         fs::write(cwd.join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
@@ -2414,11 +2389,11 @@ mod tests {
             source.path == cwd.join("CLAUDE.md") && source.imports == [cwd.join("AGENTS.md")]
         }));
         assert_eq!(
-            agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "claude", &home, None),
+            agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "claude", &home),
             [cwd.join("AGENTS.md")]
         );
         assert!(
-            agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "@docs/shared.md", &home, None)
+            agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "@docs/shared.md", &home)
                 .is_empty()
         );
         #[cfg(unix)]
@@ -2426,15 +2401,66 @@ mod tests {
             fs::rename(cwd.join("AGENTS.md"), cwd.join("docs/agents-src.md")).unwrap();
             std::os::unix::fs::symlink("docs/agents-src.md", cwd.join("AGENTS.md")).unwrap();
             assert_eq!(
-                agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "claude", &home, None),
+                agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "claude", &home),
                 [cwd.join("AGENTS.md")]
             );
         }
         // Another startup Claude file keeps the imported instructions loaded.
         fs::write(root.join("CLAUDE.local.md"), "@app/AGENTS.md").unwrap();
-        assert!(
-            agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "claude", &home, None).is_empty()
-        );
+        assert!(agents_md_displaced_by_claude(&cwd.join("CLAUDE.md"), "claude", &home).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_loads_a_user_claude_md_symlinked_to_home_agents_md_twice() {
+        let temp = TempDir::new().unwrap();
+        let home = paths(temp.path());
+        let cwd = temp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(temp.path().join(".claude")).unwrap();
+        let user = temp.path().join(".claude/CLAUDE.md");
+        let agents = temp.path().join(".claude/AGENTS.md");
+        fs::write(&agents, "shared").unwrap();
+        std::os::unix::fs::symlink("AGENTS.md", &user).unwrap();
+        let startup = |audit: &Audit| {
+            audit
+                .sources
+                .iter()
+                .filter(|source| source.state == SourceState::Startup)
+                .map(|source| source.path.clone())
+                .collect::<Vec<_>>()
+        };
+
+        // Under home, Claude reads the user file and the ancestor .claude/AGENTS.md separately.
+        let audit = Audit::resolve(ContextRuntime::Claude, &cwd, &home, None);
+        assert_eq!(startup(&audit), [user.clone(), agents.clone()]);
+        assert_eq!(audit.warnings.len(), 1);
+
+        // Both linked to a third file still load twice.
+        let shared = temp.path().join("shared.md");
+        fs::rename(&agents, &shared).unwrap();
+        std::os::unix::fs::symlink(&shared, &agents).unwrap();
+        fs::remove_file(&user).unwrap();
+        std::os::unix::fs::symlink(&shared, &user).unwrap();
+        let audit = Audit::resolve(ContextRuntime::Claude, &cwd, &home, None);
+        assert_eq!(startup(&audit), [user.clone(), agents.clone()]);
+        assert_eq!(audit.warnings.len(), 1);
+
+        // An import instead of a symlink loads the AGENTS.md once.
+        fs::remove_file(&user).unwrap();
+        fs::write(&user, "@AGENTS.md").unwrap();
+        let audit = Audit::resolve(ContextRuntime::Claude, &cwd, &home, None);
+        assert_eq!(startup(&audit), std::slice::from_ref(&user));
+        assert!(audit.warnings.is_empty());
+
+        // A regular user file is read once even when a project AGENTS.md links to it.
+        fs::remove_file(&agents).unwrap();
+        fs::write(&user, "user").unwrap();
+        let project_agents = cwd.join("AGENTS.md");
+        std::os::unix::fs::symlink(&user, &project_agents).unwrap();
+        let audit = Audit::resolve(ContextRuntime::Claude, &cwd, &home, None);
+        assert_eq!(startup(&audit), [user]);
+        assert!(audit.warnings.is_empty());
     }
 
     #[test]
@@ -2830,16 +2856,14 @@ mod tests {
                 source.path == child.join("AGENTS.md")
                     && matches!(source.state, SourceState::Nested(_))
             }));
-            assert!(
-                agents_md_displaced_by_claude(&cwd.join(name), "claude", &home, None).is_empty()
-            );
+            assert!(agents_md_displaced_by_claude(&cwd.join(name), "claude", &home).is_empty());
             let replacement = if name == "CLAUDE.local.md" {
                 "CLAUDE.md"
             } else {
                 "CLAUDE.local.md"
             };
             assert_eq!(
-                agents_md_displaced_by_claude(&cwd.join(replacement), "claude", &home, None),
+                agents_md_displaced_by_claude(&cwd.join(replacement), "claude", &home),
                 [cwd.join("AGENTS.md")]
             );
 
@@ -3327,7 +3351,7 @@ mod tests {
         // The CLI would drop this duplicate; the editor loads both.
         fs::write(cwd.join("AGENTS.md"), "same agents").unwrap();
         fs::write(root.join("AGENTS.override.md"), "not Cursor").unwrap();
-        fs::write(root.join("CLAUDE.md"), "Cursor CLI").unwrap();
+        fs::write(root.join("CLAUDE.md"), "Claude file").unwrap();
         fs::write(
             root.join(".cursor/rules/always.mdc"),
             "---\nalwaysApply: true\n---\nalways\n",
@@ -3385,8 +3409,7 @@ mod tests {
     }
 
     #[test]
-    fn cursor_agent_reports_the_cli_load_chain() {
-        use std::os::unix::fs::symlink;
+    fn cursor_editor_decodes_markdown_and_parses_rule_headers() {
         use std::process::Command;
 
         let temp = TempDir::new().unwrap();
@@ -3402,22 +3425,18 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        fs::write(temp.path().join("AGENTS.md"), "cursor-agent fixture: above").unwrap();
-        fs::write(root.join("AGENTS.md"), "cursor-agent fixture:\nroot\n").unwrap();
-        symlink(root.join("AGENTS.md"), root.join("CLAUDE.md")).unwrap();
+        fs::write(temp.path().join("AGENTS.md"), "above").unwrap();
         // The cut lands inside a two-byte character and backs up to its start.
-        let mut local = "a".repeat(CURSOR_AGENT_MAX_MARKDOWN_BYTES - 1);
-        local.push_str("é and more");
-        fs::write(root.join("CLAUDE.local.md"), &local).unwrap();
+        let mut long = "a".repeat(CURSOR_MAX_MARKDOWN_BYTES - 1);
+        long.push_str("é and more");
+        fs::write(root.join("AGENTS.md"), &long).unwrap();
         fs::write(root.join(".cursorrules"), "legacy").unwrap();
         // Only the Git root's .cursorrules loads.
         fs::write(cwd.join(".cursorrules"), "not loaded").unwrap();
-        // CRLF is normalized before duplicates are compared.
-        fs::write(cwd.join("CLAUDE.md"), "cursor-agent fixture:\r\nroot\r\n").unwrap();
         // Invalid UTF-8 past the cut must not stop the audit.
         fs::write(
             cwd.join("CLAUDE.local.md"),
-            vec![0x80; CURSOR_AGENT_MAX_MARKDOWN_BYTES + 1],
+            vec![0x80; CURSOR_MAX_MARKDOWN_BYTES + 1],
         )
         .unwrap();
         fs::write(cwd.join("AGENTS.md"), b"binary\0instructions").unwrap();
@@ -3452,7 +3471,7 @@ mod tests {
         fs::create_dir_all(temp.path().join("utf16")).unwrap();
         fs::write(temp.path().join("utf16/AGENTS.md"), utf16).unwrap();
         let utf16_audit = Audit::resolve(
-            ContextRuntime::CursorAgent,
+            ContextRuntime::Cursor,
             &temp.path().join("utf16"),
             &paths(temp.path()),
             None,
@@ -3461,19 +3480,18 @@ mod tests {
             source.path == temp.path().join("utf16/AGENTS.md")
                 && source.state
                     == SourceState::Truncated {
-                        included: CURSOR_AGENT_MAX_MARKDOWN_BYTES,
+                        included: CURSOR_MAX_MARKDOWN_BYTES,
                         total: mixed.len(),
                     }
         }));
 
-        let audit = Audit::resolve(ContextRuntime::CursorAgent, &cwd, &paths(temp.path()), None);
+        let audit = Audit::resolve(ContextRuntime::Cursor, &cwd, &paths(temp.path()), None);
         let position = |path: PathBuf| audit.sources.iter().position(|source| source.path == path);
         let state = |path: PathBuf| position(path).map(|index| audit.sources[index].state.clone());
         let rule = |name: &str| state(root.join(".cursor/rules").join(name));
 
         for path in [
             temp.path().join("AGENTS.md"),
-            root.join("AGENTS.md"),
             root.join(".cursorrules"),
             root.join(".cursor/rules/leading-blank.mdc"),
             root.join(".cursor/rules/bom.mdc"),
@@ -3481,22 +3499,16 @@ mod tests {
             assert_eq!(state(path), Some(SourceState::Startup));
         }
         assert_eq!(
-            state(root.join("CLAUDE.local.md")),
+            state(root.join("AGENTS.md")),
             Some(SourceState::Truncated {
-                included: CURSOR_AGENT_MAX_MARKDOWN_BYTES - 1,
-                total: local.len(),
+                included: CURSOR_MAX_MARKDOWN_BYTES - 1,
+                total: long.len(),
             })
         );
         assert!(matches!(
             state(cwd.join("CLAUDE.local.md")),
-            Some(SourceState::Truncated { .. })
+            Some(SourceState::Ambiguous(_))
         ));
-        for path in [root.join("CLAUDE.md"), cwd.join("CLAUDE.md")] {
-            assert_eq!(
-                state(path),
-                Some(SourceState::Shadowed(root.join("AGENTS.md")))
-            );
-        }
         for path in [
             cwd.join("AGENTS.md"),
             root.join(".cursor/rules/bare.mdc"),
@@ -3521,8 +3533,8 @@ mod tests {
         );
         assert_eq!(state(cwd.join(".cursorrules")), None);
         assert_eq!(state(cwd.join("sub/AGENTS.md")), None);
-        // Collection runs from the launch directory upward.
-        assert!(position(cwd.join("CLAUDE.md")) < position(root.join("AGENTS.md")));
+        // Collection runs from the workspace folder upward.
+        assert!(position(cwd.join("CLAUDE.local.md")) < position(root.join("AGENTS.md")));
         assert!(position(root.join("AGENTS.md")) < position(temp.path().join("AGENTS.md")));
     }
 

@@ -13,8 +13,8 @@ mdmanager render PROFILE TARGET            Print a global document
 mdmanager diff PROFILE TARGET              Show a global target difference
 mdmanager apply [PROFILE] [--yes] [--force] Apply a Profile's targets
 
-mdmanager project create TARGET --from FILE [--yes]
-mdmanager project adopt TARGET [--yes]
+mdmanager project create [TARGET] --from FILE [--yes]
+mdmanager project adopt [TARGET] [--yes]
 mdmanager project render TARGET
 mdmanager project diff TARGET
 mdmanager project apply [TARGET] [--yes]
@@ -30,15 +30,19 @@ mdmanager local restore RUNTIME [--yes]
 ```
 
 `context`, `docs`, the TUI, and Project commands need no personal configuration. Context accepts
-`claude` (default), `codex`, `cursor` (editor), `cursor-agent` (CLI), or `pi`; JSON reports the same
-resolution details.
+`claude` (default), `codex`, `cursor` (editor), `grok`, or `pi`; JSON reports the same resolution
+details.
 
-`init` accepts Global targets `claude`, `codex`, `cursor`, and `pi` and creates exactly those
-targets without deploying them. `cursor` is the rule `~/.cursor/rules/mdmanager.mdc`, which the
-Cursor CLI and editor load for projects below HOME. `apply PROFILE` writes that Profile's targets,
+`init` accepts Global targets `claude`, `codex`, `cursor`, `grok`, and `pi` and creates exactly
+those targets without deploying them. `cursor` is the rule `~/.cursor/rules/mdmanager.mdc`, which the
+Cursor editor loads for projects below HOME. `grok` is the user rule `~/.grok/rules/mdmanager.md`,
+which Grok loads in every folder. `apply PROFILE` writes that Profile's targets,
 not every catalog Target. With no arguments `init` creates only the Personal Section library.
 
-Project targets are `agents` (`AGENTS.md`) and `claude` (`CLAUDE.md`). Local targets render
+Project targets are `agents` (`AGENTS.md`, the default for `create` and `adopt`) and `claude`
+(`CLAUDE.md`). Beside `agents`, the rendered `CLAUDE.md` is an `@AGENTS.md` import plus the
+`claude` target's own Sections; Sections both targets list are left out of `CLAUDE.md`, and
+`project check` exits non-zero until the `claude` list drops them. Local targets render
 `AGENTS.override.md` and `CLAUDE.local.md`. `SECTION` names a Personal Section; Local compositions
 reference it without copying its Markdown.
 

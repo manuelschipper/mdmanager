@@ -16,7 +16,8 @@ mod overview;
 mod reload;
 
 use self::context_view::{
-    ContextEntry, ContextViewInput, SourceAbout, context_entries, render_context, render_source,
+    ContextEntry, ContextViewInput, SourceAbout, context_entries, context_warnings_text,
+    hook_source_summary, render_context, render_source,
 };
 use self::document::{
     COMPACT_WIDTH, DocumentState, LinePrompt, SearchPrompt, bounded, bounded_around,
@@ -39,7 +40,8 @@ use self::overview::{
     home_target_reference, render_home,
 };
 use self::reload::{
-    DirectoryListings, Observations, RefreshRequest, ReloadWatcher, WatchInput, WatchSignature,
+    DirectoryListings, Observations, RefreshNotice, RefreshRequest, ReloadWatcher, WatchInput,
+    WatchSignature,
 };
 use super::context_ui;
 use super::{ACTIVE_THEME, activate_theme, active_theme, reset_theme};
@@ -198,6 +200,7 @@ impl App {
             project_root: &self.project_root,
             scan_spinner: self.context.scan_spinner(),
             scan_status: &self.context.scan_status,
+            context_resolving: self.context.resolving,
         }
     }
 
@@ -436,7 +439,7 @@ impl App {
     // Tests refresh through the same worker the session uses and wait for its result.
     #[cfg(test)]
     fn reload_from_disk(&mut self) {
-        self.watcher.request_refresh(true);
+        self.watcher.request_refresh(RefreshNotice::WhenChanged);
         self.poll_reload();
         while self.watcher.is_pending() {
             std::thread::yield_now();
@@ -444,7 +447,17 @@ impl App {
         }
     }
 
-    // The selected Context source path, or whether the nested-files row is selected.
+    // Tests switch runtime and wait for the reload worker's audit, as the session does.
+    #[cfg(test)]
+    fn select_runtime_resolved(&mut self, index: usize) {
+        self.select_runtime(index);
+        while self.context.resolving {
+            std::thread::yield_now();
+            self.poll_reload();
+        }
+    }
+
+    // The selected Context source or hook file path, or whether the nested-files row is selected.
     fn context_selection(&self) -> (Option<PathBuf>, bool) {
         let entries = context_entries(&self.inspection.context, self.context_nested_expanded);
         match entries.get(self.context_entry_index) {
@@ -456,8 +469,18 @@ impl App {
                     .map(|source| source.path.clone()),
                 false,
             ),
+            Some(ContextEntry::Hook(index)) => (
+                self.inspection
+                    .context
+                    .hooks
+                    .as_ref()
+                    .and_then(|hooks| hooks.get(*index))
+                    .map(|source| source.path.clone()),
+                false,
+            ),
             Some(ContextEntry::Nested) => (None, true),
-            None => (None, false),
+            // Warnings sit first, where an unmatched selection returns.
+            Some(ContextEntry::Warnings) | None => (None, false),
         }
     }
 
@@ -466,12 +489,17 @@ impl App {
             .and_then(|path| {
                 context_entries(&self.inspection.context, self.context_nested_expanded)
                     .iter()
-                    .position(|entry| {
-                        matches!(
-                            entry,
-                            ContextEntry::Source(index)
-                                if self.inspection.context.sources[*index].path == path
-                        )
+                    .position(|entry| match entry {
+                        ContextEntry::Source(index) => {
+                            self.inspection.context.sources[*index].path == path
+                        }
+                        ContextEntry::Hook(index) => self
+                            .inspection
+                            .context
+                            .hooks
+                            .as_ref()
+                            .is_some_and(|hooks| hooks[*index].path == path),
+                        ContextEntry::Warnings | ContextEntry::Nested => false,
                     })
             })
             .or_else(|| {
@@ -728,6 +756,31 @@ impl App {
                 self.open(View::Source);
             }
             Some(ContextEntry::Nested) => self.context_nested_expanded ^= true,
+            Some(ContextEntry::Hook(index)) => {
+                let Some(source) = self
+                    .inspection
+                    .context
+                    .hooks
+                    .as_ref()
+                    .map(|hooks| &hooks[index])
+                else {
+                    return;
+                };
+                self.open(View::Info {
+                    kind: DiagnosticKind::General,
+                    title: format!("Grok hooks · {}", source.display),
+                    text: format!(
+                        "{}\n\nContents\n\n{}",
+                        hook_source_summary(source),
+                        source.content
+                    ),
+                });
+            }
+            Some(ContextEntry::Warnings) => self.open(View::Info {
+                kind: DiagnosticKind::General,
+                title: format!("{} warnings", self.inspection.context.runtime.label()),
+                text: context_warnings_text(&self.inspection, &self.project_root),
+            }),
             None => {}
         }
     }
@@ -782,15 +835,14 @@ impl App {
     }
 
     fn select_runtime(&mut self, index: usize) {
-        let (context, global) = (&mut self.context, self.global.as_ref());
-        context.select_runtime(index, global, self.watcher.topology());
+        // Resolving the runtime's audit and hook files waits for the reload worker, so the
+        // switch reads no file here. A running check of the previous runtime can no longer be
+        // accepted; a disk change it found is found and announced again by the requested
+        // refresh.
+        self.context.select_runtime(index);
         self.inspection.observe_context(self.context.audit.clone());
         self.source_about = None;
-        // Only the known-files half of the signature depends on the runtime. A running check
-        // of the previous runtime can no longer be accepted; a change it found is found again
-        // by the next one.
-        self.watcher.invalidate();
-        self.watcher.signature.observe_known(&self.inspection);
+        self.watcher.request_refresh(RefreshNotice::WhenChanged);
         self.context_entry_index = 0;
         self.context_nested_expanded = false;
         self.document.scroll = 0;
@@ -861,7 +913,7 @@ impl App {
 
 fn missing_project_text(id: &str) -> String {
     format!(
-        "{} does not exist in this project.\n\nThe TUI does not edit instructions. Ask your coding agent to run 'mdmanager docs start', inspect the repository, and create or adopt the appropriate project instructions.",
+        "{} does not exist in this project.\n\nAGENTS.md is the default Project file: Codex, Pi, Cursor and Grok read it, and Claude reads it when no CLAUDE.md is on the launch path. A Project CLAUDE.md is needed only for Claude-only instructions, and then imports AGENTS.md.\n\nThe TUI does not edit instructions. Ask your coding agent to run 'mdmanager docs start', inspect the repository, and create or adopt the appropriate project instructions.",
         project::target_filename(id).expect("validated Project target")
     )
 }
@@ -872,7 +924,7 @@ fn missing_local_text(target: local::ManagedTarget) -> String {
             "When created, it becomes the selected project instruction file for Pi and Codex instead of AGENTS.md."
         }
         local::ManagedTarget::Claude => {
-            "When created, Claude loads it after CLAUDE.md as additive project instructions."
+            "When created, Claude loads it after CLAUDE.md as additive project instructions. Grok loads it too unless a .gitignore rule ignores it: Grok does not honour the .git/info/exclude rule that keeps it out of Git."
         }
     };
     format!(
@@ -1043,7 +1095,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> SessionAction {
             app.document.render_mode = mode;
             match config::set_render(&app.paths, mode.name()) {
                 Ok(()) => {
-                    app.watcher.request_refresh(false);
+                    app.watcher.request_refresh(RefreshNotice::Quiet);
                     app.set_message(true, format!("Render mode saved · {}", mode.name()));
                 }
                 Err(error) => {
@@ -1707,6 +1759,7 @@ fn render_page(
                     project_root: &app.project_root,
                     scan_spinner: spinner,
                     scan_status: &app.context.scan_status,
+                    context_resolving: app.context.resolving,
                 },
                 &mut app.document,
                 &mut app.home_index,
@@ -1816,6 +1869,7 @@ fn render_page(
                 project_root: &app.project_root,
                 scan_spinner: spinner,
                 scan_status: &app.context.scan_status,
+                resolving: app.context.resolving,
                 source_index: app.context.source_index,
             };
             if matches!(app.view, View::Context) {
@@ -1986,6 +2040,8 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 } else {
                     "show"
                 }
+            } else if matches!(selected, Some(ContextEntry::Warnings)) {
+                "show"
             } else {
                 "open"
             };
@@ -2603,10 +2659,12 @@ mod tests {
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.context.audit.runtime, ContextRuntime::Pi);
         assert!(app.picker.is_none());
+        // Home reports the switch as pending, not as a runtime without sources.
+        assert!(draw(&mut app).contains("checking instructions"));
         let settings = app.paths.home.join(".codex/config.toml");
         fs::create_dir_all(settings.parent().unwrap()).unwrap();
         fs::write(&settings, "invalid = [").unwrap();
-        app.select_runtime(
+        app.select_runtime_resolved(
             ContextRuntime::ALL
                 .iter()
                 .position(|runtime| *runtime == ContextRuntime::Codex)
@@ -2685,7 +2743,10 @@ mod tests {
                 local::ManagedTarget::Agents,
                 &[ContextRuntime::Pi, ContextRuntime::Codex][..],
             ),
-            (local::ManagedTarget::Claude, &[ContextRuntime::Claude][..]),
+            (
+                local::ManagedTarget::Claude,
+                &[ContextRuntime::Claude, ContextRuntime::Grok][..],
+            ),
         ] {
             app.home_index = app
                 .home_items()
@@ -2703,6 +2764,7 @@ mod tests {
                 ContextRuntime::Pi,
                 ContextRuntime::Codex,
                 ContextRuntime::Claude,
+                ContextRuntime::Grok,
             ] {
                 assert_eq!(text.contains(runtime.label()), runtimes.contains(&runtime));
             }
@@ -2987,7 +3049,7 @@ mod tests {
     #[test]
     fn reload_preserves_the_selected_context_path() {
         let (_home, repository, _paths, mut app) = fixture();
-        app.select_runtime(
+        app.select_runtime_resolved(
             ContextRuntime::ALL
                 .iter()
                 .position(|runtime| *runtime == ContextRuntime::Pi)

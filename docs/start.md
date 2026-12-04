@@ -22,8 +22,8 @@ anything the user already answered explicitly.
 4. Ask whether to prepare and validate only, or also Apply after review. A source edit never updates
    its runtime target automatically.
 5. Before introducing Project management, explain that `.mdmanager/project.toml`,
-   `.mdmanager/sections/*.md`, and the generated root `AGENTS.md` or `CLAUDE.md` are intended for
-   review and commit. Ask before adding that shared structure. Do not keep Project `.mdmanager/`
+   `.mdmanager/sections/*.md`, and the generated root `AGENTS.md` (plus `CLAUDE.md` when the
+   repository needs one) are intended for review and commit. Ask before adding that shared structure. Do not keep Project `.mdmanager/`
    untracked as private configuration; choose Local Instructions instead.
 6. If an instruction file already exists but is external, ask whether to adopt it or leave it
    external. Adoption is an ownership decision, not merely file discovery.
@@ -53,14 +53,18 @@ or authorize Apply. The TUI has no editing or Apply mode.
 
 mdmanager owns only the Project, Local, and configured Global Markdown families below. Context may
 also report Claude and Cursor rules, nested files, imports, exclusions, and runtime selection as
-audit-only. System prompts, memory, skills, hooks, commands, output styles, tools, and conversations
-are outside its scope.
+audit-only, and Context lists the hook files Grok runs. System prompts, memory, skills, hooks,
+commands, output styles, tools, and conversations are otherwise outside its scope.
 
 ## Choose a scope
 
 - **Project Instructions** are shared repository configuration. Their source manifest and Sections
   live under committed `.mdmanager/`; their generated root `AGENTS.md` and `CLAUDE.md` are also
   intended to be committed. Existing root files remain external until explicitly adopted.
+  `AGENTS.md` is the default: Codex, Pi, Cursor and Grok read it, and Claude reads it when no
+  `CLAUDE.md` is on the launch path. Add a Project `CLAUDE.md` only when the user asks for one or the
+  repository already has one; beside `AGENTS.md` it renders as an `@AGENTS.md` import plus only the
+  Claude-only Sections.
 - **Local Instructions** are private to one repository checkout and machine. Their compositions live
   under `~/.mdmanager/projects/`; `AGENTS.override.md` and `CLAUDE.local.md` stay ignored and
   untracked. On first Apply, mdmanager uses the repository's common `.git/info/exclude` only when no
@@ -68,14 +72,19 @@ are outside its scope.
   writing either one. This is independent of Project management and works across linked worktrees.
   `AGENTS.override.md` replaces—and therefore shadows—the regular `AGENTS.md` candidate for Pi and
   Codex. `CLAUDE.local.md` adds instructions after `CLAUDE.md` for Claude, but by default it also
-  stops Claude reading `AGENTS.md`; see [Claude](claude-code.md#agentsmd).
+  stops Claude reading `AGENTS.md`; see [Claude](claude-code.md#agentsmd). Grok loads
+  `CLAUDE.local.md` too unless a `.gitignore` rule ignores it, because Grok does not honour
+  `.git/info/exclude`; a Local Claude composition is also a Local Grok composition.
 - **Global Instructions** are personal machine configuration. `[targets.*]` is the shared catalog.
   Profiles compose Personal Sections into the catalog Targets they name. Cursor's Global target is
-  the rule `~/.cursor/rules/mdmanager.mdc`; see [Cursor](cursor.md#managed-files).
+  the rule `~/.cursor/rules/mdmanager.mdc`; see [Cursor](cursor.md#managed-files). Grok's is the
+  rule `~/.grok/rules/mdmanager.md`; see [Grok](grok.md#managed-files) for keeping Grok from also
+  loading `~/.claude/CLAUDE.md`. Claude's is `~/.claude/CLAUDE.md`; Claude has no user-level
+  `AGENTS.md`.
 
 Project and Local Instructions require a Git worktree. Global and Local compositions resolve
 Personal Sections through `~/.mdmanager/mdmanager.toml`; **mdmanager init [GLOBAL_TARGET...]**
-creates the library and exactly the requested Claude, Codex, Cursor, or Pi targets without deploying them.
+creates the library and exactly the requested Claude, Codex, Cursor, Grok, or Pi targets without deploying them.
 With no targets it creates only the library.
 
 ## Symlink aliases
@@ -116,14 +125,18 @@ mdmanager apply PROFILE --yes
 mdmanager status
 ~~~
 
-Committed Project Instructions use target `agents` or `claude`. Choose create for new authored
-Markdown or adopt for an existing root file; create refuses when the root file exists and points to
-adopt. Both initialize only the committed Project manifest, Sections, and requested root target
-model.
+Committed Project Instructions use target `agents` (the default) or `claude`. Choose create for new
+authored Markdown or adopt for an existing root file; create refuses when the root file exists and
+points to adopt. Both initialize only the committed Project manifest, Sections, and requested root
+target model. With both targets, put shared Sections only in `agents`: the rendered `CLAUDE.md`
+imports `AGENTS.md`, so Claude loads it once and Grok, which loads both files, gets each Section once.
+Adopting an existing `CLAUDE.md` beside a managed `agents` target requires it to start with an
+`@AGENTS.md` line. A `claude` target that also lists `agents` Sections renders without them;
+`project check` reports them and names the fix. mdmanager never rewrites the manifest.
 
 ~~~sh
-mdmanager project create TARGET --from FILE --yes
-mdmanager project adopt TARGET --yes
+mdmanager project create [TARGET] --from FILE --yes
+mdmanager project adopt [TARGET] --yes
 mdmanager project render TARGET
 mdmanager project diff TARGET
 mdmanager project apply [TARGET] --yes

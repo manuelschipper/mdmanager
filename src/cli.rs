@@ -32,10 +32,10 @@ enum Command {
     },
     /// Create the Personal Section library and selected Global targets without deploying.
     #[command(
-        long_about = "Create the Personal Section library and selected Global targets without deploying.\n\nAvailable Global targets: claude, codex, cursor, pi. Pass none to create only the Personal Section library. cursor writes the always-applied rule ~/.cursor/rules/mdmanager.mdc, which the Cursor CLI and editor load for projects below HOME."
+        long_about = "Create the Personal Section library and selected Global targets without deploying.\n\nAvailable Global targets: claude, codex, cursor, grok, pi. Pass none to create only the Personal Section library. cursor writes the always-applied rule ~/.cursor/rules/mdmanager.mdc, which the Cursor editor loads for projects below HOME. grok writes the user rule ~/.grok/rules/mdmanager.md, which Grok loads in every folder."
     )]
     Init {
-        /// Global targets to configure: claude, codex, cursor, pi.
+        /// Global targets to configure: claude, codex, cursor, grok, pi.
         #[arg(value_name = "GLOBAL_TARGET")]
         targets: Vec<String>,
     },
@@ -44,7 +44,7 @@ enum Command {
     Tui,
     /// Show the Markdown instruction files a runtime would load.
     Context {
-        /// Runtime to inspect: claude, codex, cursor (editor), cursor-agent (CLI), or pi.
+        /// Runtime to inspect: claude, codex, cursor (editor), grok, or pi.
         #[arg(long, default_value = "claude")]
         runtime: String,
         /// Emit stable machine-readable output.
@@ -96,7 +96,8 @@ enum Command {
 enum ProjectCommand {
     /// Create a managed root instruction file from authored Markdown.
     Create {
-        /// Project target: agents or claude.
+        /// Project target: agents (AGENTS.md, the default) or claude (CLAUDE.md).
+        #[arg(default_value = "agents")]
         target: String,
         /// Markdown file used for the initial project Section.
         #[arg(long, value_name = "FILE")]
@@ -107,7 +108,8 @@ enum ProjectCommand {
     },
     /// Adopt an existing root AGENTS.md or CLAUDE.md byte-for-byte.
     Adopt {
-        /// Project target: agents or claude.
+        /// Project target: agents (AGENTS.md, the default) or claude (CLAUDE.md).
+        #[arg(default_value = "agents")]
         target: String,
         /// Proceed without an interactive confirmation.
         #[arg(long, short = 'y')]
@@ -279,6 +281,9 @@ fn context_command(paths: &Paths, runtime: &str, json: bool) -> Result<ExitCode,
         .then(|| GlobalConfig::load(paths).ok())
         .flatten();
     let mut audit = Audit::resolve(runtime, &directory, paths, global.as_ref());
+    if runtime == ContextRuntime::Grok {
+        audit.add_grok_hooks(paths);
+    }
     if runtime == ContextRuntime::Claude {
         let seen = audit
             .sources
@@ -354,6 +359,47 @@ fn print_context(audit: &Audit, paths: &Paths) {
             }
         }
     }
+    print_hooks(audit);
+}
+
+/// The runtime's hook files in its order, each handler with the reason it does not run.
+fn print_hooks(audit: &Audit) {
+    let Some(hooks) = audit.hooks.as_ref().filter(|hooks| !hooks.is_empty()) else {
+        return;
+    };
+    let running = hooks
+        .iter()
+        .map(|source| source.running_handlers())
+        .sum::<usize>();
+    println!("\nHOOKS · {running} run");
+    for source in hooks {
+        let origin = source.plugin.as_ref().map_or_else(
+            || source.vendor.label().to_owned(),
+            |plugin| format!("plugin {plugin}"),
+        );
+        println!("  {:<14} {:<36} {origin}", source.status(), source.display);
+        if let Some(reason) = &source.skipped {
+            println!("                 {reason}");
+        }
+        for handler in &source.handlers {
+            let matcher = handler
+                .matcher
+                .as_ref()
+                .map_or_else(String::new, |matcher| format!(" [{matcher}]"));
+            println!(
+                "                 {}{matcher}: {}",
+                handler.event, handler.command
+            );
+            if source.skipped.is_none()
+                && let Some(reason) = &handler.skipped
+            {
+                println!("                   not run: {reason}");
+            }
+            if let Some(note) = &handler.note {
+                println!("                   {note}");
+            }
+        }
+    }
 }
 
 fn context_json(audit: &Audit, paths: &Paths) -> Result<String, String> {
@@ -381,13 +427,38 @@ fn context_json(audit: &Audit, paths: &Paths) -> Result<String, String> {
             })
         })
         .collect::<Vec<_>>();
-    serde_json::to_string_pretty(&serde_json::json!({
+    let mut context = serde_json::json!({
         "runtime": audit.runtime.id(),
         "directory": audit.directory,
         "summary": audit.formatted_summary(),
         "sources": sources,
-    }))
-    .map_err(|error| format!("cannot serialize Context: {error}"))
+    });
+    // Only Grok's hooks are modeled; an empty list for another runtime would claim it has none.
+    if let Some(hooks) = &audit.hooks {
+        context["hooks"] = hooks
+            .iter()
+            .map(|source| {
+                serde_json::json!({
+                    "path": source.path,
+                    "display": source.display,
+                    "vendor": source.vendor.id(),
+                    "plugin": source.plugin,
+                    "status": source.status(),
+                    "reason": source.skipped,
+                    "handlers": source.handlers.iter().map(|handler| serde_json::json!({
+                        "event": handler.event,
+                        "matcher": handler.matcher,
+                        "command": handler.command,
+                        "runs": source.handler_reason(handler).is_none(),
+                        "reason": source.handler_reason(handler),
+                        "note": handler.note,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+    }
+    serde_json::to_string_pretty(&context)
+        .map_err(|error| format!("cannot serialize Context: {error}"))
 }
 
 fn local_command(paths: &Paths, command: LocalCommand) -> Result<ExitCode, String> {
@@ -573,12 +644,12 @@ fn local_command(paths: &Paths, command: LocalCommand) -> Result<ExitCode, Strin
                         "AGENTS.override.md replaces AGENTS.md for Pi and Codex."
                     }
                     local::ManagedTarget::Claude => {
-                        "CLAUDE.local.md adds instructions after CLAUDE.md for Claude."
+                        "CLAUDE.local.md adds instructions after CLAUDE.md for Claude. Grok loads it too unless a .gitignore rule ignores it: Grok does not honour .git/info/exclude."
                     }
                 }
             );
             if target == local::ManagedTarget::Claude {
-                warn_displaced_agents_md(&view.path, &view.rendered, paths, None);
+                warn_displaced_agents_md(&view.path, &view.rendered, paths);
             }
             if !confirm_or_require_yes("Apply these managed local instructions?", yes)? {
                 println!("Cancelled.");
@@ -591,18 +662,8 @@ fn local_command(paths: &Paths, command: LocalCommand) -> Result<ExitCode, Strin
     }
 }
 
-fn warn_displaced_agents_md(
-    claude_path: &std::path::Path,
-    content: &str,
-    paths: &Paths,
-    managed_agents_covered: Option<bool>,
-) {
-    for agents in crate::context::agents_md_displaced_by_claude(
-        claude_path,
-        content,
-        paths,
-        managed_agents_covered,
-    ) {
+fn warn_displaced_agents_md(claude_path: &std::path::Path, content: &str, paths: &Paths) {
+    for agents in crate::context::agents_md_displaced_by_claude(claude_path, content, paths) {
         println!(
             "Warning: Claude will not read {} after this apply. By default Claude reads AGENTS.md only when no unexcluded CLAUDE.md, .claude/CLAUDE.md or CLAUDE.local.md is on the launch path; add an @AGENTS.md import in the Claude file, or set Project instructions to claude-md-and-agents-md in /config to keep both.",
             agents.display()
@@ -696,20 +757,14 @@ fn project_command(paths: &Paths, command: ProjectCommand) -> Result<ExitCode, S
                     changed = true;
                     println!("{}", view.diff);
                     if target == "claude" {
-                        let claude = workspace.composition("claude")?;
-                        let managed_agents_covered = workspace
-                            .manifest
-                            .targets
-                            .get("agents")
-                            .map(|agents| agents.sections.iter().all(|id| claude.contains(id)));
-                        warn_displaced_agents_md(
-                            &view.path,
-                            &view.expected,
-                            paths,
-                            managed_agents_covered,
-                        );
+                        warn_displaced_agents_md(&view.path, &view.expected, paths);
                     }
                 }
+            }
+            if views.iter().any(|view| view.id == "claude")
+                && let Some(problem) = workspace.claude_repeats_agents_problem()
+            {
+                println!("Warning: {problem}");
             }
             if !changed {
                 println!("All project targets are current.");
@@ -748,9 +803,14 @@ fn project_command(paths: &Paths, command: ProjectCommand) -> Result<ExitCode, S
                     view.path.display()
                 );
             }
-            if views
-                .iter()
-                .all(|view| view.status == project::ProjectTargetStatus::Current)
+            let problem = workspace.claude_repeats_agents_problem();
+            if let Some(problem) = &problem {
+                println!("Problem: {problem}");
+            }
+            if problem.is_none()
+                && views
+                    .iter()
+                    .all(|view| view.status == project::ProjectTargetStatus::Current)
             {
                 Ok(ExitCode::SUCCESS)
             } else {
@@ -835,6 +895,12 @@ fn status(global: &GlobalConfig) -> Result<ExitCode, String> {
             view.status.label(),
             view.path.display()
         );
+    }
+    // Like Context, the Grok warning describes a launch in the current directory.
+    if let Some(warning) = std::env::current_dir().ok().and_then(|directory| {
+        crate::context::grok::grok_claude_global_status_warning(&directory, &global.paths, global)
+    }) {
+        println!("Warning: {warning}");
     }
     if views
         .iter()

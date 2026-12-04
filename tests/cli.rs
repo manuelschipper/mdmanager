@@ -67,6 +67,8 @@ fn mdmanager(home: &Path, arguments: &[&str]) -> Output {
         .args(arguments)
         .env("HOME", home)
         .env_remove("CODEX_HOME")
+        .env_remove("GROK_HOME")
+        .env_remove("GROK_CLAUDE_AGENTS_ENABLED")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("PI_CODING_AGENT_DIR")
         .output()
@@ -94,6 +96,8 @@ fn mdmanager_in(home: &Path, directory: &Path, arguments: &[&str]) -> Output {
         .args(arguments)
         .env("HOME", home)
         .env_remove("CODEX_HOME")
+        .env_remove("GROK_HOME")
+        .env_remove("GROK_CLAUDE_AGENTS_ENABLED")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("PI_CODING_AGENT_DIR")
         .current_dir(directory)
@@ -285,10 +289,11 @@ fn cursor_global_rule_deploys_and_loads_at_startup() {
     );
     let rule = home.join(".cursor/rules/mdmanager.mdc");
 
-    // A project below HOME gets the rule from Cursor's ancestor walk, in the CLI and the editor.
+    // A project below HOME gets the rule from the Cursor editor's ancestor walk; Grok reads
+    // only `.md` rules, so the Cursor rule does not reach it.
     let repository = home.join("repo");
     fs::create_dir_all(&repository).unwrap();
-    for runtime in ["cursor", "cursor-agent"] {
+    for runtime in ["cursor", "grok"] {
         let output = mdmanager_in(
             &home,
             &repository,
@@ -300,11 +305,199 @@ fn cursor_global_rule_deploys_and_loads_at_startup() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|source| source["path"] == rule.to_str().unwrap())
-            .unwrap();
-        assert_eq!(source["status"], "at startup");
-        assert_eq!(source["managed"]["target"], "cursor");
+            .find(|source| source["path"] == rule.to_str().unwrap());
+        if runtime == "cursor" {
+            let source = source.unwrap();
+            assert_eq!(source["status"], "at startup");
+            assert_eq!(source["managed"]["target"], "cursor");
+        } else {
+            assert!(source.is_none());
+        }
     }
+}
+
+#[test]
+fn grok_global_rule_deploys_and_names_the_claude_compat_fix() {
+    let temp = TempDir::new().unwrap();
+    let home = fs::canonicalize(temp.path()).unwrap();
+    assert!(
+        mdmanager(&home, &["init", "claude", "grok"])
+            .status
+            .success()
+    );
+    fs::write(
+        home.join(".mdmanager/sections/common.md"),
+        "### Common\n\nShared rule.\n",
+    )
+    .unwrap();
+    assert!(
+        mdmanager(&home, &["apply", "default", "--yes"])
+            .status
+            .success()
+    );
+    let rule = home.join(".grok/rules/mdmanager.md");
+    assert_eq!(
+        fs::read_to_string(&rule).unwrap(),
+        "# Global Grok\n\n### Common\n\nShared rule.\n"
+    );
+
+    let repository = home.join("repo");
+    fs::create_dir_all(&repository).unwrap();
+    let output = mdmanager_in(
+        &home,
+        &repository,
+        &["context", "--runtime", "grok", "--json"],
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let source = json["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|source| source["path"] == rule.to_str().unwrap())
+        .unwrap();
+    assert_eq!(source["status"], "at startup");
+    assert_eq!(source["managed"]["target"], "grok");
+
+    // Context and status name the compat fix exactly while Grok loads both the Grok rule and the
+    // Claude Global file, whichever Profile is active.
+    let compat_fix_named = |grok_home: Option<&Path>| {
+        let run = |directory: &Path, arguments: &[&str]| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_mdmanager"));
+            command
+                .args(arguments)
+                .env("HOME", &home)
+                .env_remove("CODEX_HOME")
+                .env_remove("GROK_HOME")
+                .env_remove("GROK_CLAUDE_AGENTS_ENABLED")
+                .env_remove("CLAUDE_CONFIG_DIR")
+                .env_remove("PI_CODING_AGENT_DIR")
+                .current_dir(directory);
+            if let Some(grok_home) = grok_home {
+                command.env("GROK_HOME", grok_home);
+            }
+            command.output().unwrap()
+        };
+        let context = run(&repository, &["context", "--runtime", "grok", "--json"]);
+        assert!(context.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&context.stdout).unwrap();
+        let in_context = json["summary"]
+            .as_str()
+            .unwrap()
+            .contains("GROK_CLAUDE_AGENTS_ENABLED=0");
+        let in_status = String::from_utf8(run(&repository, &["status"]).stdout)
+            .unwrap()
+            .lines()
+            .any(|line| {
+                line.starts_with("Warning:") && line.contains("[compat.claude] agents = false")
+            });
+        assert_eq!(in_context, in_status, "{json:#}");
+        in_context
+    };
+    assert!(compat_fix_named(None));
+
+    let manifest = home.join(".mdmanager/mdmanager.toml");
+    let mut source = fs::read_to_string(&manifest).unwrap();
+    source.push_str("\n[profiles.claude-only]\nclaude = [\"common\"]\n");
+    fs::write(&manifest, source).unwrap();
+    assert!(
+        mdmanager(&home, &["apply", "claude-only", "--yes"])
+            .status
+            .success()
+    );
+    assert!(compat_fix_named(None));
+
+    let elsewhere = home.join("other-grok");
+    fs::create_dir_all(&elsewhere).unwrap();
+    assert!(!compat_fix_named(Some(&elsewhere)));
+
+    let aside = home.join("mdmanager.md.aside");
+    fs::rename(&rule, &aside).unwrap();
+    assert!(!compat_fix_named(None));
+    fs::rename(&aside, &rule).unwrap();
+
+    fs::write(
+        home.join(".grok/config.toml"),
+        "[compat.claude]\nagents = false\n",
+    )
+    .unwrap();
+    assert!(!compat_fix_named(None));
+}
+
+#[test]
+fn grok_context_lists_project_files_before_home_files_hooks_last_and_refuses_cursor_agent() {
+    let temp = TempDir::new().unwrap();
+    let home = fs::canonicalize(temp.path()).unwrap();
+    let repository = home.join("repo");
+    fs::create_dir_all(&repository).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repository)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(repository.join("AGENTS.md"), "# Project\n").unwrap();
+    fs::create_dir_all(home.join(".grok/rules")).unwrap();
+    fs::write(home.join(".grok/rules/team.md"), "# Team\n").unwrap();
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::write(
+        home.join(".claude/settings.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"swarmr ping"}]}]}}"#,
+    )
+    .unwrap();
+    fs::write(
+        home.join(".grok/trusted_folders.toml"),
+        format!(
+            "[folders.{:?}]\ntrusted = true\n",
+            repository.display().to_string()
+        ),
+    )
+    .unwrap();
+
+    let output = mdmanager_in(
+        &home,
+        &repository,
+        &["context", "--runtime", "grok", "--json"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["runtime"], "grok");
+    let loaded = json["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|source| source["status"] == "at startup")
+        .map(|source| source["display"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(loaded, ["./AGENTS.md", "~/.grok/rules/team.md"]);
+    let hook = &json["hooks"][0];
+    assert_eq!(hook["display"], "~/.claude/settings.json");
+    assert_eq!(hook["vendor"], "claude");
+    assert_eq!(hook["status"], "runs");
+    assert_eq!(hook["handlers"][0]["event"], "SessionStart");
+    assert_eq!(hook["handlers"][0]["command"], "swarmr ping");
+    assert_eq!(hook["handlers"][0]["runs"], true);
+    // Hooks are modeled for Grok only, so other runtimes carry no `hooks` key.
+    let claude = mdmanager_in(
+        &home,
+        &repository,
+        &["context", "--runtime", "claude", "--json"],
+    );
+    let claude: serde_json::Value = serde_json::from_slice(&claude.stdout).unwrap();
+    assert!(claude.get("hooks").is_none());
+
+    let refused = mdmanager_in(
+        &home,
+        &repository,
+        &["context", "--runtime", "cursor-agent"],
+    );
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8(refused.stderr)
+            .unwrap()
+            .contains("cursor-agent")
+    );
 }
 
 #[test]
@@ -365,7 +558,7 @@ fn help_exposes_commands_targets_and_navigation_keys() {
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("Usage: mdmanager init [GLOBAL_TARGET]..."));
-    assert!(help.contains("claude, codex, cursor, pi"));
+    assert!(help.contains("claude, codex, cursor, grok, pi"));
 
     let output = Command::new(env!("CARGO_BIN_EXE_mdmanager"))
         .args(["tui", "--help"])
@@ -1141,10 +1334,10 @@ fn project_create_authors_management_then_applies_the_root_file() {
     let created = mdmanager_in(
         home.path(),
         repository.path(),
+        // The target defaults to agents.
         &[
             "project",
             "create",
-            "agents",
             "--from",
             draft.to_str().unwrap(),
             "--yes",
@@ -1183,90 +1376,74 @@ fn project_create_authors_management_then_applies_the_root_file() {
     let agents = repository.path().canonicalize().unwrap().join("AGENTS.md");
     let manifest_path = repository.path().join(".mdmanager/project.toml");
     let manifest = fs::read_to_string(&manifest_path).unwrap();
-    fs::create_dir(repository.path().join("docs")).unwrap();
-    fs::write(repository.path().join("docs/shared.md"), "@../AGENTS.md\n").unwrap();
-    for (exists, agents_sections, claude_sections, content, warns) in [
-        (false, "[\"agents\"]", "[\"claude\"]", "# Claude\n", true),
-        (false, "[\"agents\"]", "[\"claude\"]", "@AGENTS.md\n", false),
-        (
-            false,
-            "[\"agents\"]",
-            "[\"claude\"]",
-            "@docs/shared.md\n",
-            false,
-        ),
-        (
-            false,
-            "[\"agents\"]",
-            "[\"claude\", \"agents\"]",
-            "# Claude\n",
-            false,
-        ),
-        (
-            false,
-            "[\"agents\", \"claude\"]",
-            "[\"claude\"]",
-            "# Claude\n",
-            true,
-        ),
-        (
-            true,
-            "[\"agents\"]",
-            "[\"claude\", \"agents\"]",
-            "# Claude\n",
-            false,
-        ),
-        (true, "[\"agents\"]", "[\"claude\"]", "# Claude\n", true),
-        (true, "[\"agents\"]", "[\"claude\"]", "@AGENTS.md\n", false),
-    ] {
-        fs::write(
-            &manifest_path,
-            manifest
-                .replace(
-                    "sections = [\"agents\"]",
-                    &format!("sections = {agents_sections}"),
-                )
-                .replace(
-                    "sections = [\"claude\"]",
-                    &format!("sections = {claude_sections}"),
-                ),
-        )
-        .unwrap();
-        if exists && !agents.exists() {
-            assert!(
-                mdmanager_in(
-                    home.path(),
-                    repository.path(),
-                    &["project", "apply", "agents", "--yes"]
-                )
-                .status
-                .success()
-            );
-        }
-        fs::write(
-            repository.path().join(".mdmanager/sections/claude-code.md"),
-            content,
-        )
-        .unwrap();
+    let claude_section = repository.path().join(".mdmanager/sections/claude-code.md");
+    fs::write(&claude_section, "# Claude\n").unwrap();
+    let plan_warnings = |arguments: &[&str]| {
         let before = (files(home.path()), files(repository.path()));
-        let plan = mdmanager_in(home.path(), repository.path(), &["project", "apply"]);
+        let plan = mdmanager_in(home.path(), repository.path(), arguments);
         assert!(!plan.status.success());
         assert!(String::from_utf8_lossy(&plan.stderr).contains("requires --yes"));
         assert_eq!((files(home.path()), files(repository.path())), before);
-        let output = String::from_utf8(plan.stdout).unwrap();
-        let warnings = output
+        String::from_utf8(plan.stdout)
+            .unwrap()
             .lines()
             .filter(|line| line.starts_with("Warning:"))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            warnings.len(),
-            usize::from(warns),
-            "{exists}, {agents_sections}, {claude_sections}, {content}"
-        );
-        if warns {
-            assert!(warnings[0].contains(agents.to_str().unwrap()));
-        }
-    }
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+
+    // Beside the agents target, CLAUDE.md imports AGENTS.md and holds only Claude's Sections,
+    // so Claude keeps AGENTS.md even before it exists and Grok gets each Section once.
+    let rendered = mdmanager_in(
+        home.path(),
+        repository.path(),
+        &["project", "render", "claude"],
+    );
+    assert_eq!(
+        String::from_utf8(rendered.stdout).unwrap(),
+        "@AGENTS.md\n\n# Claude\n"
+    );
+    assert!(plan_warnings(&["project", "apply"]).is_empty());
+
+    // A claude target that also lists agents Sections renders without them, and the listing is
+    // reported with the fix, never rewritten.
+    let repeating = manifest.replace(
+        "[targets.claude]\nsections = [\"claude\"]",
+        "[targets.claude]\nsections = [\"claude\", \"agents\"]",
+    );
+    fs::write(&manifest_path, &repeating).unwrap();
+    let rendered = mdmanager_in(
+        home.path(),
+        repository.path(),
+        &["project", "render", "claude"],
+    );
+    assert_eq!(
+        String::from_utf8(rendered.stdout).unwrap(),
+        "@AGENTS.md\n\n# Claude\n"
+    );
+    let check = mdmanager_in(home.path(), repository.path(), &["project", "check"]);
+    assert!(!check.status.success());
+    let check = String::from_utf8(check.stdout).unwrap();
+    assert!(
+        check
+            .lines()
+            .any(|line| line.starts_with("Problem:") && line.contains("agents")),
+        "{check}"
+    );
+    let warnings = plan_warnings(&["project", "apply", "claude"]);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("[targets.claude]"));
+    assert_eq!(fs::read_to_string(&manifest_path).unwrap(), repeating);
+
+    // An import-only CLAUDE.md is a valid composition beside the agents target.
+    fs::write(
+        &manifest_path,
+        manifest.replace(
+            "[targets.claude]\nsections = [\"claude\"]",
+            "[targets.claude]\nsections = []",
+        ),
+    )
+    .unwrap();
     let applied = mdmanager_in(
         home.path(),
         repository.path(),
@@ -1286,68 +1463,16 @@ fn project_create_authors_management_then_applies_the_root_file() {
         fs::read_to_string(&agents).unwrap(),
         "# New project instructions\n"
     );
+    assert!(
+        mdmanager_in(home.path(), repository.path(), &["project", "check"])
+            .status
+            .success()
+    );
 
-    let lowercase_agents = repository.path().join("agents.md");
-    fs::rename(&agents, &lowercase_agents).unwrap();
-    if agents.exists() {
-        for (covered, deployed, content, warns) in [
-            (true, "@AGENTS.md\n", "# Claude\n", false),
-            (false, "# Previous Claude\n", "@AGENTS.md\n", false),
-            (false, "@AGENTS.md\n", "# Claude\n", true),
-        ] {
-            fs::write(
-                &manifest_path,
-                manifest.replace(
-                    "[targets.claude]\nsections = [\"claude\"]",
-                    if covered {
-                        "[targets.claude]\nsections = [\"claude\", \"agents\"]"
-                    } else {
-                        "[targets.claude]\nsections = [\"claude\"]"
-                    },
-                ),
-            )
-            .unwrap();
-            fs::write(repository.path().join("CLAUDE.md"), deployed).unwrap();
-            fs::write(
-                repository.path().join(".mdmanager/sections/claude-code.md"),
-                content,
-            )
-            .unwrap();
-            let before = (files(home.path()), files(repository.path()));
-            let plan = mdmanager_in(
-                home.path(),
-                repository.path(),
-                &["project", "apply", "claude"],
-            );
-            assert!(!plan.status.success());
-            assert!(String::from_utf8_lossy(&plan.stderr).contains("requires --yes"));
-            assert_eq!((files(home.path()), files(repository.path())), before);
-            let output = String::from_utf8(plan.stdout).unwrap();
-            let warnings = output
-                .lines()
-                .filter(|line| line.starts_with("Warning:"))
-                .collect::<Vec<_>>();
-            assert_eq!(
-                warnings.len(),
-                usize::from(warns),
-                "{covered}, {deployed}, {content}"
-            );
-            if warns {
-                assert!(warnings[0].contains(agents.to_str().unwrap()));
-            }
-        }
-    }
-    fs::rename(&lowercase_agents, &agents).unwrap();
-
-    // Removing an import also loses an unmanaged AGENTS.md that loaded through it.
+    // Without the agents target CLAUDE.md drops the import and loses the AGENTS.md it loaded.
     fs::write(
         &manifest_path,
         manifest.replace("[targets.agents]\nsections = [\"agents\"]", ""),
-    )
-    .unwrap();
-    fs::write(
-        repository.path().join(".mdmanager/sections/claude-code.md"),
-        "# Claude\n",
     )
     .unwrap();
     let applied = mdmanager_in(

@@ -19,6 +19,7 @@ use super::inspection::{
     InstructionInspection, ManagedRef, managed_workspace, symlink_info, symlink_target_status,
 };
 use crate::config::{GlobalConfig, Paths};
+use crate::context::grok_hooks::GrokHookSource;
 use crate::context::{
     Audit, ContextRuntime, ContextSource, SourceGroup, SourceState, display_path,
 };
@@ -39,13 +40,19 @@ pub(super) struct ContextViewInput<'a> {
     pub(super) project_root: &'a PathBuf,
     pub(super) scan_spinner: Option<&'static str>,
     pub(super) scan_status: &'a ContextScanStatus,
+    // A runtime switch's audit is still being resolved on the reload worker.
+    pub(super) resolving: bool,
     pub(super) source_index: usize,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum ContextEntry {
+    /// The runtime's warnings: the first is shown in the list, Enter opens all of them.
+    Warnings,
     Source(usize),
     Nested,
+    /// One of Grok's hook files, listed after the instruction sources.
+    Hook(usize),
 }
 
 /// Wrapped rows of the last source's About panel in the accepted inspection.
@@ -76,20 +83,44 @@ pub(super) fn render_context(
         ContextScanStatus::Complete { unreadable } => !unreadable.is_empty(),
         _ => false,
     };
-    if input.inspection.context.sources.is_empty()
+    let hooks = input
+        .inspection
+        .context
+        .hooks
+        .as_deref()
+        .unwrap_or_default();
+    let notice = if input.resolving {
+        Some(Line::styled(
+            "checking instructions…",
+            Style::new().fg(active_theme().muted),
+        ))
+    } else if input.inspection.context.sources.is_empty()
+        && hooks.is_empty()
         && !scan_in_progress
         && input.inspection.context.warnings.is_empty()
         && !has_scan_errors
     {
+        Some(Line::raw(
+            "No persistent Markdown instructions found for this runtime.",
+        ))
+    } else {
+        None
+    };
+    if let Some(notice) = notice {
         (*context_preview) = false;
         document.max_scroll = 0;
         frame.render_widget(
-            Paragraph::new("No persistent Markdown instructions found for this runtime.")
+            Paragraph::new(notice)
                 .block(
                     Block::default()
                         .title(format!(
-                            " {} · resolved load chain ",
-                            input.inspection.context.runtime.label()
+                            " {} · {} ",
+                            input.inspection.context.runtime.label(),
+                            if input.resolving {
+                                "load chain"
+                            } else {
+                                "resolved load chain"
+                            }
                         ))
                         .title_style(
                             Style::new()
@@ -106,27 +137,28 @@ pub(super) fn render_context(
         );
         return None;
     }
-    let (list_area, detail_area) = if input.inspection.context.sources.is_empty() {
-        (area, None)
-    } else if area.width >= 100 {
-        let [list, _, detail] = Layout::horizontal([
-            Constraint::Percentage(45),
-            Constraint::Length(1),
-            Constraint::Min(40),
-        ])
-        .areas(area);
-        (list, Some(detail))
-    } else if area.height >= 30 {
-        let [list, _, detail] = Layout::vertical([
-            Constraint::Percentage(45),
-            Constraint::Length(1),
-            Constraint::Min(12),
-        ])
-        .areas(area);
-        (list, Some(detail))
-    } else {
-        (area, None)
-    };
+    let (list_area, detail_area) =
+        if input.inspection.context.sources.is_empty() && hooks.is_empty() {
+            (area, None)
+        } else if area.width >= 100 {
+            let [list, _, detail] = Layout::horizontal([
+                Constraint::Percentage(45),
+                Constraint::Length(1),
+                Constraint::Min(40),
+            ])
+            .areas(area);
+            (list, Some(detail))
+        } else if area.height >= 30 {
+            let [list, _, detail] = Layout::vertical([
+                Constraint::Percentage(45),
+                Constraint::Length(1),
+                Constraint::Min(12),
+            ])
+            .areas(area);
+            (list, Some(detail))
+        } else {
+            (area, None)
+        };
     (*context_preview) = detail_area.is_some();
     let entries = context_entries(&input.inspection.context, input.context_nested_expanded);
     let selected = entries.get(input.context_entry_index).copied();
@@ -138,11 +170,28 @@ pub(super) fn render_context(
         ));
         items.push(ListItem::new(""));
     }
-    for warning in &input.inspection.context.warnings {
-        items.push(ListItem::new(Line::styled(
-            format!("  ⚠ {}", relative_message(input.project_root, warning)),
+    let item_width = list_area.width.saturating_sub(4);
+    // One selectable warnings row keeps sources reachable however many warnings there are.
+    if let Some(first) = input.inspection.context.warnings.first() {
+        if selected == Some(ContextEntry::Warnings) {
+            selected_row = Some(items.len());
+        }
+        let mut lines = wrapped_list_message(
+            "  ⚠ ",
+            &relative_message(input.project_root, first),
             Style::new().fg(active_theme().warning),
-        )));
+            item_width,
+        );
+        let more = input.inspection.context.warnings.len() - 1;
+        if more > 0 {
+            lines.extend(wrapped_list_message(
+                "    ",
+                &format!("+{more} more · enter shows every warning"),
+                Style::new().fg(active_theme().muted),
+                item_width,
+            ));
+        }
+        items.push(ListItem::new(lines));
         items.push(ListItem::new(""));
     }
     for group in [
@@ -206,6 +255,16 @@ pub(super) fn render_context(
                 format!("{} · {count}", group.label()),
                 Style::new().add_modifier(Modifier::BOLD),
             )));
+            if group == SourceGroup::Startup
+                && input.inspection.context.runtime == ContextRuntime::Grok
+            {
+                items.push(ListItem::new(wrapped_list_message(
+                    "  ",
+                    "Prompt order: project files as workspace rules, then home files as user rules Grok follows if appropriate.",
+                    Style::new().fg(active_theme().muted),
+                    item_width,
+                )));
+            }
         }
         let mut startup_position = 0;
         for index in source_indices {
@@ -223,13 +282,35 @@ pub(super) fn render_context(
             items.push(context_source_item(
                 &input.inspection.context.sources[index],
                 position,
-                usize::from(list_area.width.saturating_sub(4)),
+                usize::from(item_width),
             ));
         }
         if group == SourceGroup::Nested {
             push_scan_errors(&mut items, input);
         }
         items.push(ListItem::new(""));
+    }
+    if !hooks.is_empty() {
+        let running = hooks
+            .iter()
+            .map(GrokHookSource::running_handlers)
+            .sum::<usize>();
+        items.push(ListItem::new(Line::styled(
+            format!("HOOKS · {running} run"),
+            Style::new().add_modifier(Modifier::BOLD),
+        )));
+        items.push(ListItem::new(wrapped_list_message(
+            "  ",
+            "Grok's order; a command in several files runs once, from the first.",
+            Style::new().fg(active_theme().muted),
+            item_width,
+        )));
+        for (index, source) in hooks.iter().enumerate() {
+            if selected == Some(ContextEntry::Hook(index)) {
+                selected_row = Some(items.len());
+            }
+            items.push(hook_source_item(source, usize::from(item_width)));
+        }
     }
     let mut state = ListState::default().with_selected(selected_row);
     frame.render_stateful_widget(
@@ -281,6 +362,23 @@ pub(super) fn render_context(
     if let Some(detail_area) = detail_area {
         if let Some(ContextEntry::Source(index)) = selected {
             render_source_panel(frame, input, document, about, detail_area, index, false);
+        } else if let Some(ContextEntry::Hook(index)) = selected {
+            render_hook_panel(frame, &hooks[index], document, detail_area);
+        } else if selected == Some(ContextEntry::Warnings) {
+            frame.render_widget(
+                Paragraph::new(context_warnings_text(input.inspection, input.project_root))
+                    .style(Style::new().fg(active_theme().warning))
+                    .block(
+                        Block::default()
+                            .title(" Warnings ")
+                            .title_style(Style::new().fg(active_theme().secondary))
+                            .border_style(Style::new().fg(active_theme().dim))
+                            .borders(Borders::ALL),
+                    )
+                    .wrap(Wrap { trim: false }),
+                detail_area,
+            );
+            document.max_scroll = 0;
         } else {
             frame.render_widget(
                 Paragraph::new("Select a source to preview its status and Markdown.")
@@ -300,6 +398,148 @@ pub(super) fn render_context(
         document.max_scroll = 0;
     }
     scan_in_progress.then(|| Rect::new(list_area.x, list_area.y, list_area.width, 1))
+}
+
+/// Every Context warning, paths relative to the project, separated by blank lines.
+pub(super) fn context_warnings_text(
+    inspection: &InstructionInspection,
+    project_root: &std::path::Path,
+) -> String {
+    inspection
+        .context
+        .warnings
+        .iter()
+        .map(|warning| relative_message(project_root, warning))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// A message wrapped to the list width; continuation rows align under its first word.
+fn wrapped_list_message(
+    prefix: &str,
+    message: &str,
+    style: Style,
+    width: u16,
+) -> Vec<Line<'static>> {
+    let indent = UnicodeWidthStr::width(prefix);
+    let rows = wrap_line(
+        &Line::raw(message.to_owned()),
+        width.saturating_sub(indent as u16).max(1),
+        usize::MAX,
+    );
+    rows.iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let lead = if index == 0 {
+                prefix.to_owned()
+            } else {
+                " ".repeat(indent)
+            };
+            Line::styled(format!("{lead}{}", row.text()), style)
+        })
+        .collect()
+}
+
+/// A hook file's row: running files name their origin, the rest say why nothing runs.
+fn hook_source_item(source: &GrokHookSource, width: usize) -> ListItem<'static> {
+    let prefix = "  · ";
+    let (status, style) = match source.status() {
+        "runs" => (
+            source.vendor.label(),
+            Style::new().fg(active_theme().secondary),
+        ),
+        status => (status, Style::new().fg(active_theme().muted)),
+    };
+    let display_width = width
+        .saturating_sub(UnicodeWidthStr::width(prefix))
+        .saturating_sub(UnicodeWidthStr::width(status) + 1);
+    ListItem::new(Line::from(vec![
+        Span::raw(prefix),
+        Span::raw(pad_right(
+            &truncate_end(&source.display, display_width),
+            display_width,
+        )),
+        Span::raw(" "),
+        Span::styled(status, style),
+    ]))
+}
+
+/// What Grok does with a hook file: its origin, status, and each handler with the reason it
+/// does not run. Shown beside the list and by Enter.
+pub(super) fn hook_source_summary(source: &GrokHookSource) -> String {
+    let origin = source.plugin.as_ref().map_or_else(
+        || format!("{} settings", source.vendor.label()),
+        |plugin| format!("plugin {plugin}"),
+    );
+    let mut lines = vec![
+        format!("Path       {}", source.display),
+        format!("Origin     {origin}"),
+        format!(
+            "Status     {}{}",
+            source.status(),
+            source
+                .skipped
+                .as_ref()
+                .map_or_else(String::new, |reason| format!(" · {reason}"))
+        ),
+        "Ownership  reported only · mdmanager never edits hook settings".into(),
+    ];
+    for handler in &source.handlers {
+        let matcher = handler
+            .matcher
+            .as_ref()
+            .map_or_else(String::new, |matcher| format!(" [{matcher}]"));
+        lines.push(format!(
+            "Hook       {}{matcher}: {}",
+            handler.event, handler.command
+        ));
+        if source.skipped.is_none()
+            && let Some(reason) = &handler.skipped
+        {
+            lines.push(format!("           not run · {reason}"));
+        }
+        if let Some(note) = &handler.note {
+            lines.push(format!("           {note}"));
+        }
+    }
+    lines.join("\n")
+}
+
+fn render_hook_panel(
+    frame: &mut Frame<'_>,
+    source: &GrokHookSource,
+    document: &mut DocumentState,
+    area: Rect,
+) {
+    let summary = hook_source_summary(source);
+    let lines = summary.lines().count() as u16;
+    let [about_area, _, contents_area] = Layout::vertical([
+        Constraint::Length((lines + 2).min(area.height / 2)),
+        Constraint::Length(1),
+        Constraint::Min(3),
+    ])
+    .areas(area);
+    frame.render_widget(
+        Paragraph::new(summary)
+            .block(
+                Block::default()
+                    .title(" About ")
+                    .title_style(Style::new().fg(active_theme().secondary))
+                    .border_style(Style::new().fg(active_theme().dim))
+                    .borders(Borders::ALL),
+            )
+            .wrap(Wrap { trim: false }),
+        about_area,
+    );
+    render_plain_document(
+        frame,
+        document,
+        contents_area,
+        " Contents ",
+        &source.content,
+        true,
+        false,
+    );
 }
 
 fn context_source_item(
@@ -626,6 +866,10 @@ pub(super) fn context_entries(audit: &Audit, nested_expanded: bool) -> Vec<Conte
         .filter(|(_, source)| source.group != SourceGroup::Nested)
         .map(|(index, _)| ContextEntry::Source(index))
         .collect::<Vec<_>>();
+    if !audit.warnings.is_empty() {
+        entries.insert(0, ContextEntry::Warnings);
+    }
+    entries.extend((0..audit.hooks.as_ref().map_or(0, Vec::len)).map(ContextEntry::Hook));
     if audit.runtime == ContextRuntime::Claude
         && audit
             .sources
@@ -654,6 +898,7 @@ mod tests {
     use super::super::*;
     use super::*;
     use std::fs;
+    use std::time::{Duration, Instant};
 
     use ratatui::{Terminal, backend::TestBackend};
 
@@ -671,7 +916,7 @@ mod tests {
                 ContextEntry::Source(index) => app.inspection.context.sources[*index]
                     .path
                     .ends_with("CLAUDE.md"),
-                ContextEntry::Nested => false,
+                ContextEntry::Warnings | ContextEntry::Nested | ContextEntry::Hook(_) => false,
             })
             .unwrap();
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -692,6 +937,147 @@ mod tests {
                 .any(|row| row.contains("Imports") && row.contains("new-import.md")),
             "{screen}"
         );
+    }
+
+    #[test]
+    fn grok_context_reaches_every_warning_at_narrow_and_wide_widths() {
+        let (home, _repository, _paths, mut app) = fixture();
+        // Four pairs of identical files give four warnings, more than fit above the sources.
+        for (index, pair) in [
+            [".grok/rules/team-conventions.md", ".claude/CLAUDE.md"],
+            [".grok/AGENTS.md", ".cursor/AGENTS.md"],
+            [".grok/rules/style.md", ".claude/rules/style.md"],
+            [".cursor/rules/review.md", ".claude/rules/review.md"],
+        ]
+        .iter()
+        .enumerate()
+        {
+            for file in pair {
+                let path = home.path().join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, format!("Shared instruction number {index}.\n")).unwrap();
+            }
+        }
+        app.select_runtime_resolved(
+            ContextRuntime::ALL
+                .iter()
+                .position(|runtime| *runtime == ContextRuntime::Grok)
+                .unwrap(),
+        );
+        app.open(View::Context);
+        let warnings = app.inspection.context.warnings.clone();
+        assert_eq!(warnings.len(), 4, "{warnings:#?}");
+        let shows = |screen: &str, warning: &str| {
+            warning.split_whitespace().all(|word| screen.contains(word))
+        };
+
+        // The warnings row comes first and wraps its first warning at 80 columns.
+        let screen = draw_at(&mut app, 80, 24);
+        assert!(shows(&screen, &warnings[0]), "{screen}");
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.view, View::Info { .. }));
+        let screen = draw_at(&mut app, 80, 24);
+        for warning in &warnings {
+            assert!(shows(&screen, warning), "{warning}\n{screen}");
+        }
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert!(matches!(
+            context_entries(&app.inspection.context, false).get(app.context_entry_index),
+            Some(ContextEntry::Source(_))
+        ));
+
+        // Wide, the selected warnings row lists every warning beside the chain.
+        handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        let screen = draw_at(&mut app, 160, 40);
+        for warning in &warnings {
+            assert!(shows(&screen, warning), "{warning}\n{screen}");
+        }
+    }
+
+    #[test]
+    fn grok_context_lists_hook_files_at_narrow_and_wide_widths() {
+        let (home, repository, _paths, mut app) = fixture();
+        let settings = home.path().join(".claude/settings.json");
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        fs::write(
+            &settings,
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"swarmr ping"}]}]}}"#,
+        )
+        .unwrap();
+        let project_hooks = repository.path().join(".grok/hooks/guard.json");
+        fs::create_dir_all(project_hooks.parent().unwrap()).unwrap();
+        fs::write(
+            &project_hooks,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"guard.sh"}]}]}}"#,
+        )
+        .unwrap();
+        app.select_runtime(
+            ContextRuntime::ALL
+                .iter()
+                .position(|runtime| *runtime == ContextRuntime::Grok)
+                .unwrap(),
+        );
+        app.open(View::Context);
+        // Switching reads no instruction or hook file on the input thread; the reload worker
+        // resolves them.
+        assert!(app.context.resolving);
+        assert!(app.inspection.context.hooks.is_none());
+        for (width, height) in [(80, 24), (160, 40)] {
+            let screen = draw_at(&mut app, width, height);
+            assert!(screen.contains("checking instructions"), "{screen}");
+            assert!(!screen.contains("No persistent Markdown"), "{screen}");
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.inspection.context.hooks.is_none() && Instant::now() < deadline {
+            app.poll_reload();
+            std::thread::yield_now();
+        }
+        let hook_entry = |app: &App, path: &std::path::Path| {
+            let hooks = app.inspection.context.hooks.as_ref().unwrap();
+            context_entries(&app.inspection.context, false)
+                .iter()
+                .position(|entry| {
+                    matches!(entry, ContextEntry::Hook(index) if hooks[*index].path == path)
+                })
+                .unwrap()
+        };
+
+        // Narrow, the hook rows follow the instructions and Enter shows what each one runs.
+        app.context_entry_index = hook_entry(&app, &project_hooks);
+        let screen = draw_at(&mut app, 80, 24);
+        assert!(screen.contains("HOOKS · 1 run"), "{screen}");
+        assert!(screen.contains("~/.claude/settings.json"), "{screen}");
+        assert!(
+            screen
+                .lines()
+                .any(|row| row.contains("guard.json") && row.contains("not run")),
+            "{screen}"
+        );
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.view, View::Info { .. }));
+        let screen = draw_at(&mut app, 80, 24);
+        assert!(screen.contains("PreToolUse [Bash]: guard.sh"), "{screen}");
+        assert!(screen.contains("trusted_folders.toml"), "{screen}");
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // Wide, the selected hook file's summary and contents sit beside the list.
+        app.context_entry_index = hook_entry(&app, &settings);
+        let screen = draw_at(&mut app, 160, 40);
+        assert!(screen.contains("SessionStart: swarmr ping"), "{screen}");
+        assert!(screen.contains("Contents"), "{screen}");
+
+        // A refresh keeps the selected hook file and shows its new handlers.
+        fs::write(
+            &settings,
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"swarmr ping"},{"type":"command","command":"herdr state"}]}]}}"#,
+        )
+        .unwrap();
+        app.reload_from_disk();
+        assert_eq!(app.context_entry_index, hook_entry(&app, &settings));
+        let screen = draw_at(&mut app, 160, 40);
+        assert!(screen.contains("HOOKS · 2 run"), "{screen}");
+        assert!(screen.contains("SessionStart: herdr state"), "{screen}");
     }
 
     #[test]
