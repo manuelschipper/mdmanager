@@ -236,6 +236,7 @@ pub(super) fn render_diff(
                 diff_area,
                 " Unified difference ",
                 &workspace.difference.unwrap_or_default(),
+                false,
             );
         }
         Err(error) => render_document(

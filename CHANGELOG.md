@@ -27,8 +27,9 @@
   (`excluded`, `skipped`, `path filter`) and Why alone gives the reason, instead of both repeating
   it. The Grok hook overlay hangs a wrapped `Hook` value the same way and widens to its longest
   line, up to the screen width, and the hook file preview beside the list shows JSON raw with its
-  indentation in Markdown mode too. Home's Global rows fit their paths to the row width, shortening
-  a long path from the start, so every status stays whole at 80 columns.
+  indentation in Markdown mode too, in the same margin as instruction previews, with wrapped lines
+  continuing at that margin. Home's Global rows fit their paths to the row width, shortening a
+  long path from the start, so every status stays whole at 80 columns.
 - **Claude double load of a symlinked user CLAUDE.md** — when `~/.claude/CLAUDE.md` is a symlink
   resolving to the same file as an `AGENTS.md` that Claude also loads as a project file, such as
   `~/.claude/AGENTS.md` for a launch under home, `mdmanager context --runtime claude` now lists both
