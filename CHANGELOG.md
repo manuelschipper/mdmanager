@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Faster TUI runtime switches** — switching the Context runtime draws the new load chain as
+  soon as the reload worker resolves it, instead of after the session's 100 ms input poll timeout,
+  and a switch that finds no disk change reuses the Git answers the watch already trusts instead
+  of starting Git again. In a small repository a debug build now settles a switch to Codex, Pi or
+  Grok in about 15 to 25 ms, down from about 115 ms, without flashing "checking instructions…"; a
+  runtime that takes longer than one frame still shows that state. Finished reloads and Claude
+  subfolder scans also appear within a frame; idle CPU use is unchanged.
 - **Claude double load of a symlinked user CLAUDE.md** — when `~/.claude/CLAUDE.md` is a symlink
   resolving to the same file as an `AGENTS.md` that Claude also loads as a project file, such as
   `~/.claude/AGENTS.md` for a launch under home, `mdmanager context --runtime claude` now lists both

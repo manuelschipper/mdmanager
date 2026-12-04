@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -765,9 +765,11 @@ fn check(
     let baseline = topology.scope(|| WatchSignature::observe(&request.watch, &mut listings));
     let changed = signature.is_none_or(|signature| baseline != signature);
     let observations = (changed || force).then(|| {
-        // A refresh asks Git once for its generation instead of trusting answers kept between
-        // quiet checks; answers this check already asked for again are this generation's.
-        if kept {
+        // A refresh for a disk change asks Git once for its generation instead of trusting
+        // answers kept between quiet checks; answers this check already asked for again are this
+        // generation's. A forced refresh that found no change, such as a runtime switch, keeps
+        // the answers the quiet checks still trust, so it starts no Git process.
+        if kept && changed {
             topology.forget();
         }
         topology.scope(|| {
@@ -900,13 +902,13 @@ impl ReloadWatcher {
         });
     }
 
-    /// Returns a finished refresh while it is current: the session still shows `runtime` and
-    /// requested no newer generation since the check started.
-    pub(super) fn poll(&mut self, runtime: ContextRuntime) -> Option<Refreshed> {
-        let finished = match self.pending.as_ref()?.receiver.try_recv() {
+    /// Returns a refresh that finishes within `wait` while it is current: the session still
+    /// shows `runtime` and requested no newer generation since the check started.
+    pub(super) fn poll(&mut self, runtime: ContextRuntime, wait: Duration) -> Option<Refreshed> {
+        let finished = match self.pending.as_ref()?.receiver.recv_timeout(wait) {
             Ok(finished) => Some(finished),
-            Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => None,
+            Err(RecvTimeoutError::Timeout) => return None,
+            Err(RecvTimeoutError::Disconnected) => None,
         };
         let pending = self.pending.take()?;
         self.last_watch = Instant::now();
@@ -925,7 +927,6 @@ impl ReloadWatcher {
         })
     }
 
-    #[cfg(test)]
     pub(super) fn is_pending(&self) -> bool {
         self.pending.is_some()
     }

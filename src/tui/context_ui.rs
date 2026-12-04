@@ -162,7 +162,6 @@ impl ContextUi {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn is_scanning(&self) -> bool {
         matches!(self.scan_status, ContextScanStatus::Scanning)
     }
