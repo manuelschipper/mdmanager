@@ -518,7 +518,7 @@ pub(super) fn hook_source_summary(source: &GrokHookSource) -> String {
 }
 
 /// A hook file's About rows above its contents, which are JSON and so never
-/// rendered as Markdown.
+/// rendered as Markdown, in the same readable column as instruction previews.
 fn render_hook_panel(
     frame: &mut Frame<'_>,
     source: &GrokHookSource,
@@ -539,6 +539,7 @@ fn render_hook_panel(
         contents_area,
         " Contents ",
         &source.content,
+        true,
     );
 }
 
@@ -1215,6 +1216,19 @@ mod tests {
             column("\"hooks\": {") + 2,
             "{screen}"
         );
+        // Its text starts in the same margin as an instruction file's preview.
+        let hook_margin = column("\"hooks\": {") - 2;
+        app.context_entry_index = context_entries(&app.inspection.context, false)
+            .iter()
+            .position(|entry| matches!(entry, ContextEntry::Source(_)))
+            .unwrap();
+        let screen = draw_at(&mut app, 200, 50);
+        let instruction_margin = screen
+            .lines()
+            .find_map(|row| row.find("Existing").map(|byte| row[..byte].chars().count()))
+            .unwrap();
+        assert_eq!(hook_margin, instruction_margin, "{screen}");
+        app.context_entry_index = hook_entry(&app, &settings);
 
         // A refresh keeps the selected hook file and shows its new handlers.
         fs::write(

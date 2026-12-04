@@ -424,12 +424,15 @@ pub(super) fn render_plain_document(
     );
 }
 
+/// Renders text verbatim whatever the document's render mode, such as JSON or a diff.
+/// `readable` gives it the centered readable column that instruction previews use.
 pub(super) fn render_raw_document(
     frame: &mut Frame<'_>,
     document: &mut DocumentState,
     area: Rect,
     title: &str,
     content: &Arc<str>,
+    readable: bool,
 ) {
     render_lines(
         frame,
@@ -438,7 +441,7 @@ pub(super) fn render_raw_document(
         title,
         content,
         RenderMode::Raw,
-        false,
+        readable,
         false,
     );
 }
