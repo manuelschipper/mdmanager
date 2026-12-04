@@ -316,6 +316,17 @@ pub(crate) fn is_grok_rule(path: &Path, paths: &Paths) -> bool {
         })
 }
 
+/// A Grok named instruction file (`AGENTS.md`, `AGENT.md`, `CLAUDE.local.md`, ...) directly inside
+/// `~/.grok` or `$GROK_HOME`. Grok loads these but does not document them as a user rule location.
+fn is_grok_home_named_file(path: &Path, paths: &Paths) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| crate::context::grok::GROK_INSTRUCTION_CANDIDATES.contains(&name))
+        && path.parent().is_some_and(|parent| {
+            parent == paths.home.join(".grok") || parent == crate::context::grok::grok_home(paths)
+        })
+}
+
 fn validate_manifest(manifest: &Manifest, paths: &Paths) -> Result<(), String> {
     if manifest.sections.is_empty() {
         return Err("manifest must define at least one section".into());
@@ -343,6 +354,14 @@ fn validate_manifest(manifest: &Manifest, paths: &Paths) -> Result<(), String> {
             return Err(format!("target {id} has an empty title"));
         }
         let output = expand_target_path(&target.path, &paths.home)?;
+        // Checked before the filename family so every Grok named file, AGENT.md included, gets
+        // the Grok-specific path to use rather than the generic AGENTS.md/CLAUDE.md advice.
+        if is_grok_home_named_file(&output, paths) {
+            return Err(format!(
+                "target {id} path {} is not a supported Grok Global file: Grok loads named files directly in ~/.grok or $GROK_HOME but does not document them, and only ~/.grok/rules/*.md is a documented Grok Global path; use ~/.grok/rules/mdmanager.md",
+                target.path
+            ));
+        }
         if !matches!(
             output.file_name().and_then(|name| name.to_str()),
             Some("AGENTS.md" | "CLAUDE.md")
@@ -356,14 +375,6 @@ fn validate_manifest(manifest: &Manifest, paths: &Paths) -> Result<(), String> {
         if output == paths.home.join(".claude/AGENTS.md") {
             return Err(format!(
                 "target {id} path ~/.claude/AGENTS.md is not a Claude Global file: Claude reads it only as an ancestor project .claude/AGENTS.md for launches under HOME, beside ~/.claude/CLAUDE.md, and Grok loads both; use ~/.claude/CLAUDE.md"
-            ));
-        }
-        if output.parent().is_some_and(|parent| {
-            parent == paths.home.join(".grok") || parent == crate::context::grok::grok_home(paths)
-        }) {
-            return Err(format!(
-                "target {id} path {} is not a supported Grok Global file: Grok loads named files directly in ~/.grok or $GROK_HOME but does not document them, and only ~/.grok/rules/*.md is a documented Grok Global path; use ~/.grok/rules/mdmanager.md",
-                target.path
             ));
         }
         if !output_paths.insert(output) {
@@ -965,8 +976,9 @@ path = "sections/local.md"
                 .contains("use ~/.claude/CLAUDE.md")
         );
         // Grok loads named files directly in its home, but only its rules directory is documented.
-        for path in ["~/.grok/AGENTS.md", "~/.grok/CLAUDE.md"] {
-            let source = VALID.replace("~/.claude/CLAUDE.md", path);
+        for name in crate::context::grok::GROK_INSTRUCTION_CANDIDATES {
+            let path = format!("~/.grok/{name}");
+            let source = VALID.replace("~/.claude/CLAUDE.md", &path);
             let (_temp, global) = global(&source, &[("sections/common.md", "text")]);
             assert!(
                 global

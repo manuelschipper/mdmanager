@@ -82,9 +82,9 @@ Global requirements:
 - `~/.claude/AGENTS.md` is refused. Claude has no user-level `AGENTS.md`: it reads that file only
   as an ancestor project `.claude/AGENTS.md` for launches under home, beside `~/.claude/CLAUDE.md`,
   and Grok loads both. Use `~/.claude/CLAUDE.md`.
-- `~/.grok/AGENTS.md` and `~/.grok/CLAUDE.md` (or the same names under `$GROK_HOME`) are refused.
-  Grok loads them, but its documented user rule location is `rules/*.md`. Use
-  `~/.grok/rules/mdmanager.md`.
+- Grok's named files directly in `~/.grok` or `$GROK_HOME` (`AGENTS.md`, `CLAUDE.md`, `AGENT.md`,
+  `CLAUDE.local.md` and their spellings) are refused. Grok loads them, but its documented user rule
+  location is `rules/*.md`. Use `~/.grok/rules/mdmanager.md`.
 - Section IDs and expanded target paths are unique.
 - `[targets.*]` is the shared catalog. Each Profile names a non-empty subset of those Targets.
   Lists are non-empty and duplicate-free; unknown Target keys fail.
