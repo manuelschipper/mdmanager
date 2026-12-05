@@ -10,7 +10,9 @@ use walkdir::{DirEntry, WalkDir};
 use crate::config::{GlobalConfig, Paths};
 use crate::deploy;
 use crate::git_worktree;
-use duplicate_instructions::{LoadedInstructions, instruction_prompt_text};
+use duplicate_instructions::{
+    FileIdentity, LoadedInstructions, file_identity, rule_without_frontmatter,
+};
 
 mod duplicate_instructions;
 pub(crate) mod grok;
@@ -188,6 +190,9 @@ pub(crate) struct Audit {
     /// for other runtimes, whose hooks Context does not report, and for the TUI's empty
     /// placeholder while a runtime switch resolves on its reload worker.
     pub(crate) hooks: Option<Vec<grok_hooks::GrokHookSource>>,
+    /// Every file the duplicate-instruction check compared, Claude's `@` imports at any depth
+    /// included. The TUI watches them so that editing one refreshes the warnings.
+    pub(crate) compared_files: Vec<PathBuf>,
 }
 
 impl Audit {
@@ -208,8 +213,10 @@ impl Audit {
         global: Option<&GlobalConfig>,
     ) -> Self {
         let mut audit = Self::resolve_sources(runtime, directory, paths, global);
-        let warnings = audit.duplicate_warnings(paths, global);
+        let loaded = audit.loaded_instructions(paths);
+        let warnings = audit.duplicate_warnings(&loaded, paths, global);
         audit.warnings.extend(warnings);
+        audit.compared_files = loaded.into_iter().map(|file| file.path).collect();
         audit
     }
 
@@ -235,20 +242,28 @@ impl Audit {
         audit
     }
 
-    /// Duplicate-instruction warnings for the files this runtime loads at startup, then, for
-    /// Grok, the Global Grok rule's `[compat.claude] agents` fix.
-    fn duplicate_warnings(&self, paths: &Paths, global: Option<&GlobalConfig>) -> Vec<String> {
-        let loaded = match self.runtime {
+    /// The files this runtime loads at startup, with the text each sends, that the
+    /// duplicate-instruction check compares.
+    fn loaded_instructions(&self, paths: &Paths) -> Vec<LoadedInstructions> {
+        match self.runtime {
             ContextRuntime::Claude => {
                 claude_loaded_instructions(&self.sources, paths, &self.directory)
             }
-            // The editor keeps duplicate Markdown: two paths to one file load twice.
-            ContextRuntime::Cursor => startup_instructions(&self.sources, false),
-            _ => startup_instructions(&self.sources, true),
-        };
+            runtime => startup_instructions(&self.sources, runtime),
+        }
+    }
+
+    /// Duplicate-instruction warnings for `loaded`, then, for Grok, the Global Grok rule's
+    /// `[compat.claude] agents` fix.
+    fn duplicate_warnings(
+        &self,
+        loaded: &[LoadedInstructions],
+        paths: &Paths,
+        global: Option<&GlobalConfig>,
+    ) -> Vec<String> {
         let mut warnings = duplicate_instructions::duplicate_instruction_warnings(
             self.runtime,
-            &loaded,
+            loaded,
             &self.directory,
             global,
         );
@@ -452,6 +467,7 @@ fn resolve_claude(directory: &Path, paths: &Paths) -> Audit {
         .count();
     Audit {
         hooks: None,
+        compared_files: Vec::new(),
         runtime: ContextRuntime::Claude,
         directory: directory.to_owned(),
         sources,
@@ -480,7 +496,9 @@ pub(crate) fn status_duplicate_warnings(
                     source.state == SourceState::Startup && targets.contains(&source.path)
                 })
             })
-            .flat_map(|audit| audit.duplicate_warnings(paths, Some(global)))
+            .flat_map(|audit| {
+                audit.duplicate_warnings(&audit.loaded_instructions(paths), paths, Some(global))
+            })
             .collect()
     })
 }
@@ -804,11 +822,11 @@ fn claude_user_md_is_symlink(user: &Path) -> bool {
 }
 
 /// The files an audit loads at startup with the text each sends: a truncated file sends its
-/// included bytes, and a rule drops its frontmatter. With `same_file_loads_once`, two paths to
-/// one file share an identity and are not duplicates.
+/// included bytes, and a rule drops its frontmatter. Two paths to one file share an identity and
+/// are not duplicates, except in the Cursor editor, which keeps duplicate Markdown.
 fn startup_instructions(
     sources: &[ContextSource],
-    same_file_loads_once: bool,
+    runtime: ContextRuntime,
 ) -> Vec<LoadedInstructions> {
     sources
         .iter()
@@ -816,20 +834,30 @@ fn startup_instructions(
             let content = match source.state {
                 SourceState::Startup => &*source.content,
                 SourceState::Truncated { included, .. } => {
-                    source.content.get(..included).unwrap_or(&source.content)
+                    // Codex's byte budget can split a character; the partial one is not compared.
+                    let mut end = included.min(source.content.len());
+                    while !source.content.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    &source.content[..end]
                 }
                 _ => return None,
             };
-            let identity = if same_file_loads_once {
-                fs::canonicalize(&source.path).unwrap_or_else(|_| source.path.clone())
+            let text = match (source.scope.ends_with("rule"), runtime) {
+                (false, _) => content,
+                (true, ContextRuntime::Cursor) => cursor_rule_body(content),
+                (true, _) => rule_without_frontmatter(content),
+            };
+            let identity = if runtime == ContextRuntime::Cursor {
+                FileIdentity::Path(source.path.clone())
             } else {
-                source.path.clone()
+                file_identity(&source.path)
             };
             Some(LoadedInstructions {
                 path: source.path.clone(),
                 display: source.display.clone(),
                 identity,
-                text: instruction_prompt_text(&source.scope, content).to_owned(),
+                text: text.to_owned(),
             })
         })
         .collect()
@@ -846,23 +874,21 @@ fn claude_loaded_instructions(
 ) -> Vec<LoadedInstructions> {
     let user = claude_config_dir(paths).join("CLAUDE.md");
     let mut loaded = Vec::new();
-    for mut file in startup_instructions(sources, true) {
-        let own = fs::canonicalize(&file.path).ok();
+    for mut file in startup_instructions(sources, ContextRuntime::Claude) {
+        // A missing or unreadable import compares as empty text but is still watched.
         let mut imports = claude_loaded_paths(&file.path, &file.text, &paths.home)
-            .into_iter()
-            .filter(|(canonical, _)| Some(canonical) != own.as_ref())
-            .filter_map(|(canonical, import)| {
-                Some(LoadedInstructions {
-                    display: display_path(&import, paths, directory),
-                    text: fs::read_to_string(&import).ok()?,
-                    identity: canonical,
-                    path: import,
-                })
+            .into_values()
+            .map(|import| LoadedInstructions {
+                display: display_path(&import, paths, directory),
+                text: fs::read_to_string(&import).unwrap_or_default(),
+                identity: file_identity(&import),
+                path: import,
             })
+            .filter(|import| import.identity != file.identity)
             .collect::<Vec<_>>();
-        imports.sort_by(|left, right| left.identity.cmp(&right.identity));
+        imports.sort_by(|left, right| left.path.cmp(&right.path));
         if file.path == user && claude_user_md_is_symlink(&user) {
-            file.identity = user.clone();
+            file.identity = FileIdentity::Path(user.clone());
         }
         loaded.push(file);
         loaded.append(&mut imports);
@@ -1257,6 +1283,7 @@ fn resolve_codex(directory: &Path, paths: &Paths) -> Audit {
     let used = settings.max_bytes.saturating_sub(remaining);
     Audit {
         hooks: None,
+        compared_files: Vec::new(),
         runtime: ContextRuntime::Codex,
         directory: directory.to_owned(),
         sources,
@@ -1368,6 +1395,7 @@ fn resolve_cursor(directory: &Path, paths: &Paths) -> Audit {
         .count();
     Audit {
         hooks: None,
+        compared_files: Vec::new(),
         runtime: ContextRuntime::Cursor,
         directory: directory.to_owned(),
         sources,
@@ -1562,6 +1590,16 @@ fn cursor_rule_state(content: &str) -> SourceState {
     SourceState::Relevant("loaded when explicitly selected in Cursor".into())
 }
 
+/// The rule text the Cursor editor sends: what follows the header `cursor_rule_state` accepts,
+/// which may start after leading whitespace and ends at the next `---`.
+fn cursor_rule_body(content: &str) -> &str {
+    content
+        .trim_start()
+        .strip_prefix("---")
+        .and_then(|rest| rest.find("---").map(|end| &rest[end + 3..]))
+        .unwrap_or(content)
+}
+
 fn cursor_rule_scalar(value: &str) -> CursorRuleValue {
     match value {
         "true" => CursorRuleValue::Bool(true),
@@ -1733,6 +1771,7 @@ fn resolve_pi(directory: &Path, paths: &Paths) -> Audit {
         .count();
     Audit {
         hooks: None,
+        compared_files: Vec::new(),
         runtime: ContextRuntime::Pi,
         directory: directory.to_owned(),
         sources,
@@ -2639,11 +2678,12 @@ mod tests {
                 temp.path().join(".pi/agent/AGENTS.md"),
                 body.to_owned(),
             ),
-            // The editor drops rule frontmatter, so only the body is compared.
+            // The editor drops rule frontmatter, even after a leading blank line, so only the
+            // body is compared.
             (
                 ContextRuntime::Cursor,
                 temp.path().join(".cursor/rules/team.mdc"),
-                format!("---\nalwaysApply: true\n---\n{body}"),
+                format!("\n---\nalwaysApply: true\n---\n{body}"),
             ),
         ];
         for (_, path, content) in &homes {
@@ -2668,10 +2708,58 @@ mod tests {
             );
         }
 
-        // Two paths to one file load once, so they are not a duplicate.
+        // Text too short to count as a paragraph is still identical once the editor drops a
+        // header that follows a blank line.
+        let short = temp.path().join("short");
+        fs::create_dir_all(short.join(".cursor/rules")).unwrap();
+        fs::write(short.join("AGENTS.md"), "Use tabs.\n").unwrap();
+        fs::write(
+            short.join(".cursor/rules/tabs.mdc"),
+            "\n---\nalwaysApply: true\n---\nUse tabs.\n",
+        )
+        .unwrap();
+        let audit = Audit::resolve(ContextRuntime::Cursor, &short, &home, None);
+        assert_eq!(audit.warnings.len(), 1, "{:#?}", audit.warnings);
+        assert!(
+            audit.warnings[0].contains("./.cursor/rules/tabs.mdc")
+                && audit.warnings[0].contains("./AGENTS.md")
+        );
+
+        // Two paths to one file, by symlink or hard link, load once and are not a duplicate.
         fs::remove_file(&codex).unwrap();
         std::os::unix::fs::symlink(cwd.join("AGENTS.md"), &codex).unwrap();
         let audit = Audit::resolve(ContextRuntime::Codex, &cwd, &home, None);
+        assert!(audit.warnings.is_empty(), "{:#?}", audit.warnings);
+        fs::remove_file(&codex).unwrap();
+        fs::hard_link(cwd.join("AGENTS.md"), &codex).unwrap();
+        let audit = Audit::resolve(ContextRuntime::Codex, &cwd, &home, None);
+        assert!(audit.warnings.is_empty(), "{:#?}", audit.warnings);
+
+        // Only the bytes Codex includes count: a budget that splits the first character of the
+        // project file leaves nothing of it to repeat the global file.
+        fs::remove_file(&codex).unwrap();
+        let accented = format!("\u{e9}{body}");
+        fs::write(&codex, &accented).unwrap();
+        fs::write(cwd.join("AGENTS.md"), &accented).unwrap();
+        fs::write(
+            temp.path().join(".codex/config.toml"),
+            "project_doc_max_bytes = 1\n",
+        )
+        .unwrap();
+        let audit = Audit::resolve(ContextRuntime::Codex, &cwd, &home, None);
+        assert!(
+            audit
+                .sources
+                .iter()
+                .any(|source| source.path == cwd.join("AGENTS.md")
+                    && source.state
+                        == SourceState::Truncated {
+                            included: 1,
+                            total: accented.len()
+                        }),
+            "{:#?}",
+            audit.sources
+        );
         assert!(audit.warnings.is_empty(), "{:#?}", audit.warnings);
     }
 

@@ -56,14 +56,16 @@ impl WatchInput {
 }
 
 /// Every path the accepted generation read or looked for: Context sources and their imports,
-/// and each file its inspection observed, such as Project, Local and Global targets, Sections,
-/// and open documents.
+/// the files the duplicate-instruction check compared, such as Claude's nested `@` imports, and
+/// each file its inspection observed, such as Project, Local and Global targets, Sections, and
+/// open documents.
 fn known_paths(inspection: &InstructionInspection) -> Vec<PathBuf> {
     let mut known = inspection
         .context
         .sources
         .iter()
         .flat_map(|source| std::iter::once(&source.path).chain(&source.imports))
+        .chain(&inspection.context.compared_files)
         .chain(
             inspection
                 .context
@@ -1782,6 +1784,41 @@ custom = ["common"]
         assert_ne!(signature(&app), before);
         app.reload_from_disk();
         assert_eq!(state(&app, &source), Some(SourceState::Startup));
+    }
+
+    #[test]
+    fn watcher_refreshes_duplicate_warnings_when_a_nested_claude_import_changes() {
+        let home = TempDir::new().unwrap();
+        let project = TempDir::new().unwrap();
+        let claude = home.path().join(".claude");
+        fs::create_dir_all(claude.join("rules")).unwrap();
+        let shared = "A rule the leaf import and a user rule both repeat word for word.\n";
+        fs::write(claude.join("CLAUDE.md"), "@middle.md\n").unwrap();
+        fs::write(claude.join("middle.md"), "@leaf.md\n").unwrap();
+        let leaf = claude.join("leaf.md");
+        fs::write(&leaf, shared).unwrap();
+        fs::write(claude.join("rules/copy.md"), shared).unwrap();
+
+        let mut app = App::new_at(
+            Paths::for_home(home.path()),
+            None,
+            project.path().to_owned(),
+        )
+        .unwrap();
+        let duplicated = |app: &App| {
+            app.context
+                .audit
+                .warnings
+                .iter()
+                .any(|warning| warning.starts_with("Duplicate instructions:"))
+        };
+        assert!(duplicated(&app), "{:#?}", app.context.audit.warnings);
+        // Editing only the import two hops away changes the watch and clears the warning.
+        let before = current_watch_signature(&app.watch_input());
+        fs::write(&leaf, "Different text now.\n").unwrap();
+        assert_ne!(current_watch_signature(&app.watch_input()), before);
+        app.reload_from_disk();
+        assert!(!duplicated(&app), "{:#?}", app.context.audit.warnings);
     }
 
     #[test]

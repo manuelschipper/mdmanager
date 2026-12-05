@@ -68,6 +68,7 @@ impl ContextUi {
             summary: String::new(),
             warnings: Vec::new(),
             hooks: None,
+            compared_files: Vec::new(),
         });
         self.resolving = true;
         // A descendant scan waits for the resolved audit, whose sources it skips.

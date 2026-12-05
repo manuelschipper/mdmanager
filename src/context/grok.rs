@@ -615,6 +615,7 @@ pub(super) fn resolve_grok(directory: &Path, paths: &Paths) -> Audit {
         directory: directory.to_owned(),
         sources,
         hooks: None,
+        compared_files: Vec::new(),
         warnings: settings.warnings,
         summary: format!(
             "{startup} load at startup · project files come first as always-applied workspace rules, then home files as user rules followed if appropriate"

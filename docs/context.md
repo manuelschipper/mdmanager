@@ -26,9 +26,9 @@ group of files. It names the files that have identical text, that contain the sa
 from your Global catalog or Project Sections from the repository, or that share a paragraph of at
 least 40 bytes; shorter shared paragraphs, such as a one-line heading, do not count. It compares
 the text the runtime sends: rule frontmatter, which Claude, Cursor and Grok drop, does not count,
-and a truncated file counts only its included part. Two paths to one file load once and are not
-duplicates, except where the runtime reads both (a symlinked Claude user `CLAUDE.md`, and the Cursor
-editor). A Claude `@` import counts as the imported file loading once on its own, not as a copy of
+and a truncated file counts only its included part. Two paths to one file, by symlink or hard
+link, load once and are not duplicates, except where the runtime reads both (a symlinked Claude
+user `CLAUDE.md`, and the Cursor editor). A Claude `@` import counts as the imported file loading once on its own, not as a copy of
 the file that imports it. Files that load later, such as path-filtered rules and subfolder
 instructions, are not compared.
 

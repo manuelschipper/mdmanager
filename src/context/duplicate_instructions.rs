@@ -6,6 +6,7 @@
 //! and subfolder instructions.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,16 +23,38 @@ pub(super) struct LoadedInstructions {
     /// The file as Context displays it.
     pub(super) display: String,
     /// Files with one identity load once, such as two paths to one file, and are not duplicates.
-    pub(super) identity: PathBuf,
+    pub(super) identity: FileIdentity,
     pub(super) text: String,
 }
 
-/// The text a runtime sends for a loaded file: a rule loses its frontmatter, which Claude,
-/// Cursor and Grok drop; other files are sent whole.
-pub(super) fn instruction_prompt_text<'a>(scope: &str, content: &'a str) -> &'a str {
-    if !scope.ends_with("rule") {
-        return content;
+/// Which file a loaded path reads. On Unix two paths to one file, through a symlink or a hard
+/// link, share a device and inode; elsewhere they share a canonical path. `Path` also marks a
+/// path a runtime reads on its own even when another path reaches the same file.
+#[derive(Debug, Eq, Hash, PartialEq)]
+pub(super) enum FileIdentity {
+    Inode { device: u64, inode: u64 },
+    Path(PathBuf),
+}
+
+/// The identity of the file `path` reads; a missing file is identified by its path.
+pub(super) fn file_identity(path: &Path) -> FileIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        if let Ok(metadata) = fs::metadata(path) {
+            return FileIdentity::Inode {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            };
+        }
     }
+    FileIdentity::Path(fs::canonicalize(path).unwrap_or_else(|_| path.to_owned()))
+}
+
+/// A Claude or Grok rule's text without its leading `---` frontmatter, which both runtimes drop.
+/// The Cursor editor parses headers its own way (`cursor_rule_body`).
+pub(super) fn rule_without_frontmatter(content: &str) -> &str {
     let Some(header) = content
         .strip_prefix("---\n")
         .or_else(|| content.strip_prefix("---\r\n"))
