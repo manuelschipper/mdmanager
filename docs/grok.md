@@ -88,12 +88,13 @@ then confirm the result with `mdmanager context --runtime grok`.
 
 ## Hide a Claude local disable from Grok
 
-Grok ignores `claudeMdExcludes`, so a file disabled for Claude in `.claude/settings.local.json`,
-including by `mdmanager local disable claude`, still loads in Grok. To hide it from Grok as well,
-ignore it in the repository's root `.gitignore`, a shared change. For a file under `.claude/`,
-`[compat.claude] agents = false` (or `rules = false` for `.claude/rules`) in `~/.grok/config.toml`
-also works, but hides every such Claude file from Grok; no cell covers the root files (see the
-table above). mdmanager has no Grok local disable.
+Grok ignores `claudeMdExcludes`. Disabling a file for Claude in `.claude/settings.local.json`,
+including with `mdmanager local disable claude`, leaves Grok's view unchanged: a file Grok loads
+keeps loading, and one a Grok gate already removes stays excluded. To hide a loaded file from Grok
+as well, ignore it in the repository's root `.gitignore`, a shared change. For
+`.claude/CLAUDE.md`, `.claude/CLAUDE.local.md` or a `.claude/rules` file, the matching
+`[compat.claude]` cell in the table above also works, but hides every such Claude file from Grok.
+mdmanager has no Grok local disable. Check the result with `mdmanager context --runtime grok`.
 
 ## Duplicate instructions
 

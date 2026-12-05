@@ -65,7 +65,7 @@ as `CLAUDE.md` does not match a project file. Patterns for symlinked `CLAUDE.md`
 and `AGENTS.md` match the link path; only rules also match their resolved target.
 
 `claudeMdExcludes`, which `mdmanager local disable claude` also writes, hides a file from Claude
-only; Grok still loads it. To hide it from Grok too, see
+only: if Grok loads the file, it still does. To hide it from Grok too, see
 [Grok](grok.md#hide-a-claude-local-disable-from-grok).
 
 The same setting can exclude an inherited `CLAUDE.md`. Remove only an exclusion the user asked the

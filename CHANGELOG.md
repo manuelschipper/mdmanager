@@ -3,10 +3,10 @@
 ## Unreleased
 
 - **Claude local disable names its Grok gap** — `mdmanager local disable claude` writes
-  `claudeMdExcludes`, which Grok ignores, so the disabled file still reaches Grok. The plan and the
-  success output now say so and name Grok's own options: the repository's root `.gitignore`, or
-  `[compat.claude] agents = false` (`rules = false` for `.claude/rules`) in `~/.grok/config.toml`
-  for files under `.claude/`. What disable writes is unchanged.
+  `claudeMdExcludes`, which Grok ignores, so a file Grok loads keeps loading there. The plan and
+  the success output now say so and name Grok's own options: the repository's root `.gitignore`,
+  or `[compat.claude] agents = false` in `~/.grok/config.toml` for `.claude/CLAUDE.md` and
+  `.claude/CLAUDE.local.md`. What disable writes is unchanged.
 - **Rebrand to mdmanager at mdmanager.dev** — the product is now named mdmanager everywhere:
   TUI titles (`mdmanager · Library`), status labels (`existing · not managed by mdmanager`),
   errors, help and bundled docs. The website and installer moved to `https://mdmanager.dev`;
