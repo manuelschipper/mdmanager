@@ -13,6 +13,12 @@ use crate::context::{PI_INSTRUCTION_CANDIDATES, claude_filename_matches};
 use crate::deploy::unified_diff;
 use crate::git_worktree::command;
 
+/// How to hide a Claude local-disable source from Grok too. Grok ignores `claudeMdExcludes`
+/// and honours only the repository's root `.gitignore` and its `[compat.claude]` cells; no cell
+/// covers a root `CLAUDE.md`, `CLAUDE.local.md` or `AGENTS.md`. Shown in the disable plan and
+/// after a Claude disable succeeds. Unsupported: a Grok local disable.
+pub(crate) const CLAUDE_DISABLE_GROK_OPTIONS: &str = "To hide it from Grok, ignore it in the repository's root .gitignore, a shared change.\nFor a file under .claude/, [compat.claude] agents = false (rules = false for .claude/rules)\nin ~/.grok/config.toml hides every such Claude file from Grok.";
+
 /// Local-disable runtime: a runtime with a verified local disable mechanism.
 /// Unsupported: Codex local disable; `parse()` rejects `codex` with the reason.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1245,11 +1251,12 @@ impl LocalRepository {
             source: source.clone(),
             output: output.clone(),
             text: format!(
-                "Shared file\n  {} will not be modified.\n\nEdit\n  {}\n  add {} to claudeMdExcludes{}\n\nThe setting is machine-local and shared by this repository's worktrees.\nA new Claude session is required.",
+                "Shared file\n  {} will not be modified.\n\nEdit\n  {}\n  add {} to claudeMdExcludes{}\n\nThe setting is machine-local and shared by this repository's worktrees.\nA new Claude session is required.\n\nGrok\n  Grok ignores claudeMdExcludes and still loads this file.\n  {}",
                 source.display(),
                 output.display(),
                 source.display(),
                 exclusion_text.as_deref().unwrap_or_default(),
+                CLAUDE_DISABLE_GROK_OPTIONS.replace('\n', "\n  "),
             ),
             reviewed_output,
             exclusion: Some(exclusion),

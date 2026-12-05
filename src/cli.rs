@@ -538,6 +538,12 @@ fn local_command(paths: &Paths, command: LocalCommand) -> Result<ExitCode, Strin
             }
             repository.apply_disable(&plan)?;
             println!("Disabled {} locally", source.display());
+            if runtime == local::DisableRuntime::Claude {
+                println!(
+                    "Grok still loads it.\n{}",
+                    local::CLAUDE_DISABLE_GROK_OPTIONS
+                );
+            }
             Ok(ExitCode::SUCCESS)
         }
         LocalCommand::Restore { runtime, yes } => {

@@ -64,6 +64,10 @@ The same steps disable a shared `AGENTS.md` that Claude reads directly. Claude m
 as `CLAUDE.md` does not match a project file. Patterns for symlinked `CLAUDE.md`, `CLAUDE.local.md`,
 and `AGENTS.md` match the link path; only rules also match their resolved target.
 
+`claudeMdExcludes`, which `mdmanager local disable claude` also writes, hides a file from Claude
+only; Grok still loads it. To hide it from Grok too, see
+[Grok](grok.md#hide-a-claude-local-disable-from-grok).
+
 The same setting can exclude an inherited `CLAUDE.md`. Remove only an exclusion the user asked the
 agent to remove; broader globs may come from another settings layer. mdmanager merges exclusions
 from user settings, the managed settings file and drop-ins, the local settings file, and the
