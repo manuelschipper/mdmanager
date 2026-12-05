@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the demo fixture: a Personal library with an applied Global Profile and a
-# Project, "harbor", whose CLAUDE.md and AGENTS.md share one Project Section.
+# Project, "harbor", whose CLAUDE.md imports AGENTS.md and adds one Claude-only Section.
 set -euo pipefail
 
 mkdir -p "$HOME/.mdmanager/sections" "$HOME/.claude" "$HOME/.codex" "$HOME/.cursor/rules" "$HOME/.pi/agent"
@@ -93,13 +93,13 @@ cat > "$HOME/.mdmanager/sections/delegation.md" <<'MD'
 ## Delegation
 
 - Delegate long tasks to a second agent in a worktree.
-- Available runtimes: claude, codex, cursor, pi.
+- Available runtimes: claude, codex, grok, pi.
 MD
 cat > "$HOME/.mdmanager/sections/delegation-hosted.md" <<'MD'
 ## Delegation
 
 - This machine runs unattended. Never wait for a human answer.
-- Delegate only to codex, cursor and pi; claude is reserved for review.
+- Delegate only to codex, grok and pi; claude is reserved for review.
 MD
 cat > "$HOME/.mdmanager/sections/hosted-ops.md" <<'MD'
 ## Hosted machine
@@ -132,7 +132,7 @@ name = "Codex workflow"
 path = "sections/codex.md"
 
 [targets.claude]
-sections = ["common", "claude"]
+sections = ["claude"]
 
 [targets.agents]
 sections = ["common", "codex"]
