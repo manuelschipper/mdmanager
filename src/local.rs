@@ -118,7 +118,7 @@ impl LocalTargetStatus {
             Self::Stale => "out of sync",
             Self::Modified => "changed on disk",
             Self::Missing => "not found",
-            Self::External => "existing · not managed by mdmanager.ai",
+            Self::External => "existing · not managed by mdmanager",
         }
     }
 }
@@ -582,13 +582,13 @@ impl LocalRepository {
         match self.disable_status(runtime)? {
             DisableStatus::Owned => {
                 return Err(format!(
-                    "{} already has an mdmanager.ai-owned local disable",
+                    "{} already has an mdmanager-owned local disable",
                     runtime.key()
                 ));
             }
             DisableStatus::Modified => {
                 return Err(format!(
-                    "{} local disable changed after mdmanager.ai wrote it; resolve the modified file first",
+                    "{} local disable changed after mdmanager wrote it; resolve the modified file first",
                     runtime.key()
                 ));
             }
@@ -673,7 +673,7 @@ impl LocalRepository {
                     .any(|ancestor| ancestor.ends_with(".claude/rules"));
                 if is_rule || claude_name.is_none() {
                     return Err(format!(
-                        "{} is not a Claude instruction file mdmanager.ai can disable",
+                        "{} is not a Claude instruction file mdmanager can disable",
                         source.display()
                     ));
                 }
@@ -727,7 +727,7 @@ impl LocalRepository {
         let state_key = self.disable_state_key(plan.runtime);
         if state.disables.contains_key(&state_key) {
             return Err(format!(
-                "{} already has an mdmanager.ai-owned local disable",
+                "{} already has an mdmanager-owned local disable",
                 plan.runtime.key()
             ));
         }
@@ -800,7 +800,7 @@ impl LocalRepository {
         let disable = state
             .disables
             .get(&state_key)
-            .ok_or_else(|| format!("no mdmanager.ai-owned {} disable", runtime.key()))?;
+            .ok_or_else(|| format!("no mdmanager-owned {} disable", runtime.key()))?;
         self.validate_disable_ownership(disable)?;
         let owned = disable.owned();
         let path = PathBuf::from(&owned.path);
@@ -816,7 +816,7 @@ impl LocalRepository {
             DisableOwned::Pi { .. } => {
                 if !unchanged {
                     return Err(format!(
-                        "{} changed after mdmanager.ai wrote it; refusing restore",
+                        "{} changed after mdmanager wrote it; refusing restore",
                         path.display()
                     ));
                 }

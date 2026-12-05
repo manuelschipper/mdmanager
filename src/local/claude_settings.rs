@@ -113,7 +113,7 @@ fn remove_json_array_string(source: &str, key: &str, value: &str) -> Result<Stri
         return Ok(output);
     }
     Err(format!(
-        "Claude settings no longer contain the mdmanager.ai-owned exclusion {value}"
+        "Claude settings no longer contain the mdmanager-owned exclusion {value}"
     ))
 }
 

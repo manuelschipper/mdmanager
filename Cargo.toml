@@ -6,7 +6,7 @@ rust-version = "1.91.1"
 license = "MIT"
 description = "Manage your AGENTS.md across machines and runtimes"
 repository = "https://github.com/manuelschipper/mdmanager"
-homepage = "https://mdmanager.ai"
+homepage = "https://mdmanager.dev"
 publish = false
 
 [dependencies]

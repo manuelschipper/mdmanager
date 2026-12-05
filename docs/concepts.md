@@ -36,7 +36,7 @@ Rendering reads and validates Sections and writes nothing. Applying writes the t
 operations normally performed by the coding agent; the TUI only displays their inputs and results.
 
 Managed targets use one status vocabulary: `current`, `out of sync`, `changed on disk`, `existing ·
-not managed by mdmanager.ai`, or `not found`. Project targets use the applicable subset. mdmanager
+not managed by mdmanager`, or `not found`. Project targets use the applicable subset. mdmanager
 never overwrites Local Instructions that are changed on disk or not managed.
 
 The TUI Library browses every configured Profile, Personal Section, and current-project Section,

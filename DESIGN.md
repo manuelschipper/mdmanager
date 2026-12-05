@@ -1,4 +1,4 @@
-# mdmanager.ai design
+# mdmanager design
 
 ## Product contract
 
@@ -100,7 +100,7 @@ Global heading. When no Profile is active the heading says **no active Profile**
 **Browse Profiles & Sections** row that opens the scope-aware catalog.
 
 ~~~text
-┌ mdmanager.ai · ~/repos/shared-app ─────────────────────────────────────┐
+┌ mdmanager · ~/repos/shared-app ────────────────────────────────────────┐
 │  CONTEXT · Claude                                                      │
 │>   3 sources at startup · 2 conditional                               │
 │                                                                        │
@@ -158,7 +158,7 @@ Context resolves one runtime at a time. On wide terminals it pairs the source ch
 non-focusable preview. Metadata and Markdown have separate borders.
 
 ~~~text
-┌ mdmanager.ai · Context · Claude ────────────────────────────────────────┐
+┌ mdmanager · Context · Claude ───────────────────────────────────────────┐
 │ LOADS AT STARTUP                     │ ABOUT                            │
 │  1 ~/.claude/CLAUDE.md               │ Path       ./CLAUDE.local.md     │
 │> 2 ./CLAUDE.local.md                 │ Status     project               │

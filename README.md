@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/hero.svg" alt="MD — mdmanager.ai" width="360">
+  <img src="assets/hero.svg" alt="MD — mdmanager" width="360">
 </p>
 
 <p align="center">
@@ -146,7 +146,7 @@ The agent performs instruction edits and Apply through the CLI. You use the TUI 
 Install a prebuilt binary for Linux or macOS (x86_64 and ARM64):
 
 ```sh
-curl -fsSL https://mdmanager.ai/install | sh
+curl -fsSL https://mdmanager.dev/install | sh
 ```
 
 Installs to `~/.local/bin` without sudo. Add it to your `PATH` if prompted.

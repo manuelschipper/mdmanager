@@ -592,7 +592,7 @@ pub(super) fn symlink_target_status(
                 resolved,
             ) {
                 format!(
-                    "{} {} · managed by mdmanager.ai · {}",
+                    "{} {} · managed by mdmanager · {}",
                     destination.scope,
                     destination.target,
                     destination
@@ -608,9 +608,9 @@ pub(super) fn symlink_target_status(
                     .is_some_and(|(parent, root)| parent.starts_with(root));
                 if source_is_project && project_root.is_some_and(|root| !resolved.starts_with(root))
                 {
-                    "outside the project · not managed by mdmanager.ai".into()
+                    "outside the project · not managed by mdmanager".into()
                 } else {
-                    "existing file · not managed by mdmanager.ai".into()
+                    "existing file · not managed by mdmanager".into()
                 }
             }
         }
@@ -636,12 +636,12 @@ pub(super) fn external_file_about(
     }
     let Some(info) = symlink_info(inspection, path) else {
         return format!(
-            "{kind} · existing · not managed by mdmanager.ai\nPath: {}",
+            "{kind} · existing · not managed by mdmanager\nPath: {}",
             path.display()
         );
     };
     format!(
-        "{kind}\nPath: {}\nType: symlink\nPoints to: {}\nLink: not managed by mdmanager.ai\nTarget: {}",
+        "{kind}\nPath: {}\nType: symlink\nPoints to: {}\nLink: not managed by mdmanager\nTarget: {}",
         path.display(),
         info.target.display(),
         symlink_target_status(

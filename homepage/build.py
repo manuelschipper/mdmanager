@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build mdmanager.ai into homepage/dist from the page fragment and repo docs."""
+"""Build the mdmanager site into homepage/dist from the page fragment and repo docs."""
 
 from html import escape
 from pathlib import Path
@@ -14,7 +14,7 @@ import markdown
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 OUT = HERE / "dist"
-SITE = "https://mdmanager.ai"
+SITE = "https://mdmanager.dev"
 DESCRIPTION = (
     "Manage your AGENTS.md across machines and runtimes. "
     "Reuse Markdown sections and choose a profile for each setup."
@@ -317,7 +317,7 @@ for source_path in sorted((ROOT / "docs").glob("*.md")):
       </div>
     </section>
   </main>'''
-    write_page(path, page(f"{title} · mdmanager.ai", description, path, "/docs/", content))
+    write_page(path, page(f"{title} · mdmanager", description, path, "/docs/", content))
     paths.append(path)
 
 changelog = (ROOT / "CHANGELOG.md").read_text()
@@ -326,7 +326,7 @@ content = f'''<main id="content" class="release"><div class="document">
   <div class="doc-path">CHANGELOG.md</div>
   <article class="article">{render_markdown(changelog)}</article>
 </div></main>'''
-write_page("/news/", page("Changelog · mdmanager.ai", "mdmanager releases and changes.", "/news/", "/news/", content))
+write_page("/news/", page("Changelog · mdmanager", "mdmanager releases and changes.", "/news/", "/news/", content))
 paths.append("/news/")
 
 content = f'''<main id="content" class="demo-panel">
@@ -335,11 +335,11 @@ content = f'''<main id="content" class="demo-panel">
   <p class="demo-text" id="demo-text">{escape(scenes[0]["text"])}</p>
   {demo}
 </main>'''
-write_page("/demo/", page("Demo · mdmanager.ai", "Browse Context and Profiles, review a shared Section change across runtimes, and apply it with mdmanager.", "/demo/", "", content))
+write_page("/demo/", page("Demo · mdmanager", "Browse Context and Profiles, review a shared Section change across runtimes, and apply it with mdmanager.", "/demo/", "", content))
 paths.append("/demo/")
 
 (OUT / "404.html").write_text(page(
-    "Page not found · mdmanager.ai", "This page could not be found.", "/404.html", "",
+    "Page not found · mdmanager", "This page could not be found.", "/404.html", "",
     '<main id="content" class="document article"><h1>Page not found</h1><p><a href="/">← Overview</a></p></main>',
     noindex=True,
 ))

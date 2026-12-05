@@ -74,7 +74,7 @@ const TOPICS: &[Topic] = &[
     ),
     topic!(
         "migrate",
-        "Move existing instructions into mdmanager.ai safely.",
+        "Move existing instructions into mdmanager safely.",
         "../docs/migrate.md"
     ),
 ];

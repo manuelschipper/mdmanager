@@ -560,7 +560,7 @@ pub(super) fn render_info(
 ) {
     let (area, wrapped_lines) = info_panel_geometry(screen, text, layout);
     let block = Block::default()
-        .title(format!(" mdmanager.ai · {title} "))
+        .title(format!(" mdmanager · {title} "))
         .title_style(
             Style::new()
                 .fg(active_theme().primary)

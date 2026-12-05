@@ -1029,7 +1029,7 @@ fn no_active_profile_text() -> String {
 
 fn global_setup_text() -> String {
     [
-        "Global Instructions are not managed by mdmanager.ai on this machine.",
+        "Global Instructions are not managed by mdmanager on this machine.",
         "Existing global instruction files remain visible on Home and in Context.",
         "The TUI does not edit instructions. Ask your coding agent to run 'mdmanager docs start', inspect the current instructions, and configure the intended Global Profile.",
     ]
@@ -1675,7 +1675,7 @@ fn render(frame: &mut Frame<'_>, app: &mut App) {
     );
     if frame.area().width < 54 || frame.area().height < 16 {
         frame.render_widget(
-            Paragraph::new("mdmanager.ai\n\nTerminal too small.\nNeed 54x16.\n\nq quit")
+            Paragraph::new("mdmanager\n\nTerminal too small.\nNeed 54x16.\n\nq quit")
                 .style(
                     Style::new()
                         .fg(active_theme().text)
@@ -1683,7 +1683,7 @@ fn render(frame: &mut Frame<'_>, app: &mut App) {
                 )
                 .block(
                     Block::default()
-                        .title(" mdmanager.ai ")
+                        .title(" mdmanager ")
                         .title_style(
                             Style::new()
                                 .fg(active_theme().primary)
@@ -1759,7 +1759,7 @@ fn render_intro(frame: &mut Frame<'_>, (mark, caption): (Color, Option<Color>)) 
     lines.push(Line::raw(""));
     // The caption line is reserved even while hidden so the mark never shifts.
     lines.push(match caption {
-        Some(color) => Line::styled("mdmanager.ai", Style::new().fg(color)),
+        Some(color) => Line::styled("mdmanager", Style::new().fg(color)),
         None => Line::raw(""),
     });
     let area = frame.area();
@@ -2069,7 +2069,7 @@ fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
         ),
     };
     let block = Block::default()
-        .title(" mdmanager.ai ")
+        .title(" mdmanager ")
         .title_style(
             Style::new()
                 .fg(active_theme().primary)
@@ -2336,7 +2336,7 @@ fn render_help(frame: &mut Frame<'_>, app: &App, screen: Rect) -> Rect {
     .min(30);
     let area = bounded_around(screen, help_anchor_area(app, screen), 88, height);
     let block = Block::default()
-        .title(format!(" mdmanager.ai · Help · {context} "))
+        .title(format!(" mdmanager · Help · {context} "))
         .title_style(
             Style::new()
                 .fg(active_theme().primary)
@@ -2406,7 +2406,7 @@ fn render_picker(frame: &mut Frame<'_>, app: &App, screen: Rect) {
         .saturating_add(8);
     let area = bounded(screen, 72, height);
     let block = Block::default()
-        .title(" mdmanager.ai · Context Runtime ")
+        .title(" mdmanager · Context Runtime ")
         .title_style(
             Style::new()
                 .fg(active_theme().primary)
@@ -2500,7 +2500,7 @@ fn render_theme_picker(frame: &mut Frame<'_>, app: &App, screen: Rect) {
         .min(30);
     let area = bounded(screen, 72, height);
     let block = Block::default()
-        .title(" mdmanager.ai · Theme ")
+        .title(" mdmanager · Theme ")
         .title_style(
             Style::new()
                 .fg(active_theme().primary)
@@ -2755,7 +2755,7 @@ mod tests {
             KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
         );
         let picker = draw(&mut app);
-        assert!(picker.contains("mdmanager.ai · Context Runtime"));
+        assert!(picker.contains("mdmanager · Context Runtime"));
         assert!(picker.contains("Pi"));
         assert!(!picker.contains("Codex"));
         assert!(!picker.contains("PROJECT INSTRUCTIONS"));

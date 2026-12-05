@@ -1,6 +1,6 @@
 # Start
 
-mdmanager.ai splits work among a coding agent, the CLI, and the TUI:
+mdmanager splits work among a coding agent, the CLI, and the TUI:
 
 - The coding agent interprets intent and edits Markdown or manifests.
 - The CLI creates, adopts, validates, renders, applies, disables, and restores.
@@ -37,7 +37,7 @@ anything the user already answered explicitly.
     including any `.git/info/exclude` rule or `.claude/settings.local.json` exclusion mdmanager
     changed.
 
-Global targets that are changed on disk, not managed by mdmanager.ai, or symlinked are never replaced
+Global targets that are changed on disk, not managed by mdmanager, or symlinked are never replaced
 silently. Interactive Apply shows the difference and a `y` authorizes replacement. Non-interactive
 Apply stops with `retry with --force`; add **--yes --force** only after approval of that specific
 replacement. Either path creates a numbered backup. Do not ask the user to reproduce CLI mechanics

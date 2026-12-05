@@ -800,7 +800,7 @@ fn source_metadata(
         );
     let link = symlink_info(input.inspection, &source.path);
     let ownership = source_ownership(input, source)
-        .unwrap_or_else(|| "existing file · mdmanager.ai only inspects it".into());
+        .unwrap_or_else(|| "existing file · mdmanager only inspects it".into());
     let mut metadata = vec![field("Path", Line::raw(source.display.clone()))];
     if let Some(info) = &link {
         metadata.extend([
@@ -821,7 +821,7 @@ fn source_metadata(
                     info,
                 )),
             ),
-            field("Link", Line::raw("not managed by mdmanager.ai")),
+            field("Link", Line::raw("not managed by mdmanager")),
         ]);
     }
     metadata.extend([

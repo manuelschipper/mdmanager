@@ -1,6 +1,6 @@
 # Configuration
 
-mdmanager.ai separates human-edited configuration from generated ownership state and backups.
+mdmanager separates human-edited configuration from generated ownership state and backups.
 
 ## Personal library and Global Profiles
 

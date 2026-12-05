@@ -245,7 +245,7 @@ pub(super) fn render_library(
     }
     let area = library_panel_area(screen, rows.len());
     let block = Block::default()
-        .title(" mdmanager.ai · Library ")
+        .title(" mdmanager · Library ")
         .title_style(
             Style::new()
                 .fg(active_theme().primary)
@@ -385,7 +385,7 @@ pub(super) fn render_global_profile(
         .collect::<Vec<_>>();
     let block = Block::default()
         .title(format!(
-            " mdmanager.ai · Profile {profile} · {} ",
+            " mdmanager · Profile {profile} · {} ",
             if active { "active" } else { "not active" }
         ))
         .title_style(
@@ -653,7 +653,7 @@ mod tests {
         let wide = draw_at(&mut app, 160, 50);
         let title = wide
             .lines()
-            .find(|line| line.contains("mdmanager.ai · Profile work · not active"))
+            .find(|line| line.contains("mdmanager · Profile work · not active"))
             .unwrap();
         let left = title
             .chars()

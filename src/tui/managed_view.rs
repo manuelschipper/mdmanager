@@ -89,7 +89,7 @@ pub(super) fn render_managed(
             ]),
             Line::from(vec![
                 Span::styled("Link         ", Style::new().fg(active_theme().muted)),
-                Span::raw("not managed by mdmanager.ai"),
+                Span::raw("not managed by mdmanager"),
             ]),
             Line::from(vec![
                 Span::styled("Contents     ", Style::new().fg(active_theme().muted)),

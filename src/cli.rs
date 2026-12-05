@@ -152,7 +152,7 @@ enum LocalCommand {
         #[arg(long, short = 'y')]
         yes: bool,
     },
-    /// Restore an mdmanager.ai-owned local disable.
+    /// Restore an mdmanager-owned local disable.
     Restore {
         /// Runtime: claude or pi.
         runtime: String,
@@ -545,11 +545,11 @@ fn local_command(paths: &Paths, command: LocalCommand) -> Result<ExitCode, Strin
             match repository.disable_status(runtime)? {
                 local::DisableStatus::Owned => {}
                 local::DisableStatus::None => {
-                    return Err(format!("no mdmanager.ai-owned {} disable", runtime.key()));
+                    return Err(format!("no mdmanager-owned {} disable", runtime.key()));
                 }
                 local::DisableStatus::Modified => {
                     return Err(format!(
-                        "{} local disable changed after mdmanager.ai wrote it; resolve the modified file first",
+                        "{} local disable changed after mdmanager wrote it; resolve the modified file first",
                         runtime.key()
                     ));
                 }
@@ -561,7 +561,7 @@ fn local_command(paths: &Paths, command: LocalCommand) -> Result<ExitCode, Strin
                 }
             }
             println!(
-                "Restore the mdmanager.ai-owned {} local disable. Unowned changes are preserved.",
+                "Restore the mdmanager-owned {} local disable. Unowned changes are preserved.",
                 runtime.label()
             );
             if !confirm_or_require_yes("Restore this local disable?", yes)? {
@@ -776,7 +776,7 @@ fn project_command(paths: &Paths, command: ProjectCommand) -> Result<ExitCode, S
                 println!("All project targets are current.");
                 return Ok(ExitCode::SUCCESS);
             }
-            println!("Git is your recovery; mdmanager.ai will not create project backups.");
+            println!("Git is your recovery; mdmanager will not create project backups.");
             if !confirm_or_require_yes("Apply these project targets?", yes)? {
                 println!("Cancelled.");
                 return Ok(ExitCode::FAILURE);

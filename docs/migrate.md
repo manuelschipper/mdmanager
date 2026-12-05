@@ -1,6 +1,6 @@
 # Migrate existing instructions
 
-This is an operational guide for converting existing agent instructions to mdmanager.ai without
+This is an operational guide for converting existing agent instructions to mdmanager without
 losing meaning or silently replacing files.
 
 ## Safety boundary
@@ -48,7 +48,7 @@ Review `.mdmanager/project.toml`, render each target, and run `mdmanager project
 ## 4. Apply and retire old paths
 
 After explicit approval, apply the intended global Profile and confirm `mdmanager status` reports the
-Profile targets current. Global targets changed on disk, not managed by mdmanager.ai, or symlinked require
+Profile targets current. Global targets changed on disk, not managed by mdmanager, or symlinked require
 replacement review and may create numbered backups. Project apply uses Git instead of machine
 backups.
 

@@ -55,7 +55,7 @@ impl GlobalTargetStatus {
             Self::Current => "current",
             Self::Stale => "out of sync",
             Self::Modified => "changed on disk",
-            Self::Unmanaged => "existing · not managed by mdmanager.ai",
+            Self::Unmanaged => "existing · not managed by mdmanager",
             Self::Missing => "not found",
             Self::Symlink => "symlink",
             Self::DanglingSymlink => "dangling symlink",

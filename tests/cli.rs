@@ -1124,7 +1124,7 @@ fn doctor_clears_invalid_state_when_no_profile_matches() {
     assert!(
         String::from_utf8(review.stdout)
             .unwrap()
-            .contains("existing · not managed by mdmanager.ai")
+            .contains("existing · not managed by mdmanager")
     );
     assert_eq!(
         fs::read_to_string(home.path().join(".codex/AGENTS.md")).unwrap(),

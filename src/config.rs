@@ -151,7 +151,7 @@ impl GlobalConfig {
             Ok(source) => source,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(format!(
-                    "not configured\n\nExpected configuration: {}\nAsk your coding agent to run `mdmanager docs start` and help configure mdmanager.ai.",
+                    "not configured\n\nExpected configuration: {}\nAsk your coding agent to run `mdmanager docs start` and help configure mdmanager.",
                     paths.config.display()
                 ));
             }

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Rebrand to mdmanager at mdmanager.dev** — the product is now named mdmanager everywhere:
+  TUI titles (`mdmanager · Library`), status labels (`existing · not managed by mdmanager`),
+  errors, help and bundled docs. The website and installer moved to `https://mdmanager.dev`;
+  install with `curl -fsSL https://mdmanager.dev/install | sh`. The old domain redirects there.
 - **Faster TUI runtime switches** — switching the Context runtime draws the new load chain as
   soon as the reload worker resolves it, instead of after the session's 100 ms input poll timeout,
   and a switch that finds no disk change reuses the Git answers the watch already trusts instead

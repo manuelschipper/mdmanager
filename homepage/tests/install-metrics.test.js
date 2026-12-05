@@ -23,7 +23,7 @@ function requestContext({ path = "/install", method = "GET", status = 200 } = {}
     response,
     writes,
     context: {
-      request: new Request(`https://mdmanager.ai${path}`, { method }),
+      request: new Request(`https://mdmanager.dev${path}`, { method }),
       env: { INSTALL_METRICS: database },
       next: async () => response,
       waitUntil(promise) {

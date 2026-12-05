@@ -612,7 +612,7 @@ fn validate_target_paths(root: &Path, manifest: &Manifest) -> Result<(), String>
 fn reject_target_symlink(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(format!(
-            "project target {} is a symlink; mdmanager.ai will not replace it",
+            "project target {} is a symlink; mdmanager will not replace it",
             path.display()
         )),
         Ok(metadata) if metadata.is_file() => Ok(()),

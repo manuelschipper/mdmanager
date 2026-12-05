@@ -1,4 +1,4 @@
-# mdmanager.ai homepage
+# mdmanager homepage
 
 A static site, organized like nah's `homepage/`. Edit `fragment.html` for the
 layout, styles, and homepage copy. `build.py` renders the repository's `docs/*.md`
@@ -21,7 +21,7 @@ python3 -m http.server 8090 --bind 127.0.0.1 --directory homepage/dist
 ```
 
 Open <http://127.0.0.1:8090>. Serve the generated `homepage/dist/` directory at the
-root of `mdmanager.ai`, with directory indexes and `404.html` as the error page.
+root of `mdmanager.dev`, with directory indexes and `404.html` as the error page.
 Rebuild after changing docs, the changelog, or site sources. Generated output is
 ignored by Git. The site needs no application server; only the theme toggle, copy
 button and demo tabs use JavaScript. Clipboard access requires HTTPS or localhost.
@@ -29,9 +29,9 @@ button and demo tabs use JavaScript. Clipboard access requires HTTPS or localhos
 ## Publish
 
 The site runs on Cloudflare Pages, project `mdmanager`, production branch `main`,
-with custom domain `mdmanager.ai`. For a release, build from the exact released
-commit after its GitHub release succeeds. For a website-only update, use its
-committed revision on `main`. Deploy from `homepage/` so Wrangler loads its D1
+with custom domain `mdmanager.dev`; `mdmanager.ai` redirects to it. For a release,
+build from the exact released commit after its GitHub release succeeds. For a
+website-only update, use its committed revision on `main`. Deploy from `homepage/` so Wrangler loads its D1
 binding:
 
 ```sh
@@ -45,7 +45,7 @@ caching. The installer selects a GitHub release and verifies the archive checksu
 before replacing the binary. GitHub releases and website deploys are separate.
 
 Verify `/`, `/docs/`, `/news/`, `/demo/`, `/install`, and an unknown path (404) on
-the immutable deployment URL and `https://mdmanager.ai`. Smoke-install into a
+the immutable deployment URL and `https://mdmanager.dev`. Smoke-install into a
 temporary `MDMANAGER_INSTALL_DIR` on Linux and macOS and check `--version`.
 
 ## Installer metrics

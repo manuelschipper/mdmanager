@@ -351,7 +351,7 @@ fn home_line(input: &OverviewInput<'_>, item: &HomeItem, width: usize) -> Line<'
             home_status_line(
                 project::target_filename(id).expect("validated Project target"),
                 20,
-                &format!("managed by mdmanager.ai · {status}"),
+                &format!("managed by mdmanager · {status}"),
                 managed_home_signal(input, &ManagedRef::Project(id.clone())),
             )
         }
@@ -361,7 +361,7 @@ fn home_line(input: &OverviewInput<'_>, item: &HomeItem, width: usize) -> Line<'
                 .and_then(|name| name.to_str())
                 .unwrap_or("instruction file");
             let status = symlink_info(input.inspection, path).map_or_else(
-                || "existing · not managed by mdmanager.ai".into(),
+                || "existing · not managed by mdmanager".into(),
                 |info| symlink_home_status(input, &info),
             );
             home_status_line(file, 20, &status, external_home_signal(input, path))
@@ -369,7 +369,7 @@ fn home_line(input: &OverviewInput<'_>, item: &HomeItem, width: usize) -> Line<'
         HomeItem::LocalDisable(runtime, status) => {
             let status = match status {
                 local::DisableStatus::Owned => "excluded locally",
-                local::DisableStatus::Modified => "exclusion changed outside mdmanager.ai",
+                local::DisableStatus::Modified => "exclusion changed outside mdmanager",
                 local::DisableStatus::Missing => "owned exclusion file is missing",
                 local::DisableStatus::None => "not configured",
             };
@@ -384,7 +384,7 @@ fn home_line(input: &OverviewInput<'_>, item: &HomeItem, width: usize) -> Line<'
         }
         HomeItem::LocalExternal(target, path) => {
             let status = symlink_info(input.inspection, path).map_or_else(
-                || "existing · not managed by mdmanager.ai".into(),
+                || "existing · not managed by mdmanager".into(),
                 |info| symlink_home_status(input, &info),
             );
             home_status_line(
@@ -409,10 +409,7 @@ fn home_line(input: &OverviewInput<'_>, item: &HomeItem, width: usize) -> Line<'
                         {
                             view.instruction_status.label().into()
                         } else {
-                            format!(
-                                "managed by mdmanager.ai · {}",
-                                view.instruction_status.label()
-                            )
+                            format!("managed by mdmanager · {}", view.instruction_status.label())
                         }
                     },
                 );
@@ -488,7 +485,7 @@ fn home_line(input: &OverviewInput<'_>, item: &HomeItem, width: usize) -> Line<'
                                 view.instruction_status.label().into()
                             } else {
                                 format!(
-                                    "managed by mdmanager.ai · {}",
+                                    "managed by mdmanager · {}",
                                     view.instruction_status.label()
                                 )
                             }
@@ -555,7 +552,7 @@ fn home_line(input: &OverviewInput<'_>, item: &HomeItem, width: usize) -> Line<'
 /// What Home says about a Global source mdmanager does not manage.
 fn global_source_status(input: &OverviewInput<'_>, source: &ContextSource) -> String {
     symlink_info(input.inspection, &source.path).map_or_else(
-        || "existing · not managed by mdmanager.ai".into(),
+        || "existing · not managed by mdmanager".into(),
         |info| symlink_home_status(input, &info),
     )
 }
@@ -633,7 +630,7 @@ fn symlink_home_status(input: &OverviewInput<'_>, info: &SymlinkInfo) -> String 
                         .map_or("invalid", InstructionStatus::label)
                 )
             } else {
-                format!("symlink → {target} · target not managed by mdmanager.ai")
+                format!("symlink → {target} · target not managed by mdmanager")
             }
         }
         SymlinkResolution::Missing => format!("broken symlink → {target}"),
@@ -674,7 +671,7 @@ pub(super) fn global_symlink_home_status(
         resolved,
     )
     .map_or_else(
-        || "target not managed by mdmanager.ai".into(),
+        || "target not managed by mdmanager".into(),
         |destination| {
             if destination
                 .status
@@ -816,7 +813,7 @@ mod tests {
                 row.trim_matches('"')
                     .trim_end_matches('│')
                     .trim_end()
-                    .ends_with("mdmanager.ai"),
+                    .ends_with("mdmanager"),
                 "{screen}"
             );
         }

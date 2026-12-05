@@ -1,4 +1,4 @@
-# Records the mdmanager.ai workflow demo from a clean installation.
+# Records the mdmanager workflow demo from a clean installation.
 FROM rust:1.91.1-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
