@@ -86,6 +86,16 @@ No cell removes a project's root `CLAUDE.md`, `CLAUDE.local.md` or `AGENTS.md`, 
 in `$GROK_HOME`. mdmanager never edits Grok configuration. Ask your coding agent to set a cell,
 then confirm the result with `mdmanager context --runtime grok`.
 
+## Hide a Claude local disable from Grok
+
+Grok ignores `claudeMdExcludes`. Disabling a file for Claude in `.claude/settings.local.json`,
+including with `mdmanager local disable claude`, leaves Grok's view unchanged: a file Grok loads
+keeps loading, and one a Grok gate already removes stays excluded. To hide a loaded file from Grok
+as well, ignore it in the repository's root `.gitignore`, a shared change. For
+`.claude/CLAUDE.md`, `.claude/CLAUDE.local.md` or a `.claude/rules` file, the matching
+`[compat.claude]` cell in the table above also works, but hides every such Claude file from Grok.
+mdmanager has no Grok local disable. Check the result with `mdmanager context --runtime grok`.
+
 ## Duplicate instructions
 
 Context warns when the same instructions reach Grok twice; see
