@@ -714,7 +714,7 @@ fn discovered_global_sources(
             // Grok loads every home source it finds, named files and rules alike.
             let every_home_source =
                 matches!(runtime, ContextRuntime::Cursor | ContextRuntime::Grok);
-            Audit::resolve(runtime, directory, paths, None)
+            Audit::resolve_sources(runtime, directory, paths, None)
                 .sources
                 .into_iter()
                 .filter(move |source| {

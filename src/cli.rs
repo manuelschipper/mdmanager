@@ -902,11 +902,12 @@ fn status(global: &GlobalConfig) -> Result<ExitCode, String> {
             view.path.display()
         );
     }
-    // Like Context, the Grok warning describes a launch in the current directory.
-    if let Some(warning) = std::env::current_dir().ok().and_then(|directory| {
-        crate::context::grok::grok_claude_global_status_warning(&directory, &global.paths, global)
-    }) {
-        println!("Warning: {warning}");
+    // Like Context, duplicate warnings describe a launch in the current directory.
+    if let Ok(directory) = std::env::current_dir() {
+        for warning in crate::context::status_duplicate_warnings(&directory, &global.paths, global)
+        {
+            println!("Warning: {warning}");
+        }
     }
     if views
         .iter()

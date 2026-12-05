@@ -35,6 +35,10 @@ folder outside a repository.
   attach only after the agent reads files there. Context does not scan them.
 - `.cursorignore` can hide instruction files; Context does not model it.
 - The editor keeps duplicate Markdown: a `CLAUDE.md` symlinked to `AGENTS.md` loads twice.
+  Context warns when the same instructions load twice at startup, even through two paths to one
+  file, and compares rules without their header; see
+  [duplicate instructions](context.md#duplicate-instructions). Remove the extra file or stop
+  composing the repeated Sections into more than one of them.
 - The editor loads `CLAUDE.md` and `CLAUDE.local.md` only when its third-party extensibility
   setting is on, which Context cannot read, so it reports them as uncertain.
 

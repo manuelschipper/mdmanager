@@ -957,6 +957,27 @@ fn render_apply_status_and_modified_recovery() {
             .unwrap()
             .contains("current")
     );
+
+    // Launched in home, Claude also loads a copy of the Global file at ~/.claude/AGENTS.md;
+    // status and Context both warn. A canonical home keeps one spelling of the user file.
+    let canonical_home = fs::canonicalize(home.path()).unwrap();
+    let copy = canonical_home.join(".claude/AGENTS.md");
+    fs::copy(canonical_home.join(".claude/CLAUDE.md"), &copy).unwrap();
+    let duplicate_warned = |arguments: &[&str]| {
+        let output = mdmanager_in(&canonical_home, &canonical_home, arguments);
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .any(|line| {
+                line.contains("Warning: Duplicate instructions:")
+                    && line.contains("CLAUDE.md")
+                    && line.contains("AGENTS.md")
+            })
+    };
+    assert!(duplicate_warned(&["status"]));
+    assert!(duplicate_warned(&["context", "--runtime", "claude"]));
+    fs::remove_file(&copy).unwrap();
+    assert!(!duplicate_warned(&["status"]));
     let no_op = mdmanager(home.path(), &["apply", "--yes"]);
     assert!(no_op.status.success());
     let no_op = String::from_utf8(no_op.stdout).unwrap();

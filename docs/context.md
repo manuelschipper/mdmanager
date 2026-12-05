@@ -13,11 +13,29 @@ mdmanager context --runtime claude --json
 ```
 
 It reports files that load at startup, sources that load when relevant, candidates skipped because
-another filename won, empty or truncated sources, and Claude and Grok exclusions. For Grok it also
-warns when the same instructions load twice. It honors `CODEX_HOME`, `CLAUDE_CONFIG_DIR`,
+another filename won, empty or truncated sources, Claude and Grok exclusions, and
+[duplicate instructions](#duplicate-instructions). It honors `CODEX_HOME`, `CLAUDE_CONFIG_DIR`,
 `GROK_HOME`, and `PI_CODING_AGENT_DIR`. Claude subfolder scanning finds `CLAUDE.md`,
 `CLAUDE.local.md`, `AGENTS.md`, and `.claude/rules/**/*.md` files without a fixed entry limit. It skips `.git` and
 non-rule symlinked directories; Claude rule symlinks are followed.
+
+## Duplicate instructions
+
+Context warns when the same instructions reach a runtime twice at startup, with one warning per
+group of files. It names the files that have identical text, that contain the same Personal Sections
+from your Global catalog or Project Sections from the repository, or that share a paragraph of at
+least 40 bytes; shorter shared paragraphs, such as a one-line heading, do not count. It compares
+the text the runtime sends: rule frontmatter, which Claude, Cursor and Grok drop, does not count,
+and a truncated file counts only its included part. Two paths to one file load once and are not
+duplicates, except where the runtime reads both (a symlinked Claude user `CLAUDE.md`, and the Cursor
+editor). A Claude `@` import counts as the imported file loading once on its own, not as a copy of
+the file that imports it. Files that load later, such as path-filtered rules and subfolder
+instructions, are not compared.
+
+Each warning starts with `Duplicate instructions:` and names a fix that fits its files; the runtime
+guides list the fixes. The warnings appear in the Context summary, in `--json` output, and in the
+TUI warnings row. `mdmanager status` prints them for a launch in the current directory, for each
+runtime that loads one of your Global targets there.
 
 ## Managed versus observed
 

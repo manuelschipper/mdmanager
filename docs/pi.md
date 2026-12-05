@@ -11,6 +11,10 @@ main checkout, its selected root file suppresses the main checkout's file with t
 Context shows that main file as not selected and names the worktree file. Different filenames,
 sibling worktrees, bare repository layouts, and submodules keep normal ancestor inheritance.
 
+Context warns when the global and a project file, or two ancestor files, repeat the same
+instructions; see [duplicate instructions](context.md#duplicate-instructions). Remove the extra file
+or stop composing the repeated Sections into more than one of them.
+
 Context follows Pi 1.5.2's [resource loader](https://github.com/earendil-works/pi/blob/v1.5.2/packages/coding-agent/src/core/resource-loader.ts).
 Candidate aliases on case-insensitive filesystems appear only once.
 

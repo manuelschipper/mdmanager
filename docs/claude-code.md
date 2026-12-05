@@ -48,6 +48,18 @@ mdmanager models complete `---` frontmatter headers and simple inline or block l
 YAML. A leading `---` without a closing delimiter is reported as ambiguous; close the header
 before relying on the reported loading behavior.
 
+## Duplicate instructions
+
+Context warns when Claude loads the same instructions twice at startup; see
+[duplicate instructions](context.md#duplicate-instructions) for what counts. The common case is a
+copy of `~/.claude/CLAUDE.md` at `~/.claude/AGENTS.md`: for a launch under home, Claude loads both.
+An imported file counts once on its own, so a `CLAUDE.md` holding only `@AGENTS.md` is never a
+duplicate of that `AGENTS.md`, and rule frontmatter does not count. Each warning names a fix that
+fits its files: remove the extra file, exclude one with `claudeMdExcludes` in
+`.claude/settings.local.json`, or, for an `AGENTS.md` and `CLAUDE.md` in one folder, replace the
+copy in `CLAUDE.md` with an `@AGENTS.md` line. For shared Sections or paragraphs, compose or keep
+them in only one file.
+
 ## Disable a rule for this repository
 
 To disable a shared Claude rule only on this machine, the user's coding agent should:

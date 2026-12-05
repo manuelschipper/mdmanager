@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Duplicate-instruction warnings for every runtime** — Context now warns when Claude, Codex,
+  the Cursor editor or Pi load the same instructions twice at startup, as it already did for Grok:
+  identical text, shared Personal or Project Sections, or shared paragraphs of at least 40 bytes.
+  For example, a copy of `~/.claude/CLAUDE.md` at `~/.claude/AGENTS.md` loads twice in Claude under
+  home. A Claude `@` import counts as the imported file loading once, not as a duplicate of its
+  importer. Each warning starts with `Duplicate instructions:` and names a fix that fits its files,
+  such as `claudeMdExcludes` or an `@AGENTS.md` line for Claude. The warnings appear in the
+  Context summary, JSON and TUI warnings row, and `mdmanager status` prints them for each runtime
+  that loads a Global target in the current directory. The Grok wording changed to match, and the
+  separate Claude symlinked-`CLAUDE.md` warning is now one of these.
+
 - **Rebrand to mdmanager at mdmanager.dev** — the product is now named mdmanager everywhere:
   TUI titles (`mdmanager · Library`), status labels (`existing · not managed by mdmanager`),
   errors, help and bundled docs. The website and installer moved to `https://mdmanager.dev`;

@@ -10,7 +10,9 @@ use walkdir::{DirEntry, WalkDir};
 use crate::config::{GlobalConfig, Paths};
 use crate::deploy;
 use crate::git_worktree;
+use duplicate_instructions::{LoadedInstructions, instruction_prompt_text};
 
+mod duplicate_instructions;
 pub(crate) mod grok;
 pub(crate) mod grok_hooks;
 
@@ -197,7 +199,23 @@ impl Audit {
         summary
     }
 
+    /// Resolves `runtime`'s load chain for a launch in `directory`, with its warnings, including
+    /// duplicate instructions.
     pub(crate) fn resolve(
+        runtime: ContextRuntime,
+        directory: &Path,
+        paths: &Paths,
+        global: Option<&GlobalConfig>,
+    ) -> Self {
+        let mut audit = Self::resolve_sources(runtime, directory, paths, global);
+        let warnings = audit.duplicate_warnings(paths, global);
+        audit.warnings.extend(warnings);
+        audit
+    }
+
+    /// Resolves the load chain without the duplicate-instruction check, for callers that read
+    /// only the sources or check duplicates themselves.
+    pub(crate) fn resolve_sources(
         runtime: ContextRuntime,
         directory: &Path,
         paths: &Paths,
@@ -214,11 +232,32 @@ impl Audit {
         if let Some(global) = global {
             annotate_managed(&mut audit, global);
         }
-        if runtime == ContextRuntime::Grok {
-            let warnings = grok::grok_duplicate_warnings(&audit, paths, global);
-            audit.warnings.extend(warnings);
-        }
         audit
+    }
+
+    /// Duplicate-instruction warnings for the files this runtime loads at startup, then, for
+    /// Grok, the Global Grok rule's `[compat.claude] agents` fix.
+    fn duplicate_warnings(&self, paths: &Paths, global: Option<&GlobalConfig>) -> Vec<String> {
+        let loaded = match self.runtime {
+            ContextRuntime::Claude => {
+                claude_loaded_instructions(&self.sources, paths, &self.directory)
+            }
+            // The editor keeps duplicate Markdown: two paths to one file load twice.
+            ContextRuntime::Cursor => startup_instructions(&self.sources, false),
+            _ => startup_instructions(&self.sources, true),
+        };
+        let mut warnings = duplicate_instructions::duplicate_instruction_warnings(
+            self.runtime,
+            &loaded,
+            &self.directory,
+            global,
+        );
+        if self.runtime == ContextRuntime::Grok {
+            warnings.extend(
+                global.and_then(|global| grok::grok_claude_global_warning(self, paths, global)),
+            );
+        }
+        warnings
     }
 
     /// Reads the hook files Grok runs for this Grok audit and adds their warnings. The TUI
@@ -389,7 +428,7 @@ fn resolve_claude(directory: &Path, paths: &Paths) -> Audit {
     skip_agents_md_loaded_through_claude_md(&mut sources, paths);
     sort_sources(&mut sources);
 
-    let mut warnings = claude_settings_files(directory, paths)
+    let warnings = claude_settings_files(directory, paths)
         .into_iter()
         .filter(|path| path.starts_with(claude_managed_dir()))
         .filter_map(|path| {
@@ -407,7 +446,6 @@ fn resolve_claude(directory: &Path, paths: &Paths) -> Audit {
                 })
         })
         .collect::<Vec<_>>();
-    warnings.extend(claude_user_symlink_warning(&sources, paths, directory));
     let startup = sources
         .iter()
         .filter(|source| matches!(source.state, SourceState::Startup))
@@ -420,6 +458,31 @@ fn resolve_claude(directory: &Path, paths: &Paths) -> Audit {
         warnings,
         summary: format!("{startup} load at startup"),
     }
+}
+
+/// The duplicate-instruction warnings `mdmanager status` prints for a launch in `directory`:
+/// those of each runtime that loads a Global target, from any Profile, at startup there.
+pub(crate) fn status_duplicate_warnings(
+    directory: &Path,
+    paths: &Paths,
+    global: &GlobalConfig,
+) -> Vec<String> {
+    let targets = global
+        .target_names()
+        .filter_map(|id| global.target_path(id).ok())
+        .collect::<HashSet<_>>();
+    git_worktree::Topology::default().scope(|| {
+        ContextRuntime::ALL
+            .into_iter()
+            .map(|runtime| Audit::resolve_sources(runtime, directory, paths, None))
+            .filter(|audit| {
+                audit.sources.iter().any(|source| {
+                    source.state == SourceState::Startup && targets.contains(&source.path)
+                })
+            })
+            .flat_map(|audit| audit.duplicate_warnings(paths, Some(global)))
+            .collect()
+    })
 }
 
 /// Which subfolder `AGENTS.md` files Claude's descendant scan reports, decided by the Project
@@ -695,8 +758,9 @@ fn annotate_claude_imports(sources: &mut [ContextSource], paths: &Paths) {
 /// Claude reads it once, through that CLAUDE file. A subfolder CLAUDE file loads only on
 /// demand, so it can hide only a subfolder AGENTS.md, never one that loads at startup.
 /// A user `CLAUDE.md` that is itself a symlink hides one only by import: Claude loads its
-/// target and a project AGENTS.md resolving to the same file twice (see
-/// `claude_user_symlink_warning`). A regular user file still hides an AGENTS.md symlinked to it.
+/// target and a project AGENTS.md resolving to the same file twice (a duplicate-instruction
+/// warning names them; see `claude_loaded_instructions`). A regular user file still hides an
+/// AGENTS.md symlinked to it.
 fn skip_agents_md_loaded_through_claude_md(sources: &mut Vec<ContextSource>, paths: &Paths) {
     let user = claude_config_dir(paths).join("CLAUDE.md");
     let user_is_symlink = claude_user_md_is_symlink(&user);
@@ -739,30 +803,71 @@ fn claude_user_md_is_symlink(user: &Path) -> bool {
     fs::symlink_metadata(user).is_ok_and(|metadata| metadata.file_type().is_symlink())
 }
 
-/// Warns when the user `CLAUDE.md` is a symlink resolving to the same file as an AGENTS.md that
-/// also loads at startup as a project file, such as `~/.claude/AGENTS.md` for a launch under
-/// home: Claude loads the same text twice, once per path.
-fn claude_user_symlink_warning(
+/// The files an audit loads at startup with the text each sends: a truncated file sends its
+/// included bytes, and a rule drops its frontmatter. With `same_file_loads_once`, two paths to
+/// one file share an identity and are not duplicates.
+fn startup_instructions(
+    sources: &[ContextSource],
+    same_file_loads_once: bool,
+) -> Vec<LoadedInstructions> {
+    sources
+        .iter()
+        .filter_map(|source| {
+            let content = match source.state {
+                SourceState::Startup => &*source.content,
+                SourceState::Truncated { included, .. } => {
+                    source.content.get(..included).unwrap_or(&source.content)
+                }
+                _ => return None,
+            };
+            let identity = if same_file_loads_once {
+                fs::canonicalize(&source.path).unwrap_or_else(|_| source.path.clone())
+            } else {
+                source.path.clone()
+            };
+            Some(LoadedInstructions {
+                path: source.path.clone(),
+                display: source.display.clone(),
+                identity,
+                text: instruction_prompt_text(&source.scope, content).to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// Claude's startup files, each followed by the files its `@` imports load. An imported file
+/// loads once and is compared on its own, never as part of its importer. A symlinked user
+/// `CLAUDE.md` keeps its own identity: Claude reads it apart from a project AGENTS.md that
+/// resolves to the same file, so the two load twice.
+fn claude_loaded_instructions(
     sources: &[ContextSource],
     paths: &Paths,
     directory: &Path,
-) -> Option<String> {
-    let user = sources.iter().find(|source| {
-        source.path == claude_config_dir(paths).join("CLAUDE.md")
-            && source.state == SourceState::Startup
-            && claude_user_md_is_symlink(&source.path)
-    })?;
-    let target = fs::canonicalize(&user.path).ok()?;
-    let agents = sources.iter().find(|source| {
-        source.state == SourceState::Startup
-            && claude_filename_matches(&source.path, "AGENTS.md")
-            && fs::canonicalize(&source.path).ok().as_ref() == Some(&target)
-    })?;
-    Some(format!(
-        "Claude loads the same text twice: {} is a symlink to the same file as {}, which also loads as a project AGENTS.md",
-        user.display,
-        display_path(&agents.path, paths, directory)
-    ))
+) -> Vec<LoadedInstructions> {
+    let user = claude_config_dir(paths).join("CLAUDE.md");
+    let mut loaded = Vec::new();
+    for mut file in startup_instructions(sources, true) {
+        let own = fs::canonicalize(&file.path).ok();
+        let mut imports = claude_loaded_paths(&file.path, &file.text, &paths.home)
+            .into_iter()
+            .filter(|(canonical, _)| Some(canonical) != own.as_ref())
+            .filter_map(|(canonical, import)| {
+                Some(LoadedInstructions {
+                    display: display_path(&import, paths, directory),
+                    text: fs::read_to_string(&import).ok()?,
+                    identity: canonical,
+                    path: import,
+                })
+            })
+            .collect::<Vec<_>>();
+        imports.sort_by(|left, right| left.identity.cmp(&right.identity));
+        if file.path == user && claude_user_md_is_symlink(&user) {
+            file.identity = user.clone();
+        }
+        loaded.push(file);
+        loaded.append(&mut imports);
+    }
+    loaded
 }
 
 fn claude_loaded_paths(path: &Path, content: &str, home: &Path) -> HashMap<PathBuf, PathBuf> {
@@ -2461,6 +2566,113 @@ mod tests {
         let audit = Audit::resolve(ContextRuntime::Claude, &cwd, &home, None);
         assert_eq!(startup(&audit), [user]);
         assert!(audit.warnings.is_empty());
+    }
+
+    #[test]
+    fn claude_warns_about_duplicate_instructions_but_not_imports() {
+        let temp = TempDir::new().unwrap();
+        let home = paths(temp.path());
+        let cwd = temp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let user = temp.path().join(".claude/CLAUDE.md");
+        let agents = temp.path().join(".claude/AGENTS.md");
+        let paragraph = "Every agent keeps this one shared rule in its instructions.";
+        fs::create_dir_all(temp.path().join(".claude")).unwrap();
+        fs::write(&agents, format!("# Agents\n\n{paragraph}\n")).unwrap();
+        let duplicates = |audit: &Audit| {
+            audit
+                .warnings
+                .iter()
+                .filter(|warning| warning.starts_with("Duplicate instructions:"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+
+        // Identical regular files: the user CLAUDE.md and home's .claude/AGENTS.md both load.
+        fs::copy(&agents, &user).unwrap();
+        let audit = Audit::resolve(ContextRuntime::Claude, &cwd, &home, None);
+        let warnings = duplicates(&audit);
+        assert_eq!(warnings.len(), 1, "{warnings:#?}");
+        assert!(warnings[0].contains("~/.claude/CLAUDE.md"));
+        assert!(warnings[0].contains("~/.claude/AGENTS.md"));
+        // The same-folder pair can import AGENTS.md instead of copying it.
+        assert!(warnings[0].contains("@AGENTS.md"));
+
+        // An import loads AGENTS.md once and is not a duplicate of its importer.
+        fs::write(&user, format!("@AGENTS.md\n\n{paragraph} Claude only.\n")).unwrap();
+        let audit = Audit::resolve(ContextRuntime::Claude, &cwd, &home, None);
+        assert!(duplicates(&audit).is_empty(), "{:#?}", audit.warnings);
+
+        // Imported text still counts once: a rule repeating it, under frontmatter Claude drops,
+        // is a duplicate of the imported file.
+        fs::create_dir_all(temp.path().join(".claude/rules")).unwrap();
+        let rule = temp.path().join(".claude/rules/shared.md");
+        fs::write(
+            &rule,
+            format!("---\ndescription: shared\n---\n# Agents\n\n{paragraph}\n"),
+        )
+        .unwrap();
+        let audit = Audit::resolve(ContextRuntime::Claude, &cwd, &home, None);
+        let warnings = duplicates(&audit);
+        assert_eq!(warnings.len(), 1, "{warnings:#?}");
+        assert!(warnings[0].contains("~/.claude/rules/shared.md"));
+        assert!(warnings[0].contains("~/.claude/AGENTS.md"));
+        assert!(!warnings[0].contains("~/.claude/CLAUDE.md"));
+        assert!(warnings[0].contains("claudeMdExcludes"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_pi_and_cursor_warn_when_the_same_instructions_load_twice() {
+        let temp = TempDir::new().unwrap();
+        let home = paths(temp.path());
+        let cwd = temp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let body =
+            "# Shared\n\nA rule that both the home and project files repeat word for word.\n";
+        fs::write(cwd.join("AGENTS.md"), body).unwrap();
+        let codex = temp.path().join(".codex/AGENTS.md");
+        let homes = [
+            (ContextRuntime::Codex, codex.clone(), body.to_owned()),
+            (
+                ContextRuntime::Pi,
+                temp.path().join(".pi/agent/AGENTS.md"),
+                body.to_owned(),
+            ),
+            // The editor drops rule frontmatter, so only the body is compared.
+            (
+                ContextRuntime::Cursor,
+                temp.path().join(".cursor/rules/team.mdc"),
+                format!("---\nalwaysApply: true\n---\n{body}"),
+            ),
+        ];
+        for (_, path, content) in &homes {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        for (runtime, path, _) in &homes {
+            let audit = Audit::resolve(*runtime, &cwd, &home, None);
+            assert_eq!(
+                audit.warnings.len(),
+                1,
+                "{runtime:?}: {:#?}",
+                audit.warnings
+            );
+            let home_display = display_path(path, &home, &cwd);
+            assert!(
+                audit.warnings[0].starts_with("Duplicate instructions:")
+                    && audit.warnings[0].contains(&home_display)
+                    && audit.warnings[0].contains("./AGENTS.md"),
+                "{runtime:?}: {:#?}",
+                audit.warnings
+            );
+        }
+
+        // Two paths to one file load once, so they are not a duplicate.
+        fs::remove_file(&codex).unwrap();
+        std::os::unix::fs::symlink(cwd.join("AGENTS.md"), &codex).unwrap();
+        let audit = Audit::resolve(ContextRuntime::Codex, &cwd, &home, None);
+        assert!(audit.warnings.is_empty(), "{:#?}", audit.warnings);
     }
 
     #[test]

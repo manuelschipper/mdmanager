@@ -4,21 +4,19 @@
 //! are not expanded, files are never truncated, and rule frontmatter is ignored, so every rule is
 //! always applied. Unsupported: `AGENTS.override.md`, which Grok does not read.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use std::sync::Arc;
 
 use super::{
-    Audit, ContextRuntime, ContextSource, SourceGroup, SourceState, ancestors_from, display_path,
-    push_source, regular_file, runtime_config_dir, scope_for,
+    Audit, ContextRuntime, SourceGroup, SourceState, ancestors_from, display_path, push_source,
+    regular_file, runtime_config_dir, scope_for,
 };
 use crate::config::{GlobalConfig, Paths};
 use crate::git_worktree;
-use crate::project::Workspace;
 
 /// Grok's instruction filenames in its per-directory candidate order. On a case-insensitive disk
 /// `Agents.md` finds `AGENTS.md` first, and Grok matches `.gitignore` against that spelling.
@@ -624,73 +622,12 @@ pub(super) fn resolve_grok(directory: &Path, paths: &Paths) -> Audit {
     }
 }
 
-/// The text Grok sends for a source: rules lose their frontmatter, other files are sent whole.
-fn grok_prompt_text(source: &ContextSource) -> &str {
-    let content = &*source.content;
-    if !source.scope.ends_with("rule") {
-        return content;
-    }
-    let Some(header) = content
-        .strip_prefix("---\n")
-        .or_else(|| content.strip_prefix("---\r\n"))
-    else {
-        return content;
-    };
-    let mut end = 0;
-    for line in header.split_inclusive('\n') {
-        end += line.len();
-        if line.trim_end() == "---" {
-            return &header[end..];
-        }
-    }
-    content
-}
-
-/// Paragraphs long enough that sharing one means two files repeat an instruction.
-fn grok_paragraphs(text: &str) -> HashSet<String> {
-    const MIN_PARAGRAPH_BYTES: usize = 40;
-    text.replace("\r\n", "\n")
-        .split("\n\n")
-        .map(str::trim)
-        .filter(|paragraph| paragraph.len() >= MIN_PARAGRAPH_BYTES)
-        .map(str::to_owned)
-        .collect()
-}
-
-/// Section bodies mdmanager composes: Personal Sections from the Global catalog and the
-/// launch directory's Project Sections.
-fn grok_known_sections(directory: &Path, global: Option<&GlobalConfig>) -> Vec<(String, Arc<str>)> {
-    let mut sections = global.map_or_else(Vec::new, |global| {
-        global
-            .manifest
-            .sections
-            .iter()
-            .filter_map(|section| {
-                Some((
-                    section.id.clone(),
-                    global.section_content(&section.id)?.into(),
-                ))
-            })
-            .collect::<Vec<_>>()
-    });
-    if let Ok(Some(project)) = Workspace::discover(directory) {
-        sections.extend(project.manifest.sections.iter().filter_map(|section| {
-            Some((
-                section.id.clone(),
-                project.section_content(&section.id)?.clone(),
-            ))
-        }));
-    }
-    sections.retain(|(_, content)| !content.trim().is_empty());
-    sections
-}
-
 /// The Grok duplicate warning for a Global Grok rule target: Grok loads both a catalog Grok rule
 /// target and the Claude Global file `~/.claude/CLAUDE.md`, which `[compat.claude] agents` lets
 /// in, so it gets both Global compositions. Read from `audit`'s startup files, not from the
 /// Profile, so the fix is named only while the Grok rule really loads. mdmanager never edits
 /// Grok's config.
-fn grok_claude_global_warning(
+pub(super) fn grok_claude_global_warning(
     audit: &Audit,
     paths: &Paths,
     global: &GlobalConfig,
@@ -713,129 +650,6 @@ fn grok_claude_global_warning(
         grok_home_display(&path, paths),
         grok_home_display(&grok_home(paths).join("config.toml"), paths),
     ))
-}
-
-/// The Global Grok rule warning `mdmanager status` prints: the same check as Context, on what
-/// Grok loads when launched in `directory`.
-pub(crate) fn grok_claude_global_status_warning(
-    directory: &Path,
-    paths: &Paths,
-    global: &GlobalConfig,
-) -> Option<String> {
-    grok_claude_global_warning(&resolve_grok(directory, paths), paths, global)
-}
-
-/// Warnings for instructions that reach Grok twice, one per group of loaded files: files with
-/// identical prompt text, files that contain the same Personal or Project Sections, or files
-/// that share paragraphs, then the Global Grok target's `[compat.claude] agents` fix. Rule
-/// frontmatter, which Grok drops, is not compared. Two paths to one file load once and are not
-/// duplicates.
-pub(super) fn grok_duplicate_warnings(
-    audit: &Audit,
-    paths: &Paths,
-    global: Option<&GlobalConfig>,
-) -> Vec<String> {
-    let mut warnings = grok_loaded_duplicate_warnings(audit, global);
-    warnings.extend(global.and_then(|global| grok_claude_global_warning(audit, paths, global)));
-    warnings
-}
-
-fn grok_loaded_duplicate_warnings(audit: &Audit, global: Option<&GlobalConfig>) -> Vec<String> {
-    let loaded = audit
-        .sources
-        .iter()
-        .filter(|source| source.state == SourceState::Startup)
-        .collect::<Vec<_>>();
-    if loaded.len() < 2 {
-        return Vec::new();
-    }
-    let texts = loaded
-        .iter()
-        .map(|source| grok_prompt_text(source).trim())
-        .collect::<Vec<_>>();
-    let names = |files: &[usize]| {
-        let names = files
-            .iter()
-            .map(|index| loaded[*index].display.as_str())
-            .collect::<Vec<_>>();
-        match names.split_last() {
-            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
-            _ => names.concat(),
-        }
-    };
-
-    let mut identical: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (index, text) in texts
-        .iter()
-        .enumerate()
-        .filter(|(_, text)| !text.is_empty())
-    {
-        identical.entry(text).or_default().push(index);
-    }
-    let mut groups = identical
-        .into_values()
-        .filter(|files| files.len() > 1)
-        .collect::<Vec<_>>();
-    groups.sort();
-    // Files with identical text also share every Section and paragraph; report them once.
-    let same_text = |files: &[usize]| {
-        groups
-            .iter()
-            .any(|group| files.iter().all(|file| group.contains(file)))
-    };
-    let mut warnings = groups
-        .iter()
-        .map(|files| {
-            format!(
-                "Grok loads duplicate instructions from {}: identical text",
-                names(files)
-            )
-        })
-        .collect::<Vec<_>>();
-
-    let mut sections_by_files: BTreeMap<Vec<usize>, Vec<String>> = BTreeMap::new();
-    for (id, content) in grok_known_sections(&audit.directory, global) {
-        let files = (0..loaded.len())
-            .filter(|index| texts[*index].contains(content.trim()))
-            .collect::<Vec<_>>();
-        if files.len() > 1 && !same_text(&files) {
-            let ids = sections_by_files.entry(files).or_default();
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
-    }
-    let mut paragraph_files: HashMap<String, Vec<usize>> = HashMap::new();
-    for (index, text) in texts.iter().enumerate() {
-        for paragraph in grok_paragraphs(text) {
-            paragraph_files.entry(paragraph).or_default().push(index);
-        }
-    }
-    let mut paragraphs_by_files: BTreeMap<Vec<usize>, usize> = BTreeMap::new();
-    for files in paragraph_files.into_values() {
-        if files.len() > 1 && !same_text(&files) && !sections_by_files.contains_key(&files) {
-            *paragraphs_by_files.entry(files).or_default() += 1;
-        }
-    }
-    warnings.extend(sections_by_files.iter().map(|(files, ids)| {
-        format!(
-            "Grok loads duplicate instructions from {}: each contains Sections {}",
-            names(files),
-            ids.join(", ")
-        )
-    }));
-    warnings.extend(paragraphs_by_files.iter().map(|(files, count)| {
-        let paragraphs = if *count == 1 {
-            "paragraph"
-        } else {
-            "paragraphs"
-        };
-        format!(
-            "Grok loads duplicate instructions from {}: {count} shared {paragraphs}",
-            names(files)
-        )
-    }));
-    warnings
 }
 
 #[cfg(test)]

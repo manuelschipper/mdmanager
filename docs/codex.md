@@ -12,6 +12,11 @@ the remaining budget before checking for whitespace-only content, and stops load
 when the budget is exhausted. Setting `project_doc_max_bytes = 0` disables project instructions.
 An explicitly empty `project_root_markers = []` limits discovery to the launch directory.
 
+Context warns when the global and a project file, or two project files, repeat the same
+instructions; see [duplicate instructions](context.md#duplicate-instructions). Remove the extra file
+or stop composing the repeated Sections into more than one of them. Two paths to one file are not
+duplicates.
+
 The Context summary's byte counter covers project instructions only. Global Codex instructions do
 not consume this budget even though they appear in the same startup chain.
 
