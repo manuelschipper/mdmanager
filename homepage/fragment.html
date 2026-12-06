@@ -125,13 +125,18 @@ a[aria-current=page] {
   color:var(--muted);
   font-size:12px
 }
+/* The box fits its content and sits centered under the hero; max-width keeps a long
+   command scrolling inside the box instead of widening the page. */
 .install {
-  margin:0 40px;
+  width:fit-content;
+  max-width:calc(100% - 80px);
+  margin:0 auto;
   padding:16px 20px;
   border:1px solid var(--border);
   min-width:0
 }
 .install legend {
+  margin:0 auto;
   color:var(--muted);
   padding:0 9px;
   font-size:12px
@@ -140,7 +145,7 @@ a[aria-current=page] {
   display:flex;
   gap:20px;
   align-items:center;
-  justify-content:space-between
+  justify-content:center
 }
 .command code {
   font:13px/1.9 'Space Mono',monospace;
@@ -404,12 +409,19 @@ aside a:not([aria-current=page]) {
   .hero p {
     font-size:13px
   }
+  /* Narrow screens keep a full-width box with the copy button at the far right. */
   .install {
+    width:auto;
+    max-width:none;
     margin:0 16px;
     padding:13px
   }
+  .install legend {
+    margin:0
+  }
   .command {
     align-items:flex-start;
+    justify-content:space-between;
     gap:9px
   }
   .command code {
