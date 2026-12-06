@@ -109,7 +109,7 @@ loop back to it without a half-drawn screen.
 
 ## Refresh the screenshot
 
-The README and social cards share `assets/context-rendered.png`. Capture it from
+The README and social cards share `assets/context-mdmanager.png`. Capture it from
 the current TUI and the demo fixture after changing document rendering or Context:
 
 ```sh
@@ -118,7 +118,7 @@ mkdir -p homepage/demo/out
 docker run --rm --network none -v "$PWD/homepage/demo/out:/out" \
   -v "$PWD/homepage/demo/context.tape:/demo/context.tape:ro" \
   mdmanager-demo /demo/context.tape
-cp homepage/demo/out/context-rendered.png assets/context-rendered.png
+cp homepage/demo/out/context-rendered.png assets/context-mdmanager.png
 ```
 
 Review the PNG before committing and deploying. When replacing a social-card

@@ -225,7 +225,7 @@ def page(title, description, path, current, content=None, noindex=False):
 <meta property="og:url" content="{SITE}{path}">
 <meta property="og:title" content="{title}">
 <meta property="og:description" content="{description}">
-<meta property="og:image" content="{SITE}/assets/context-rendered.png">
+<meta property="og:image" content="{SITE}/assets/context-mdmanager.png">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="theme-color" content="#282828">
 <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
@@ -289,7 +289,7 @@ shutil.copytree(HERE / "assets", OUT / "assets")
 shutil.copyfile(HERE / "install.sh", OUT / "install")
 (OUT / "_headers").write_text("/install\n  Content-Type: text/plain; charset=utf-8\n  Cache-Control: no-cache\n  X-Content-Type-Options: nosniff\n")
 (OUT / "_routes.json").write_text(json.dumps({"version": 1, "include": ["/install"], "exclude": []}))
-shutil.copyfile(ROOT / "assets/context-rendered.png", OUT / "assets/context-rendered.png")
+shutil.copyfile(ROOT / "assets/context-mdmanager.png", OUT / "assets/context-mdmanager.png")
 shutil.copytree(ROOT / "assets/demo", OUT / "assets/demo")
 (OUT / "assets/favicon.svg").write_text(
     mark.replace('class="mark"', 'color="#d79921"').replace('44 16 282 141', '34 -64 302 302')
