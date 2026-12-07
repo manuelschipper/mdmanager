@@ -157,17 +157,13 @@ pub(super) fn resolve_antigravity_plugins(
     scan: &AntigravityPluginScan,
 ) -> (Vec<AntigravityPluginReport>, Vec<PathBuf>) {
     let imports = antigravity_import_sources(paths);
+    let imported_folder = antigravity_home(paths).join("config/plugins");
     let mut considered = vec![antigravity_home(paths).join("config/import_manifest.json")];
     let display = |path: &Path| display_path(path, paths, directory);
     let plugins = scan
         .plugins
         .iter()
         .map(|(plugin, rule_files)| {
-            let folder = plugin
-                .directory
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
             let skills = antigravity_child_directories(&plugin.directory.join("skills"))
                 .into_iter()
                 .filter(|skill| skill.join("SKILL.md").is_file())
@@ -182,9 +178,12 @@ pub(super) fn resolve_antigravity_plugins(
                 route: plugin.route.clone(),
                 enabled_reason: plugin.enabled_reason.clone(),
                 excluded: plugin.excluded.clone(),
+                // agy plugin import stages each plugin in ~/.gemini/config/plugins/<name>, so
+                // only that folder carries the import's origin, not a same-named plugin found
+                // elsewhere.
                 import_source: imports
                     .iter()
-                    .find(|(name, _)| *name == folder || *name == plugin.name)
+                    .find(|(name, _)| imported_folder.join(name) == plugin.directory)
                     .map(|(_, source)| source.clone()),
                 rules: rule_files
                     .iter()
@@ -268,7 +267,7 @@ mod tests {
         );
         write(
             &config.join("import_manifest.json"),
-            r#"{"imports": [{"name": "cplug", "source": "claude-code"}]}"#,
+            r#"{"imports": [{"name": "cplug", "source": "claude-code"}, {"name": "twin", "source": "gemini-cli"}]}"#,
         );
         // A workspace plugin hides the home plugin of the same name.
         write(
@@ -348,7 +347,11 @@ mod tests {
         assert!(shadowed.excluded.as_deref().unwrap().contains("shadowed"));
         // Its always-on rule is not startup text while the plugin is off.
         assert!(!shadowed.rules[0].startup);
-        assert_eq!(plugin(&ws.join(".agents/plugins/twin")).status(), "on");
+        assert_eq!(shadowed.import_source.as_deref(), Some("gemini-cli"));
+        // The workspace plugin of the same name was never imported.
+        let workspace = plugin(&ws.join(".agents/plugins/twin"));
+        assert_eq!(workspace.status(), "on");
+        assert_eq!(workspace.import_source, None);
 
         let inherited = plugin(&fixture.join("shared/inherited"));
         assert_eq!(inherited.status(), "on");

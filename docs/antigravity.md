@@ -213,7 +213,8 @@ Context warns when:
   Antigravity does not have.
 - **A legacy file is about to move.** Without `~/.gemini/config/.migrated`, `agy`'s next start moves
   `~/.gemini/antigravity-cli/hooks.json` over `~/.gemini/config/hooks.json`, losing the hooks there.
-  Context then lists the legacy file as running and the shared file as replaced.
+  Context then lists the legacy file as running, in `~/.gemini/config` where it will run, and the
+  shared file as replaced.
 
 Antigravity does not run Claude Code, Cursor or Gemini CLI hook settings itself; they reach it only
 through `agy plugin import`.

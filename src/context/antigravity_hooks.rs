@@ -114,6 +114,8 @@ pub(crate) struct AntigravityHookSource {
     pub(crate) inactive: Option<String>,
     pub(crate) handlers: Vec<AntigravityHookHandler>,
     pub(crate) content: Arc<str>,
+    /// The folder its hooks run in; see `cwd`.
+    run_folder: PathBuf,
 }
 
 /// One command a named hook registers for one event.
@@ -132,9 +134,11 @@ pub(crate) struct AntigravityHookHandler {
 }
 
 impl AntigravityHookSource {
-    /// The folder a hook runs in: the one holding its `hooks.json`.
+    /// The folder a hook runs in: the one holding its `hooks.json`. For a legacy
+    /// `~/.gemini/antigravity-cli/hooks.json` that agy's next start moves, `~/.gemini/config`,
+    /// where it will run from.
     pub(crate) fn cwd(&self) -> &Path {
-        self.path.parent().unwrap_or(Path::new("/"))
+        &self.run_folder
     }
 
     /// Why `handler` never runs, if it does not: the file's reason first, then its own.
@@ -214,7 +218,7 @@ fn antigravity_handler_command(handler: &Value, at: &str) -> Result<String, Stri
 /// A list field: absent or `null` is empty; any other non-list drops the file.
 fn antigravity_json_list<'a>(value: Option<&'a Value>, at: &str) -> Result<&'a [Value], String> {
     match value {
-        None => Ok(&[]),
+        None | Some(Value::Null) => Ok(&[]),
         Some(Value::Array(items)) => Ok(items),
         Some(_) => Err(format!("{at} is not a list")),
     }
@@ -567,9 +571,11 @@ fn antigravity_matcher_warnings(sources: &[AntigravityHookSource]) -> Vec<String
             let Some(matcher) = &handler.matcher else {
                 continue;
             };
+            // `""` and `*` select every tool.
             if source.inactive.is_some()
                 || !handler.enabled
                 || !ANTIGRAVITY_TOOL_HOOK_EVENTS.contains(&handler.event.as_str())
+                || matches!(matcher.as_str(), "" | "*")
             {
                 continue;
             }
@@ -638,7 +644,11 @@ pub(super) fn resolve_antigravity_hooks(
     scan: &AntigravityPluginScan,
 ) -> (Vec<AntigravityHookSource>, Vec<String>, Vec<PathBuf>) {
     let (files, migrates) = antigravity_hook_files(scan, paths);
-    let mut considered = vec![antigravity_home(paths).join("config/.migrated")];
+    let config = antigravity_home(paths).join("config");
+    let legacy = antigravity_home(paths)
+        .join("antigravity-cli")
+        .join(ANTIGRAVITY_HOOK_FILE);
+    let mut considered = vec![config.join(".migrated")];
     let mut sources = Vec::new();
     let mut warnings = Vec::new();
     let mut held_back = 0;
@@ -665,7 +675,14 @@ pub(super) fn resolve_antigravity_hooks(
         if inactive.as_deref() == Some(antigravity_held_back_reason().as_str()) {
             held_back += 1;
         }
+        // A pending migration moves the legacy file into ~/.gemini/config before it runs.
+        let run_folder = if migrates && file.path == legacy {
+            config.clone()
+        } else {
+            file.path.parent().unwrap_or(Path::new("/")).to_owned()
+        };
         sources.push(AntigravityHookSource {
+            run_folder,
             path: file.path,
             display,
             origin: file.origin,
@@ -1041,6 +1058,8 @@ mod tests {
                         { "hooks": [{ "command": "no-matcher" }] },
                     ],
                     "preinvocation": [{ "command": "lower-event" }],
+                    // A null event list is an empty one, not a reason to drop the file.
+                    "SessionStart": null,
                 },
                 "matchers": {
                     "PostToolUse": [
@@ -1048,6 +1067,7 @@ mod tests {
                         { "matcher": "read_", "hooks": [{ "command": "partial" }] },
                         { "matcher": "(", "hooks": [{ "command": "bad-regex" }] },
                         { "matcher": "read.*|run_command", "hooks": [{ "command": "regex" }] },
+                        { "matcher": "", "hooks": [{ "command": "empty-matcher" }] },
                     ],
                 },
                 "off": { "enabled": false, "Stop": [{ "command": "turned-off" }] },
@@ -1095,6 +1115,7 @@ mod tests {
             "legacy",
             "partial",
             "regex",
+            "empty-matcher",
         ] {
             assert!(runs(command), "{command}");
         }
@@ -1116,6 +1137,7 @@ mod tests {
         assert_eq!(warned("`read_` of hook matchers"), 1, "{warnings:#?}");
         assert_eq!(warned("its matcher `(`"), 1, "{warnings:#?}");
         assert_eq!(warned("`read.*|run_command`"), 0, "{warnings:#?}");
+        assert_eq!(warned("matcher ``"), 0, "{warnings:#?}");
         assert_eq!(warned("Gemini CLI events (BeforeTool)"), 1, "{warnings:#?}");
         assert!(
             source(&sources, &gemini.join("hooks.json")).handlers[0]
@@ -1130,6 +1152,8 @@ mod tests {
         hooks(&legacy, "legacy", &["echo legacy"]);
         let (sources, warnings) = resolve(&ws, &paths);
         assert!(source(&sources, &legacy).inactive.is_none());
+        // It runs where agy moves it.
+        assert_eq!(source(&sources, &legacy).cwd(), config);
         assert!(
             source(&sources, &config.join("hooks.json"))
                 .inactive
@@ -1143,6 +1167,7 @@ mod tests {
         write(&config.join(".migrated"), "");
         let (sources, warnings) = resolve(&ws, &paths);
         assert!(source(&sources, &legacy).inactive.is_some());
+        assert_eq!(source(&sources, &legacy).cwd(), legacy.parent().unwrap());
         assert!(
             source(&sources, &config.join("hooks.json"))
                 .inactive
