@@ -9,9 +9,12 @@
 //! themselves, and every other rule together. A `user_global` file that is also reached as a rule
 //! loads twice.
 //!
+//! Hooks are reported by `antigravity_hooks.rs` and the plugin inventory by
+//! `antigravity_plugins.rs`, both from `antigravity_plugin_scan`'s discovery.
+//!
 //! Unsupported: `@[label](path)` include expansion; the per-session flags `--add-dir`,
-//! `--project` and `--gemini_dir`; which files agy demotes to pointers over its rules budget
-//! (Context only estimates the total); and Antigravity hooks.
+//! `--project` and `--gemini_dir`; and which files agy demotes to pointers over its rules budget
+//! (Context only estimates the total).
 
 use std::collections::HashMap;
 use std::env;
@@ -113,7 +116,7 @@ fn read_antigravity_json(path: &Path, reads: &mut AntigravityReads) -> Option<Va
 
 /// A path's bytes, the order agy sorts plugins and rule labels by. `Path`'s own ordering
 /// compares components, which puts `a/x` before `a-b/x`.
-fn antigravity_path_bytes(path: &Path) -> &[u8] {
+pub(super) fn antigravity_path_bytes(path: &Path) -> &[u8] {
     path.as_os_str().as_encoded_bytes()
 }
 
@@ -178,7 +181,7 @@ fn antigravity_rule_files(directory: &Path) -> Vec<PathBuf> {
     rules
 }
 
-fn is_antigravity_instruction_file(path: &Path) -> bool {
+pub(super) fn is_antigravity_instruction_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| ANTIGRAVITY_INSTRUCTION_FILES.contains(&name))
@@ -334,6 +337,13 @@ fn antigravity_manifest_entry_items(
         .collect()
 }
 
+/// One file (or plugin folder) a manifest lists, and the manifest whose `inherits` brought it in,
+/// if it came that way.
+struct ManifestItem {
+    path: PathBuf,
+    inherited_from: Option<PathBuf>,
+}
+
 /// The files (or plugin folders) a manifest lists, in entry order, then its `inherits`. An entry
 /// outside `scope.confine` is skipped with a warning.
 fn antigravity_manifest_items(
@@ -341,7 +351,7 @@ fn antigravity_manifest_items(
     scope: &ManifestScope<'_>,
     items: ManifestItems,
     reads: &mut AntigravityReads,
-) -> Vec<PathBuf> {
+) -> Vec<ManifestItem> {
     let read = |path: &Path, reads: &mut AntigravityReads| {
         let value = read_antigravity_json(path, reads)?;
         serde_json::from_value::<AntigravityManifest>(value)
@@ -373,12 +383,18 @@ fn antigravity_manifest_items(
             found.extend(
                 antigravity_manifest_entry_items(&target, entry, items)
                     .into_iter()
-                    .map(|(_, path)| path),
+                    .map(|(_, path)| ManifestItem {
+                        path,
+                        inherited_from: None,
+                    }),
             );
         }
     }
     for inherit in &parsed.inherits {
-        let Some(inherited) = resolve(inherit, reads).and_then(|path| read(&path, reads)) else {
+        let Some(inherited_path) = resolve(inherit, reads) else {
+            continue;
+        };
+        let Some(inherited) = read(&inherited_path, reads) else {
             continue;
         };
         for entry in &inherited.entries {
@@ -387,7 +403,10 @@ fn antigravity_manifest_items(
                     antigravity_manifest_entry_items(&target, entry, items)
                         .into_iter()
                         .filter(|(name, _)| inherit.keeps(name))
-                        .map(|(_, path)| path),
+                        .map(|(_, path)| ManifestItem {
+                            path,
+                            inherited_from: Some(inherited_path.clone()),
+                        }),
                 );
             }
         }
@@ -395,7 +414,7 @@ fn antigravity_manifest_items(
     found
 }
 
-fn antigravity_child_directories(directory: &Path) -> Vec<PathBuf> {
+pub(super) fn antigravity_child_directories(directory: &Path) -> Vec<PathBuf> {
     let mut children = fs::read_dir(directory)
         .into_iter()
         .flatten()
@@ -429,7 +448,20 @@ struct AntigravityLaunch<'a> {
     trusted: bool,
 }
 
-impl AntigravityLaunch<'_> {
+impl<'a> AntigravityLaunch<'a> {
+    fn observe(directory: &'a Path, paths: &'a Paths, reads: &mut AntigravityReads) -> Self {
+        let (levels, root) = antigravity_walk(directory);
+        Self {
+            canonical_root: fs::canonicalize(&root).unwrap_or_else(|_| root.clone()),
+            trusted: antigravity_launch_trusted(directory, paths, reads),
+            personal: antigravity_personal_directory(&root, paths, reads),
+            levels,
+            root,
+            directory,
+            paths,
+        }
+    }
+
     /// Each folder whose dot directories hold workspace rules and plugins, with the folders its
     /// manifests resolve relative paths against: walk levels try their own folder, then the Git
     /// root; the personal folder comes last and resolves against the Git root only.
@@ -446,13 +478,19 @@ impl AntigravityLaunch<'_> {
     }
 }
 
-/// One plugin folder Antigravity found, and why its rules do not load, if they do not.
-struct AntigravityPlugin {
-    directory: PathBuf,
-    name: String,
+/// One plugin folder Antigravity found, and why its rules and hooks do not load, if they do not.
+pub(super) struct AntigravityPlugin {
+    pub(super) directory: PathBuf,
+    pub(super) name: String,
     /// Found on the walk or through a workspace `plugins.json`, not under `~/.gemini/config`.
-    workspace: bool,
-    excluded: Option<String>,
+    pub(super) workspace: bool,
+    /// How agy found it: the plugins folder that holds it, or the `plugins.json` that lists it.
+    pub(super) route: String,
+    /// The manifest that makes the folder a plugin, if it has one.
+    pub(super) manifest: Option<PathBuf>,
+    /// Why the plugin is on, when it is: by default, or turned on in `config.json`.
+    pub(super) enabled_reason: String,
+    pub(super) excluded: Option<String>,
 }
 
 /// Every plugin folder in discovery order, once per resolved folder among the routes agy may use,
@@ -470,56 +508,65 @@ fn antigravity_plugins(
     } = launch;
     let display = |path: &Path| display_path(path, paths, launch.directory);
     let config = antigravity_home(paths).join("config");
+    let folder_route = |plugins: &Path| format!("in {}", display(plugins));
+    let manifest_route = |manifest: &Path, item: &ManifestItem| match &item.inherited_from {
+        None => format!("entry in {}", display(manifest)),
+        Some(inherited) => format!(
+            "entry in {}, inherited by {}",
+            display(inherited),
+            display(manifest)
+        ),
+    };
     let mut found = Vec::new();
     for (folder, bases) in launch.workspace_folders() {
         for dot in ANTIGRAVITY_DOT_DIRECTORIES {
             let dot = folder.join(dot);
+            let plugins = dot.join("plugins");
             found.extend(
-                antigravity_child_directories(&dot.join("plugins"))
+                antigravity_child_directories(&plugins)
                     .into_iter()
-                    .map(|path| (path, true)),
+                    .map(|path| (path, true, folder_route(&plugins))),
             );
             let scope = ManifestScope {
                 bases: bases.clone(),
                 confine: Some(canonical_root),
             };
+            let manifest = dot.join("plugins.json");
             found.extend(
-                antigravity_manifest_items(
-                    &dot.join("plugins.json"),
-                    &scope,
-                    ManifestItems::Plugins,
-                    reads,
-                )
-                .into_iter()
-                .map(|path| (path, true)),
+                antigravity_manifest_items(&manifest, &scope, ManifestItems::Plugins, reads)
+                    .into_iter()
+                    .map(|item| {
+                        let route = manifest_route(&manifest, &item);
+                        (item.path, true, route)
+                    }),
             );
         }
     }
+    let home_plugins = config.join("plugins");
     found.extend(
-        antigravity_child_directories(&config.join("plugins"))
+        antigravity_child_directories(&home_plugins)
             .into_iter()
-            .map(|path| (path, false)),
+            .map(|path| (path, false, folder_route(&home_plugins))),
     );
     let scope = ManifestScope {
         bases: vec![config.clone()],
         confine: None,
     };
+    let manifest = config.join("plugins.json");
     found.extend(
-        antigravity_manifest_items(
-            &config.join("plugins.json"),
-            &scope,
-            ManifestItems::Plugins,
-            reads,
-        )
-        .into_iter()
-        .map(|path| (path, false)),
+        antigravity_manifest_items(&manifest, &scope, ManifestItems::Plugins, reads)
+            .into_iter()
+            .map(|item| {
+                let route = manifest_route(&manifest, &item);
+                (item.path, false, route)
+            }),
     );
 
     let config_json = config.join("config.json");
     let enabled_settings = read_antigravity_json(&config_json, reads);
     let mut seen = Vec::new();
     let mut plugins = Vec::new();
-    for (directory, workspace) in found {
+    for (directory, workspace, route) in found {
         let canonical = fs::canonicalize(&directory).unwrap_or_else(|_| directory.clone());
         if seen.contains(&canonical) {
             continue;
@@ -585,10 +632,18 @@ fn antigravity_plugins(
             }
         };
         let excluded = excluded.or(route_excluded);
+        let enabled_reason = if configured == Some(true) {
+            format!("turned on in {}", display(&config_json))
+        } else {
+            "on by default".to_owned()
+        };
         plugins.push(AntigravityPlugin {
             directory,
             name,
             workspace,
+            route,
+            manifest: manifest_path,
+            enabled_reason,
             excluded,
         });
     }
@@ -640,12 +695,47 @@ fn antigravity_plugins(
     plugins
 }
 
-fn antigravity_held_back_reason() -> String {
+/// The plugins a launch in `directory` finds, for hook reporting and the plugin inventory.
+pub(super) struct AntigravityPluginScan {
+    /// The walk, Git root first; see `antigravity_walk`.
+    pub(super) levels: Vec<PathBuf>,
+    /// The repository's `personal_customization_dir`, read like one more walk folder.
+    pub(super) personal: Option<PathBuf>,
+    /// Whether `trustedWorkspaces` lists the launch directory.
+    pub(super) trusted: bool,
+    /// Each plugin with its rule files, in the order `antigravity_plugins` returns them.
+    pub(super) plugins: Vec<(AntigravityPlugin, Vec<PathBuf>)>,
+    /// Every settings file and manifest it consulted, present or not.
+    pub(super) consulted: Vec<PathBuf>,
+}
+
+/// Discovers plugins the way `resolve_antigravity` does. Its warnings are left out: the
+/// instruction audit of the same launch already carries them.
+pub(super) fn antigravity_plugin_scan(directory: &Path, paths: &Paths) -> AntigravityPluginScan {
+    let mut reads = AntigravityReads::default();
+    let launch = AntigravityLaunch::observe(directory, paths, &mut reads);
+    let plugins = antigravity_plugins(&launch, &mut reads)
+        .into_iter()
+        .map(|plugin| {
+            let rules = antigravity_plugin_rule_files(&plugin.directory, &mut reads);
+            (plugin, rules)
+        })
+        .collect();
+    AntigravityPluginScan {
+        levels: launch.levels,
+        personal: launch.personal,
+        trusted: launch.trusted,
+        plugins,
+        consulted: reads.consulted,
+    }
+}
+
+pub(super) fn antigravity_held_back_reason() -> String {
     "held back in an interactive session until the launch directory is in trustedWorkspaces in ~/.gemini/antigravity-cli/settings.json; agy -p loads it anyway".into()
 }
 
 /// A rule file's activation, from its frontmatter `trigger`.
-enum AntigravityTrigger {
+pub(super) enum AntigravityTrigger {
     AlwaysOn,
     ModelDecision(String),
     Glob(Vec<String>),
@@ -656,7 +746,9 @@ enum AntigravityTrigger {
 /// which may follow blank lines and use CRLF, is YAML: comments, quoted keys and folded
 /// descriptions read as YAML does, and a duplicated key makes it invalid. A missing header, a
 /// missing trigger, invalid YAML or any other trigger value drops the rule.
-fn antigravity_rule_trigger(content: &str) -> Result<(AntigravityTrigger, &str), String> {
+pub(super) fn antigravity_rule_trigger(
+    content: &str,
+) -> Result<(AntigravityTrigger, &str), String> {
     const VALUES: &str = "always_on, model_decision, glob or manual";
     let mut offset = 0;
     let mut lines = content.split_inclusive('\n');
@@ -786,8 +878,8 @@ fn antigravity_rule_candidates(
         };
         for dot in ANTIGRAVITY_DOT_DIRECTORIES {
             let manifest = folder.join(dot).join("rules.json");
-            for path in antigravity_manifest_items(&manifest, &scope, ManifestItems::Rules, reads) {
-                candidates.push(project(path, "project rule", true));
+            for item in antigravity_manifest_items(&manifest, &scope, ManifestItems::Rules, reads) {
+                candidates.push(project(item.path, "project rule", true));
             }
         }
     }
@@ -817,7 +909,7 @@ fn antigravity_rule_candidates(
             reads,
         )
         .into_iter()
-        .map(home_rule),
+        .map(|item| home_rule(item.path)),
     );
     // Standalone files are found from the launch directory up, then in the personal folder.
     let upward = levels
@@ -841,19 +933,7 @@ fn antigravity_rule_candidates(
     candidates.retain(|candidate| regular_file(&candidate.path));
     for plugin in plugins {
         let scope = format!("plugin {}", plugin.name);
-        let manifest_scope = ManifestScope {
-            bases: vec![plugin.directory.clone()],
-            confine: None,
-        };
-        let files = antigravity_rule_files(&plugin.directory.join("rules"))
-            .into_iter()
-            .chain(antigravity_manifest_items(
-                &plugin.directory.join("rules.json"),
-                &manifest_scope,
-                ManifestItems::Rules,
-                reads,
-            ));
-        for path in files {
+        for path in antigravity_plugin_rule_files(&plugin.directory, reads) {
             candidates.push(AntigravityCandidate {
                 path,
                 scope: scope.clone(),
@@ -867,6 +947,26 @@ fn antigravity_rule_candidates(
         }
     }
     candidates
+}
+
+/// A plugin's rule files: its `rules/*.md`, then the files its `rules.json` lists.
+fn antigravity_plugin_rule_files(directory: &Path, reads: &mut AntigravityReads) -> Vec<PathBuf> {
+    let scope = ManifestScope {
+        bases: vec![directory.to_owned()],
+        confine: None,
+    };
+    let mut files = antigravity_rule_files(&directory.join("rules"));
+    files.extend(
+        antigravity_manifest_items(
+            &directory.join("rules.json"),
+            &scope,
+            ManifestItems::Rules,
+            reads,
+        )
+        .into_iter()
+        .map(|item| item.path),
+    );
+    files
 }
 
 /// The state of a file agy may inline, and the bytes it sends: past the per-file limit it keeps
@@ -926,16 +1026,7 @@ fn antigravity_source(
 /// and on-demand rules follow in their own group.
 pub(super) fn resolve_antigravity(directory: &Path, paths: &Paths) -> Audit {
     let mut reads = AntigravityReads::default();
-    let (levels, root) = antigravity_walk(directory);
-    let launch = AntigravityLaunch {
-        canonical_root: fs::canonicalize(&root).unwrap_or_else(|_| root.clone()),
-        trusted: antigravity_launch_trusted(directory, paths, &mut reads),
-        personal: antigravity_personal_directory(&root, paths, &mut reads),
-        levels,
-        root,
-        directory,
-        paths,
-    };
+    let launch = AntigravityLaunch::observe(directory, paths, &mut reads);
     let trusted = launch.trusted;
     let plugins = antigravity_plugins(&launch, &mut reads);
     let candidates = antigravity_rule_candidates(&launch, &plugins, &mut reads);
@@ -1191,23 +1282,39 @@ pub(super) fn resolve_antigravity(directory: &Path, paths: &Paths) -> Audit {
             "{startup} load at startup · prompt order: ~/.gemini user_global files, plugin rules, then other rules by depth"
         ),
         warnings,
-        hooks: None,
+        grok_hooks: None,
+        antigravity_hooks: None,
+        antigravity_plugins: None,
         compared_files: Vec::new(),
         watched_files: consulted,
     }
 }
 
-/// Files and rule folders whose change can change what Antigravity loads for a launch in
-/// `directory`, for the TUI's reload watch. Unsupported: files a manifest entry names, and a
-/// `personal_customization_dir`, which are watched only once they load.
+/// Files and rule folders whose change can change what Antigravity loads or runs for a launch in
+/// `directory`, hook files included, for the TUI's reload watch. Unsupported: files a manifest
+/// entry names, and a `personal_customization_dir`, which are watched once a resolution
+/// consulted them (`Audit::watched_files`).
 pub(crate) fn antigravity_watch_paths(
     directory: &Path,
     paths: &Paths,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let config = antigravity_home(paths).join("config");
+    let home = antigravity_home(paths);
+    let config = home.join("config");
     let mut files = antigravity_user_global_files(paths).to_vec();
-    files.extend(["rules.json", "plugins.json", "config.json"].map(|name| config.join(name)));
-    files.push(antigravity_home(paths).join("antigravity-cli/settings.json"));
+    files.extend(
+        [
+            "rules.json",
+            "plugins.json",
+            "config.json",
+            "hooks.json",
+            ".migrated",
+            "import_manifest.json",
+        ]
+        .map(|name| config.join(name)),
+    );
+    files.push(home.join("antigravity-cli/settings.json"));
+    files.push(home.join("antigravity-cli/hooks.json"));
+    files.push(home.join("hooks.json"));
     let mut rule_directories = vec![config.join("rules")];
     let mut plugin_roots = vec![config.join("plugins")];
     let (levels, root) = antigravity_walk(directory);
@@ -1217,7 +1324,7 @@ pub(crate) fn antigravity_watch_paths(
         for dot in ANTIGRAVITY_DOT_DIRECTORIES {
             let dot = level.join(dot);
             files.extend(ANTIGRAVITY_INSTRUCTION_FILES.map(|name| dot.join(name)));
-            files.extend(["rules.json", "plugins.json"].map(|name| dot.join(name)));
+            files.extend(["rules.json", "plugins.json", "hooks.json"].map(|name| dot.join(name)));
             rule_directories.push(dot.join("rules"));
             plugin_roots.push(dot.join("plugins"));
         }
@@ -1228,7 +1335,8 @@ pub(crate) fn antigravity_watch_paths(
         .flat_map(|plugins| antigravity_child_directories(plugins))
     {
         files.extend(ANTIGRAVITY_PLUGIN_MANIFESTS.map(|name| plugin.join(name)));
-        files.push(plugin.join("rules.json"));
+        files
+            .extend(["rules.json", "hooks.json", "hooks/hooks.json"].map(|name| plugin.join(name)));
         rule_directories.push(plugin.join("rules"));
     }
     (files, rule_directories)

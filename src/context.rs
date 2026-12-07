@@ -15,6 +15,8 @@ use duplicate_instructions::{
 };
 
 pub(crate) mod antigravity;
+pub(crate) mod antigravity_hooks;
+pub(crate) mod antigravity_plugins;
 mod duplicate_instructions;
 pub(crate) mod grok;
 pub(crate) mod grok_hooks;
@@ -193,9 +195,14 @@ pub(crate) struct Audit {
     // Warnings are data; summary formatting belongs to the public CLI boundary.
     pub(crate) warnings: Vec<String>,
     /// The hook files Grok runs, in its order, once `add_grok_hooks` observed them. `None`
-    /// for other runtimes, whose hooks Context does not report, and for the TUI's empty
-    /// placeholder while a runtime switch resolves on its reload worker.
-    pub(crate) hooks: Option<Vec<grok_hooks::GrokHookSource>>,
+    /// for other runtimes and for the TUI's empty placeholder while a runtime switch resolves
+    /// on its reload worker.
+    pub(crate) grok_hooks: Option<Vec<grok_hooks::GrokHookSource>>,
+    /// The hook files Antigravity reads or lists, once `add_antigravity_hooks_and_plugins`
+    /// observed them; `None` for other runtimes and while a runtime switch resolves.
+    pub(crate) antigravity_hooks: Option<Vec<antigravity_hooks::AntigravityHookSource>>,
+    /// The Antigravity plugin inventory, set with `antigravity_hooks`.
+    pub(crate) antigravity_plugins: Option<Vec<antigravity_plugins::AntigravityPluginReport>>,
     /// Every file the duplicate-instruction check compared, Claude's `@` imports at any depth
     /// included. The TUI watches them so that editing one refreshes the warnings.
     pub(crate) compared_files: Vec<PathBuf>,
@@ -291,8 +298,30 @@ impl Audit {
     /// calls it on its reload worker, since it reads and parses every hook file.
     pub(crate) fn add_grok_hooks(&mut self, paths: &Paths) {
         let (hooks, warnings) = grok_hooks::resolve_grok_hooks(&self.directory, paths);
-        self.hooks = Some(hooks);
+        self.grok_hooks = Some(hooks);
         self.warnings.extend(warnings);
+    }
+
+    /// Reads the hook files and plugins Antigravity uses for this Antigravity audit, adds their
+    /// warnings, and watches every hook path considered. The TUI calls it on its reload worker,
+    /// since it reads and parses every hook file and plugin.
+    pub(crate) fn add_antigravity_hooks_and_plugins(&mut self, paths: &Paths) {
+        let scan = antigravity::antigravity_plugin_scan(&self.directory, paths);
+        let (hooks, warnings, hook_paths) =
+            antigravity_hooks::resolve_antigravity_hooks(&self.directory, paths, &scan);
+        let (plugins, plugin_paths) =
+            antigravity_plugins::resolve_antigravity_plugins(&self.directory, paths, &scan);
+        self.antigravity_hooks = Some(hooks);
+        self.antigravity_plugins = Some(plugins);
+        self.warnings.extend(warnings);
+        self.watched_files.extend(
+            scan.consulted
+                .into_iter()
+                .chain(hook_paths)
+                .chain(plugin_paths),
+        );
+        self.watched_files.sort();
+        self.watched_files.dedup();
     }
 
     pub(crate) fn add_claude_scan(
@@ -478,7 +507,9 @@ fn resolve_claude(directory: &Path, paths: &Paths) -> Audit {
         .filter(|source| matches!(source.state, SourceState::Startup))
         .count();
     Audit {
-        hooks: None,
+        grok_hooks: None,
+        antigravity_hooks: None,
+        antigravity_plugins: None,
         compared_files: Vec::new(),
         watched_files: Vec::new(),
         runtime: ContextRuntime::Claude,
@@ -1295,7 +1326,9 @@ fn resolve_codex(directory: &Path, paths: &Paths) -> Audit {
         .count();
     let used = settings.max_bytes.saturating_sub(remaining);
     Audit {
-        hooks: None,
+        grok_hooks: None,
+        antigravity_hooks: None,
+        antigravity_plugins: None,
         compared_files: Vec::new(),
         watched_files: Vec::new(),
         runtime: ContextRuntime::Codex,
@@ -1408,7 +1441,9 @@ fn resolve_cursor(directory: &Path, paths: &Paths) -> Audit {
         })
         .count();
     Audit {
-        hooks: None,
+        grok_hooks: None,
+        antigravity_hooks: None,
+        antigravity_plugins: None,
         compared_files: Vec::new(),
         watched_files: Vec::new(),
         runtime: ContextRuntime::Cursor,
@@ -1785,7 +1820,9 @@ fn resolve_pi(directory: &Path, paths: &Paths) -> Audit {
         .filter(|source| matches!(source.state, SourceState::Startup))
         .count();
     Audit {
-        hooks: None,
+        grok_hooks: None,
+        antigravity_hooks: None,
+        antigravity_plugins: None,
         compared_files: Vec::new(),
         watched_files: Vec::new(),
         runtime: ContextRuntime::Pi,

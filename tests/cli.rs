@@ -536,6 +536,80 @@ fn grok_context_lists_project_files_before_home_files_hooks_last_and_refuses_cur
 }
 
 #[test]
+fn antigravity_context_reports_hooks_in_run_order_and_plugins_without_writing() {
+    let temp = TempDir::new().unwrap();
+    let home = fs::canonicalize(temp.path()).unwrap();
+    let repository = home.join("repo");
+    fs::create_dir_all(&repository).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repository)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let config = home.join(".gemini/config");
+    fs::create_dir_all(config.join("plugins/team")).unwrap();
+    fs::write(config.join(".migrated"), "").unwrap();
+    fs::write(
+        config.join("hooks.json"),
+        r#"{"zz-user": {"PreInvocation": [{"command": "swarmr ping"}]}}"#,
+    )
+    .unwrap();
+    fs::write(
+        config.join("plugins/team/plugin.json"),
+        r#"{"name": "team"}"#,
+    )
+    .unwrap();
+    fs::write(
+        config.join("plugins/team/hooks.json"),
+        r#"{"aa-team": {"PreInvocation": [{"command": "swarmr ping"}]}}"#,
+    )
+    .unwrap();
+    let before = files(&home);
+
+    let output = mdmanager_in(
+        &home,
+        &repository,
+        &["context", "--runtime", "antigravity", "--json"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let hook = &json["hooks"][0];
+    assert_eq!(hook["display"], "~/.gemini/config/hooks.json");
+    assert_eq!(hook["origin"], "user");
+    assert_eq!(hook["cwd"], config.to_str().unwrap());
+    assert_eq!(hook["handlers"][0]["name"], "zz-user");
+    assert_eq!(hook["handlers"][0]["runs"], true);
+    // Hooks run by name across files, and agy never merges copies of one command.
+    let order = json["hook_run_order"][0]["hooks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hook| hook["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(order, ["aa-team", "zz-user"]);
+    assert!(
+        json["summary"]
+            .as_str()
+            .unwrap()
+            .contains("`swarmr ping` 2 times")
+    );
+    let plugin = &json["plugins"][0];
+    assert_eq!(plugin["name"], "team");
+    assert_eq!(plugin["status"], "on");
+    assert_eq!(plugin["hooks"][0], "aa-team");
+
+    let text = mdmanager_in(&home, &repository, &["context", "--runtime", "antigravity"]);
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("HOOKS · 2 run"), "{text}");
+    assert!(text.contains("PLUGINS · 1 on"), "{text}");
+    // Context reads hooks and plugins and never writes beside them.
+    assert_eq!(files(&home), before);
+}
+
+#[test]
 fn init_rejects_unknown_and_duplicate_global_targets_before_writing() {
     let unknown_home = TempDir::new().unwrap();
     let unknown = mdmanager(unknown_home.path(), &["init", "other"]);

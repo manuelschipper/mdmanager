@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 use crate::config::{GlobalConfig, Paths, antigravity_rule_size_warning, target_display_name};
+use crate::context::antigravity_hooks::{AntigravityHookSource, antigravity_hook_run_order};
 use crate::context::{Audit, ContextRuntime, SourceGroup, SourceState};
 use crate::deploy::{self, GlobalTargetStatus};
 use crate::git_worktree::Topology;
@@ -288,6 +289,9 @@ fn context_command(paths: &Paths, runtime: &str, json: bool) -> Result<ExitCode,
         if runtime == ContextRuntime::Grok {
             audit.add_grok_hooks(paths);
         }
+        if runtime == ContextRuntime::Antigravity {
+            audit.add_antigravity_hooks_and_plugins(paths);
+        }
         if runtime == ContextRuntime::Claude {
             let seen = audit
                 .sources
@@ -366,11 +370,102 @@ fn print_context(audit: &Audit, paths: &Paths) {
         }
     }
     print_hooks(audit);
+    print_antigravity_hooks(audit, paths);
+    print_antigravity_plugins(audit);
+}
+
+/// Antigravity's hook files, each handler with its hook name and the reason it does not run,
+/// then the order agy runs them in for each event.
+fn print_antigravity_hooks(audit: &Audit, paths: &Paths) {
+    let Some(hooks) = audit
+        .antigravity_hooks
+        .as_ref()
+        .filter(|hooks| !hooks.is_empty())
+    else {
+        return;
+    };
+    let running = hooks
+        .iter()
+        .map(AntigravityHookSource::running_handlers)
+        .sum::<usize>();
+    println!("\nHOOKS · {running} run");
+    for source in hooks {
+        println!(
+            "  {:<14} {:<36} {}",
+            source.status(),
+            source.display,
+            source.origin.label()
+        );
+        if let Some(reason) = &source.inactive {
+            println!("                 {reason}");
+        }
+        println!(
+            "                 cwd {}",
+            crate::context::display_path(source.cwd(), paths, &audit.directory)
+        );
+        for handler in &source.handlers {
+            let matcher = handler
+                .matcher
+                .as_ref()
+                .map_or_else(String::new, |matcher| format!(" [{matcher}]"));
+            println!(
+                "                 {} · {}{matcher}: {}",
+                handler.name, handler.event, handler.command
+            );
+            if source.inactive.is_none()
+                && let Some(reason) = &handler.skipped
+            {
+                println!("                   not run: {reason}");
+            }
+        }
+    }
+    let order = antigravity_hook_run_order(hooks);
+    if !order.is_empty() {
+        println!("\nHOOK RUN ORDER · by hook name across files");
+        for (event, handlers) in order {
+            println!("  {event}");
+            for (source, handler) in handlers {
+                let source = &hooks[source];
+                let handler = &source.handlers[handler];
+                println!(
+                    "    {} · {}  ({})",
+                    handler.name, handler.command, source.display
+                );
+            }
+        }
+    }
+}
+
+/// Antigravity's plugin inventory: route, state and why, import origin, rules, skills and hooks.
+fn print_antigravity_plugins(audit: &Audit) {
+    let Some(plugins) = audit
+        .antigravity_plugins
+        .as_ref()
+        .filter(|plugins| !plugins.is_empty())
+    else {
+        return;
+    };
+    let on = plugins
+        .iter()
+        .filter(|plugin| plugin.excluded.is_none())
+        .count();
+    println!("\nPLUGINS · {on} on");
+    for plugin in plugins {
+        println!(
+            "  {:<14} {:<36} {}",
+            plugin.status(),
+            plugin.display,
+            plugin.name
+        );
+        for (label, value) in plugin.inventory_rows() {
+            println!("                 {label:<9}{value}");
+        }
+    }
 }
 
 /// The runtime's hook files in its order, each handler with the reason it does not run.
 fn print_hooks(audit: &Audit) {
-    let Some(hooks) = audit.hooks.as_ref().filter(|hooks| !hooks.is_empty()) else {
+    let Some(hooks) = audit.grok_hooks.as_ref().filter(|hooks| !hooks.is_empty()) else {
         return;
     };
     let running = hooks
@@ -439,8 +534,9 @@ fn context_json(audit: &Audit, paths: &Paths) -> Result<String, String> {
         "summary": audit.formatted_summary(),
         "sources": sources,
     });
-    // Only Grok's hooks are modeled; an empty list for another runtime would claim it has none.
-    if let Some(hooks) = &audit.hooks {
+    // Only Grok's and Antigravity's hooks are modeled; an empty list for another runtime would
+    // claim it has none.
+    if let Some(hooks) = &audit.grok_hooks {
         context["hooks"] = hooks
             .iter()
             .map(|source| {
@@ -459,6 +555,66 @@ fn context_json(audit: &Audit, paths: &Paths) -> Result<String, String> {
                         "reason": source.handler_reason(handler),
                         "note": handler.note,
                     })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+    }
+    if let Some(hooks) = &audit.antigravity_hooks {
+        context["hooks"] = hooks
+            .iter()
+            .map(|source| {
+                serde_json::json!({
+                    "path": source.path,
+                    "display": source.display,
+                    "origin": source.origin.label(),
+                    "cwd": source.cwd(),
+                    "status": source.status(),
+                    "reason": source.inactive,
+                    "handlers": source.handlers.iter().map(|handler| serde_json::json!({
+                        "name": handler.name,
+                        "enabled": handler.enabled,
+                        "event": handler.event,
+                        "matcher": handler.matcher,
+                        "command": handler.command,
+                        "runs": source.handler_reason(handler).is_none(),
+                        "reason": source.handler_reason(handler),
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        context["hook_run_order"] = antigravity_hook_run_order(hooks)
+            .into_iter()
+            .map(|(event, handlers)| {
+                serde_json::json!({
+                    "event": event,
+                    "hooks": handlers.into_iter().map(|(source, handler)| serde_json::json!({
+                        "name": hooks[source].handlers[handler].name,
+                        "command": hooks[source].handlers[handler].command,
+                        "path": hooks[source].path,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+    }
+    if let Some(plugins) = &audit.antigravity_plugins {
+        context["plugins"] = plugins
+            .iter()
+            .map(|plugin| {
+                serde_json::json!({
+                    "path": plugin.directory,
+                    "display": plugin.display,
+                    "name": plugin.name,
+                    "route": plugin.route,
+                    "status": plugin.status(),
+                    "reason": plugin.excluded.as_ref().unwrap_or(&plugin.enabled_reason),
+                    "import_source": plugin.import_source,
+                    "rules": plugin.rules.iter().map(|rule| serde_json::json!({
+                        "display": rule.display,
+                        "trigger": rule.trigger,
+                        "startup": rule.startup,
+                    })).collect::<Vec<_>>(),
+                    "skills": plugin.skills,
+                    "hooks": plugin.hook_names,
                 })
             })
             .collect();

@@ -16,8 +16,8 @@ mod overview;
 mod reload;
 
 use self::context_view::{
-    ContextEntry, ContextViewInput, SourceAbout, context_entries, context_warnings_text,
-    hook_source_summary, render_context, render_source,
+    ContextEntry, ContextViewInput, SourceAbout, context_entries, context_report_item,
+    context_warnings_text, render_context, render_source,
 };
 use self::document::{
     COMPACT_WIDTH, DocumentState, InfoLayout, LinePrompt, SearchPrompt, bounded, bounded_around,
@@ -490,18 +490,14 @@ impl App {
                     .map(|source| source.path.clone()),
                 false,
             ),
-            Some(ContextEntry::Hook(index)) => (
-                self.inspection
-                    .context
-                    .hooks
-                    .as_ref()
-                    .and_then(|hooks| hooks.get(*index))
-                    .map(|source| source.path.clone()),
-                false,
-            ),
             Some(ContextEntry::Nested) => (None, true),
             // Warnings sit first, where an unmatched selection returns.
             Some(ContextEntry::Warnings) | None => (None, false),
+            Some(entry) => (
+                context_report_item(&self.inspection.context, *entry, &self.paths)
+                    .map(|item| item.path.to_owned()),
+                false,
+            ),
         }
     }
 
@@ -514,13 +510,9 @@ impl App {
                         ContextEntry::Source(index) => {
                             self.inspection.context.sources[*index].path == path
                         }
-                        ContextEntry::Hook(index) => self
-                            .inspection
-                            .context
-                            .hooks
-                            .as_ref()
-                            .is_some_and(|hooks| hooks[*index].path == path),
                         ContextEntry::Warnings | ContextEntry::Nested => false,
+                        entry => context_report_item(&self.inspection.context, *entry, &self.paths)
+                            .is_some_and(|item| item.path == path),
                     })
             })
             .or_else(|| {
@@ -810,25 +802,21 @@ impl App {
                 self.open(View::Source);
             }
             Some(ContextEntry::Nested) => self.context_nested_expanded ^= true,
-            Some(ContextEntry::Hook(index)) => {
-                let Some(source) = self
-                    .inspection
-                    .context
-                    .hooks
-                    .as_ref()
-                    .map(|hooks| &hooks[index])
+            Some(
+                entry @ (ContextEntry::GrokHook(_)
+                | ContextEntry::AntigravityHook(_)
+                | ContextEntry::AntigravityPlugin(_)),
+            ) => {
+                let Some(item) = context_report_item(&self.inspection.context, entry, &self.paths)
                 else {
                     return;
                 };
-                self.open(View::Info {
+                let view = View::Info {
                     kind: DiagnosticKind::Labeled,
-                    title: format!("Grok hooks · {}", source.display),
-                    text: format!(
-                        "{}\n\nContents\n\n{}",
-                        hook_source_summary(source),
-                        source.content
-                    ),
-                });
+                    title: item.title,
+                    text: format!("{}\n\nContents\n\n{}", item.summary, item.content),
+                };
+                self.open(view);
             }
             Some(ContextEntry::Warnings) => self.open(View::Info {
                 kind: DiagnosticKind::General,

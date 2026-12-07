@@ -50,6 +50,7 @@ by mdmanager so restore leaves repository-provided and pre-existing local rules 
   directories, and `extra_rule_dirs`, all always applied.
 - Antigravity `AGENTS.md`/`GEMINI.md`, `rules/*.md` by `trigger`, `rules.json` entries and
   enabled plugin rules in **.agent**, **.agents**, **_agent**, **_agents** and **~/.gemini**.
+- Grok and Antigravity hook files, and Antigravity's plugin inventory.
 - Direct Markdown imports from **CLAUDE.md** and **CLAUDE.local.md**.
 - Ancestor and nested instruction files.
 - Runtime exclusions and candidate selection that affect these Markdown files.
@@ -58,7 +59,7 @@ Agents configure runtime-native behavior. Context reports the resulting state.
 
 ### Outside scope
 
-System prompts, model instruction settings, generated memory, skills, hooks, commands, agents,
+System prompts, model instruction settings, generated memory, skills, commands, agents,
 output styles, prompt templates, extensions, tools, MCP output, attachments, and conversations.
 
 ## Workflow

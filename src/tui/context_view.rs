@@ -1,5 +1,6 @@
 use super::inspection::loaded_at_startup;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -20,6 +21,8 @@ use super::inspection::{
     InstructionInspection, ManagedRef, managed_workspace, symlink_info, symlink_target_status,
 };
 use crate::config::{GlobalConfig, Paths};
+use crate::context::antigravity_hooks::AntigravityHookSource;
+use crate::context::antigravity_plugins::AntigravityPluginReport;
 use crate::context::grok_hooks::GrokHookSource;
 use crate::context::{
     Audit, ContextRuntime, ContextSource, SourceGroup, SourceState, display_path,
@@ -53,7 +56,58 @@ pub(super) enum ContextEntry {
     Source(usize),
     Nested,
     /// One of Grok's hook files, listed after the instruction sources.
-    Hook(usize),
+    GrokHook(usize),
+    /// One of Antigravity's hook files, listed after the instruction sources.
+    AntigravityHook(usize),
+    /// One Antigravity plugin, listed after its hook files.
+    AntigravityPlugin(usize),
+}
+
+/// A hook file or plugin row of the Context list: the path selection follows across refreshes,
+/// and what its preview and Enter show.
+pub(super) struct ContextReportItem<'a> {
+    pub(super) path: &'a std::path::Path,
+    pub(super) title: String,
+    pub(super) summary: String,
+    pub(super) content: &'a Arc<str>,
+}
+
+/// The hook file or plugin `entry` selects, if it selects one in `audit`.
+pub(super) fn context_report_item<'a>(
+    audit: &'a Audit,
+    entry: ContextEntry,
+    paths: &Paths,
+) -> Option<ContextReportItem<'a>> {
+    match entry {
+        ContextEntry::GrokHook(index) => {
+            let source = audit.grok_hooks.as_ref()?.get(index)?;
+            Some(ContextReportItem {
+                path: &source.path,
+                title: format!("Grok hooks · {}", source.display),
+                summary: hook_source_summary(source),
+                content: &source.content,
+            })
+        }
+        ContextEntry::AntigravityHook(index) => {
+            let source = audit.antigravity_hooks.as_ref()?.get(index)?;
+            Some(ContextReportItem {
+                path: &source.path,
+                title: format!("Antigravity hooks · {}", source.display),
+                summary: antigravity_hook_summary(source, paths, &audit.directory),
+                content: &source.content,
+            })
+        }
+        ContextEntry::AntigravityPlugin(index) => {
+            let plugin = audit.antigravity_plugins.as_ref()?.get(index)?;
+            Some(ContextReportItem {
+                path: &plugin.directory,
+                title: format!("Antigravity plugin · {}", plugin.name),
+                summary: antigravity_plugin_summary(plugin),
+                content: &plugin.content,
+            })
+        }
+        ContextEntry::Warnings | ContextEntry::Source(_) | ContextEntry::Nested => None,
+    }
 }
 
 /// Wrapped rows of the last source's About panel in the accepted inspection.
@@ -99,16 +153,30 @@ pub(super) fn render_context(
     let hooks = input
         .inspection
         .context
-        .hooks
+        .grok_hooks
         .as_deref()
         .unwrap_or_default();
+    let antigravity_hooks = input
+        .inspection
+        .context
+        .antigravity_hooks
+        .as_deref()
+        .unwrap_or_default();
+    let plugins = input
+        .inspection
+        .context
+        .antigravity_plugins
+        .as_deref()
+        .unwrap_or_default();
+    // Hook files and plugins have previews too, so they keep the preview pane.
+    let reports = !hooks.is_empty() || !antigravity_hooks.is_empty() || !plugins.is_empty();
     let notice = if input.resolving {
         Some(Line::styled(
             "checking instructions…",
             Style::new().fg(active_theme().muted),
         ))
     } else if input.inspection.context.sources.is_empty()
-        && hooks.is_empty()
+        && !reports
         && !scan_in_progress
         && input.inspection.context.warnings.is_empty()
         && !has_scan_errors
@@ -150,28 +218,27 @@ pub(super) fn render_context(
         );
         return None;
     }
-    let (list_area, detail_area) =
-        if input.inspection.context.sources.is_empty() && hooks.is_empty() {
-            (area, None)
-        } else if area.width >= 100 {
-            let [list, _, detail] = Layout::horizontal([
-                Constraint::Percentage(45),
-                Constraint::Length(1),
-                Constraint::Min(40),
-            ])
-            .areas(area);
-            (list, Some(detail))
-        } else if area.height >= 30 {
-            let [list, _, detail] = Layout::vertical([
-                Constraint::Percentage(45),
-                Constraint::Length(1),
-                Constraint::Min(12),
-            ])
-            .areas(area);
-            (list, Some(detail))
-        } else {
-            (area, None)
-        };
+    let (list_area, detail_area) = if input.inspection.context.sources.is_empty() && !reports {
+        (area, None)
+    } else if area.width >= 100 {
+        let [list, _, detail] = Layout::horizontal([
+            Constraint::Percentage(45),
+            Constraint::Length(1),
+            Constraint::Min(40),
+        ])
+        .areas(area);
+        (list, Some(detail))
+    } else if area.height >= 30 {
+        let [list, _, detail] = Layout::vertical([
+            Constraint::Percentage(45),
+            Constraint::Length(1),
+            Constraint::Min(12),
+        ])
+        .areas(area);
+        (list, Some(detail))
+    } else {
+        (area, None)
+    };
     (*context_preview) = detail_area.is_some();
     let entries = context_entries(&input.inspection.context, input.context_nested_expanded);
     let selected = entries.get(input.context_entry_index).copied();
@@ -329,10 +396,71 @@ pub(super) fn render_context(
             item_width,
         )));
         for (index, source) in hooks.iter().enumerate() {
-            if selected == Some(ContextEntry::Hook(index)) {
+            if selected == Some(ContextEntry::GrokHook(index)) {
                 selected_row = Some(items.len());
             }
-            items.push(hook_source_item(source, usize::from(item_width)));
+            let status = if source.status() == "runs" {
+                source.vendor.label()
+            } else {
+                source.status()
+            };
+            items.push(report_row_item(
+                &source.display,
+                status,
+                source.status() == "runs",
+                usize::from(item_width),
+            ));
+        }
+    }
+    if !antigravity_hooks.is_empty() {
+        let running = antigravity_hooks
+            .iter()
+            .map(AntigravityHookSource::running_handlers)
+            .sum::<usize>();
+        items.push(ListItem::new(Line::styled(
+            format!("HOOKS · {running} run"),
+            Style::new().add_modifier(Modifier::BOLD),
+        )));
+        items.push(ListItem::new(wrapped_list_message(
+            "  ",
+            "Antigravity runs every copy, by hook name across files.",
+            Style::new().fg(active_theme().muted),
+            item_width,
+        )));
+        for (index, source) in antigravity_hooks.iter().enumerate() {
+            if selected == Some(ContextEntry::AntigravityHook(index)) {
+                selected_row = Some(items.len());
+            }
+            let runs = source.status() == "runs";
+            let origin = source.origin.label();
+            items.push(report_row_item(
+                &source.display,
+                if runs { &origin } else { source.status() },
+                runs,
+                usize::from(item_width),
+            ));
+        }
+        items.push(ListItem::new(""));
+    }
+    if !plugins.is_empty() {
+        let on = plugins
+            .iter()
+            .filter(|plugin| plugin.excluded.is_none())
+            .count();
+        items.push(ListItem::new(Line::styled(
+            format!("PLUGINS · {on} on"),
+            Style::new().add_modifier(Modifier::BOLD),
+        )));
+        for (index, plugin) in plugins.iter().enumerate() {
+            if selected == Some(ContextEntry::AntigravityPlugin(index)) {
+                selected_row = Some(items.len());
+            }
+            items.push(report_row_item(
+                &plugin.display,
+                plugin.status(),
+                plugin.excluded.is_none(),
+                usize::from(item_width),
+            ));
         }
     }
     let mut state = ListState::default().with_selected(selected_row);
@@ -385,8 +513,10 @@ pub(super) fn render_context(
     if let Some(detail_area) = detail_area {
         if let Some(ContextEntry::Source(index)) = selected {
             render_source_panel(frame, input, document, about, detail_area, index, false);
-        } else if let Some(ContextEntry::Hook(index)) = selected {
-            render_hook_panel(frame, &hooks[index], document, detail_area);
+        } else if let Some(item) = selected
+            .and_then(|entry| context_report_item(&input.inspection.context, entry, input.paths))
+        {
+            render_report_panel(frame, &item, document, detail_area);
         } else if selected == Some(ContextEntry::Warnings) {
             frame.render_widget(
                 Paragraph::new(context_warnings_text(input.inspection, input.project_root))
@@ -462,15 +592,14 @@ fn wrapped_list_message(
         .collect()
 }
 
-/// A hook file's row: running files name their origin, the rest say why nothing runs.
-fn hook_source_item(source: &GrokHookSource, width: usize) -> ListItem<'static> {
+/// A hook file's or plugin's row: active rows name their origin or state in the accent color,
+/// the rest are muted.
+fn report_row_item(display: &str, status: &str, active: bool, width: usize) -> ListItem<'static> {
     let prefix = "  · ";
-    let (status, style) = match source.status() {
-        "runs" => (
-            source.vendor.label(),
-            Style::new().fg(active_theme().secondary),
-        ),
-        status => (status, Style::new().fg(active_theme().muted)),
+    let style = if active {
+        Style::new().fg(active_theme().secondary)
+    } else {
+        Style::new().fg(active_theme().muted)
     };
     let display_width = width
         .saturating_sub(UnicodeWidthStr::width(prefix))
@@ -478,17 +607,17 @@ fn hook_source_item(source: &GrokHookSource, width: usize) -> ListItem<'static> 
     ListItem::new(Line::from(vec![
         Span::raw(prefix),
         Span::raw(pad_right(
-            &truncate_end(&source.display, display_width),
+            &truncate_end(display, display_width),
             display_width,
         )),
         Span::raw(" "),
-        Span::styled(status, style),
+        Span::styled(status.to_owned(), style),
     ]))
 }
 
 /// What Grok does with a hook file: its origin, status, and each handler with the reason it
 /// does not run. Shown beside the list and by Enter.
-pub(super) fn hook_source_summary(source: &GrokHookSource) -> String {
+fn hook_source_summary(source: &GrokHookSource) -> String {
     let origin = source.plugin.as_ref().map_or_else(
         || format!("{} settings", source.vendor.label()),
         |plugin| format!("plugin {plugin}"),
@@ -527,15 +656,75 @@ pub(super) fn hook_source_summary(source: &GrokHookSource) -> String {
     lines.join("\n")
 }
 
-/// A hook file's About rows above its contents, which are JSON and so never
-/// rendered as Markdown, in the same readable column as instruction previews.
-fn render_hook_panel(
+/// What Antigravity does with a hook file: its origin, status, cwd, and each handler with its
+/// hook name and the reason it does not run. Shown beside the list and by Enter.
+fn antigravity_hook_summary(
+    source: &AntigravityHookSource,
+    paths: &Paths,
+    directory: &std::path::Path,
+) -> String {
+    let mut lines = vec![
+        format!("Path       {}", source.display),
+        format!("Origin     {}", source.origin.label()),
+        format!(
+            "Status     {}{}",
+            source.status(),
+            source
+                .inactive
+                .as_ref()
+                .map_or_else(String::new, |reason| format!(" · {reason}"))
+        ),
+        format!(
+            "Cwd        {}",
+            display_path(source.cwd(), paths, directory)
+        ),
+        "Ownership  reported only · mdmanager never edits hooks".into(),
+    ];
+    for handler in &source.handlers {
+        let matcher = handler
+            .matcher
+            .as_ref()
+            .map_or_else(String::new, |matcher| format!(" [{matcher}]"));
+        lines.push(format!(
+            "Hook       {} · {}{matcher}: {}",
+            handler.name, handler.event, handler.command
+        ));
+        if source.inactive.is_none()
+            && let Some(reason) = &handler.skipped
+        {
+            lines.push(format!("           not run · {reason}"));
+        }
+    }
+    lines.join("\n")
+}
+
+/// An Antigravity plugin's inventory, shown beside the list and by Enter.
+fn antigravity_plugin_summary(plugin: &AntigravityPluginReport) -> String {
+    let mut lines = vec![
+        format!("Path       {}", plugin.display),
+        format!("Plugin     {}", plugin.name),
+    ];
+    lines.extend(
+        plugin
+            .inventory_rows()
+            .into_iter()
+            .map(|(label, value)| format!("{label:<11}{value}")),
+    );
+    lines.push(
+        "Ownership  reported only · mdmanager never enables, disables or edits plugins".into(),
+    );
+    lines.join("\n")
+}
+
+/// A hook file's or plugin's About rows above its JSON contents, which are never rendered as
+/// Markdown, in the same readable column as instruction previews.
+fn render_report_panel(
     frame: &mut Frame<'_>,
-    source: &GrokHookSource,
+    item: &ContextReportItem<'_>,
     document: &mut DocumentState,
     area: Rect,
 ) {
-    let rows = wrap_labeled_text(&hook_source_summary(source), area.width.saturating_sub(2));
+    let rows = wrap_labeled_text(&item.summary, area.width.saturating_sub(2));
     let [about_area, _, contents_area] = Layout::vertical([
         Constraint::Length((rows.len() as u16 + 2).min(area.height / 2)),
         Constraint::Length(1),
@@ -548,7 +737,7 @@ fn render_hook_panel(
         document,
         contents_area,
         " Contents ",
-        &source.content,
+        item.content,
         true,
     );
 }
@@ -891,7 +1080,15 @@ pub(super) fn context_entries(audit: &Audit, nested_expanded: bool) -> Vec<Conte
     if !audit.warnings.is_empty() {
         entries.insert(0, ContextEntry::Warnings);
     }
-    entries.extend((0..audit.hooks.as_ref().map_or(0, Vec::len)).map(ContextEntry::Hook));
+    entries.extend((0..audit.grok_hooks.as_ref().map_or(0, Vec::len)).map(ContextEntry::GrokHook));
+    entries.extend(
+        (0..audit.antigravity_hooks.as_ref().map_or(0, Vec::len))
+            .map(ContextEntry::AntigravityHook),
+    );
+    entries.extend(
+        (0..audit.antigravity_plugins.as_ref().map_or(0, Vec::len))
+            .map(ContextEntry::AntigravityPlugin),
+    );
     if audit.runtime == ContextRuntime::Claude
         && audit
             .sources
@@ -938,7 +1135,7 @@ mod tests {
                 ContextEntry::Source(index) => app.inspection.context.sources[*index]
                     .path
                     .ends_with("CLAUDE.md"),
-                ContextEntry::Warnings | ContextEntry::Nested | ContextEntry::Hook(_) => false,
+                _ => false,
             })
             .unwrap();
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -1144,23 +1341,23 @@ mod tests {
         // Switching reads no instruction or hook file on the input thread; the reload worker
         // resolves them.
         assert!(app.context.resolving);
-        assert!(app.inspection.context.hooks.is_none());
+        assert!(app.inspection.context.grok_hooks.is_none());
         for (width, height) in [(80, 24), (160, 40)] {
             let screen = draw_at(&mut app, width, height);
             assert!(screen.contains("checking instructions"), "{screen}");
             assert!(!screen.contains("No persistent Markdown"), "{screen}");
         }
         let deadline = Instant::now() + Duration::from_secs(5);
-        while app.inspection.context.hooks.is_none() && Instant::now() < deadline {
+        while app.inspection.context.grok_hooks.is_none() && Instant::now() < deadline {
             app.poll_reload();
             std::thread::yield_now();
         }
         let hook_entry = |app: &App, path: &std::path::Path| {
-            let hooks = app.inspection.context.hooks.as_ref().unwrap();
+            let hooks = app.inspection.context.grok_hooks.as_ref().unwrap();
             context_entries(&app.inspection.context, false)
                 .iter()
                 .position(|entry| {
-                    matches!(entry, ContextEntry::Hook(index) if hooks[*index].path == path)
+                    matches!(entry, ContextEntry::GrokHook(index) if hooks[*index].path == path)
                 })
                 .unwrap()
         };
@@ -1251,6 +1448,123 @@ mod tests {
         let screen = draw_at(&mut app, 160, 40);
         assert!(screen.contains("HOOKS · 2 run"), "{screen}");
         assert!(screen.contains("SessionStart: herdr state"), "{screen}");
+    }
+
+    #[test]
+    fn antigravity_context_lists_hook_files_and_plugins_at_narrow_and_wide_widths() {
+        let (home, repository, _paths, mut app) = fixture();
+        let config = home.path().join(".gemini/config");
+        let settings = home.path().join(".gemini/antigravity-cli/settings.json");
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        fs::write(
+            &settings,
+            serde_json::json!({ "trustedWorkspaces": [repository.path()] }).to_string(),
+        )
+        .unwrap();
+        let user_hooks = config.join("hooks.json");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            &user_hooks,
+            "{\n  \"guard\": {\n    \"PreToolUse\": [\n      { \"matcher\": \"run_command\", \"hooks\": [ { \"command\": \"guard.sh\" } ] }\n    ]\n  }\n}\n",
+        )
+        .unwrap();
+        let plugin = config.join("plugins/team");
+        fs::create_dir_all(plugin.join("skills/review")).unwrap();
+        fs::write(plugin.join("plugin.json"), r#"{"name": "team"}"#).unwrap();
+        fs::write(
+            plugin.join("skills/review/SKILL.md"),
+            "---\nname: review\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            plugin.join("hooks.json"),
+            r#"{"team-ping": {"Stop": [{"command": "team ping"}]}}"#,
+        )
+        .unwrap();
+        app.select_runtime(
+            ContextRuntime::ALL
+                .iter()
+                .position(|runtime| *runtime == ContextRuntime::Antigravity)
+                .unwrap(),
+        );
+        app.open(View::Context);
+        // Switching reads no hook file or plugin on the input thread.
+        assert!(app.context.resolving);
+        assert!(app.inspection.context.antigravity_hooks.is_none());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.inspection.context.antigravity_hooks.is_none() && Instant::now() < deadline {
+            app.poll_reload();
+            std::thread::yield_now();
+        }
+        let entry = |app: &App, path: &std::path::Path| {
+            context_entries(&app.inspection.context, false)
+                .into_iter()
+                .position(|entry| {
+                    context_report_item(&app.inspection.context, entry, &app.paths)
+                        .is_some_and(|item| item.path == path)
+                })
+                .unwrap()
+        };
+
+        // Narrow, hook files and plugins follow the instructions; Enter shows each in full.
+        app.context_entry_index = entry(&app, &plugin);
+        let screen = draw_at(&mut app, 80, 24);
+        assert!(screen.contains("HOOKS · 2 run"), "{screen}");
+        assert!(screen.contains("PLUGINS · 1 on"), "{screen}");
+        assert!(
+            screen
+                .lines()
+                .any(|row| row.contains("~/.gemini/config/hooks.json") && row.contains("user")),
+            "{screen}"
+        );
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let screen = draw_at(&mut app, 80, 24);
+        assert!(screen.contains("Skills     review"), "{screen}");
+        assert!(screen.contains("Hooks      team-ping"), "{screen}");
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.context_entry_index = entry(&app, &user_hooks);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let screen = draw_at(&mut app, 80, 24);
+        assert!(
+            screen.contains("guard · PreToolUse [run_command]: guard.sh"),
+            "{screen}"
+        );
+        assert!(screen.contains("Cwd        ~/.gemini/config"), "{screen}");
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // Wide, the hook file's JSON sits beside the list in an instruction preview's margin.
+        let screen = draw_at(&mut app, 200, 50);
+        let column = |screen: &str, text: &str| {
+            screen
+                .lines()
+                .find_map(|row| row.find(text).map(|byte| row[..byte].chars().count()))
+                .unwrap()
+        };
+        assert_eq!(
+            column(&screen, "\"PreToolUse\": ["),
+            column(&screen, "\"guard\": {") + 2,
+            "{screen}"
+        );
+        let hook_margin = column(&screen, "\"guard\": {") - 2;
+        app.context_entry_index = context_entries(&app.inspection.context, false)
+            .iter()
+            .position(|entry| matches!(entry, ContextEntry::Source(_)))
+            .unwrap();
+        let screen = draw_at(&mut app, 200, 50);
+        assert_eq!(hook_margin, column(&screen, "Existing"), "{screen}");
+
+        // A refresh keeps the selected hook file and shows its new hooks.
+        app.context_entry_index = entry(&app, &user_hooks);
+        fs::write(
+            &user_hooks,
+            r#"{"guard": {"Stop": [{"command": "a"}, {"command": "b"}]}}"#,
+        )
+        .unwrap();
+        app.reload_from_disk();
+        assert_eq!(app.context_entry_index, entry(&app, &user_hooks));
+        let screen = draw_at(&mut app, 160, 40);
+        assert!(screen.contains("HOOKS · 3 run"), "{screen}");
+        assert!(screen.contains("guard · Stop: b"), "{screen}");
     }
 
     #[test]

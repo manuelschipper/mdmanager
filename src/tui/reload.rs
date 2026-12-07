@@ -71,7 +71,7 @@ fn known_paths(inspection: &InstructionInspection) -> Vec<PathBuf> {
         .chain(
             inspection
                 .context
-                .hooks
+                .grok_hooks
                 .iter()
                 .flatten()
                 .map(|hooks| &hooks.path),
@@ -495,7 +495,7 @@ fn hash_candidates(paths: &Paths, directory: &Path, listings: &mut DirectoryList
     {
         hash_file(&path, &mut hasher);
     }
-    // Antigravity's home and walk files, rule folders and plugin manifests.
+    // Antigravity's home and walk files, hook files, rule folders and plugin manifests.
     let (antigravity_files, antigravity_rules) = antigravity_watch_paths(directory, paths);
     for path in &antigravity_files {
         hash_file(path, &mut hasher);
@@ -681,6 +681,9 @@ impl Observations {
         let mut context = Audit::resolve(runtime, directory, paths, global.as_ref());
         if runtime == ContextRuntime::Grok {
             context.add_grok_hooks(paths);
+        }
+        if runtime == ContextRuntime::Antigravity {
+            context.add_antigravity_hooks_and_plugins(paths);
         }
         let inspection = InstructionInspection::observe(&InspectionInput {
             context: &context,
@@ -1050,6 +1053,9 @@ mod tests {
             ".agent/rules/team.md",
             ".agents/rules.json",
             ".agents/plugins.json",
+            // Antigravity's workspace hook files.
+            ".agents/hooks.json",
+            "_agent/hooks.json",
         ] {
             let nested = repository.path().join(nested);
             fs::create_dir_all(nested.parent().unwrap()).unwrap();
@@ -1073,6 +1079,11 @@ mod tests {
             ".gemini/config/rules/team.md",
             ".gemini/config/config.json",
             ".gemini/antigravity-cli/settings.json",
+            ".gemini/config/hooks.json",
+            ".gemini/config/.migrated",
+            ".gemini/hooks.json",
+            ".gemini/antigravity-cli/hooks.json",
+            ".gemini/config/plugins/team/hooks.json",
         ] {
             let global = home.path().join(global);
             fs::create_dir_all(global.parent().unwrap()).unwrap();
@@ -1859,7 +1870,7 @@ custom = ["common"]
     }
 
     #[test]
-    fn watcher_refreshes_antigravity_when_a_registered_plugin_manifest_changes() {
+    fn watcher_refreshes_antigravity_when_a_registered_plugin_manifest_or_hook_file_changes() {
         let home = TempDir::new().unwrap();
         let project = TempDir::new().unwrap();
         let root = fs::canonicalize(project.path()).unwrap();
@@ -1874,6 +1885,8 @@ custom = ["common"]
         let plugin = root.join("shared/p");
         fs::create_dir_all(plugin.join("rules")).unwrap();
         fs::write(plugin.join("plugin.json"), r#"{"name": "p"}"#).unwrap();
+        let hooks = plugin.join("hooks.json");
+        fs::write(&hooks, r#"{"guard": {"Stop": [{"command": "first"}]}}"#).unwrap();
         let rule = plugin.join("rules/r.md");
         fs::write(&rule, "---\ntrigger: always_on\n---\nrule\n").unwrap();
         fs::create_dir_all(root.join(".agents")).unwrap();
@@ -1899,6 +1912,24 @@ custom = ["common"]
                 .map(|source| source.state.clone())
         };
         assert_eq!(state(&app), Some(SourceState::Startup));
+        // The registered plugin's hook file lies outside every default folder, so only the
+        // accepted audit's watched files cover it.
+        let command = |app: &App| {
+            app.context
+                .audit
+                .antigravity_hooks
+                .as_ref()
+                .and_then(|sources| {
+                    let source = sources.iter().find(|source| source.path == hooks)?;
+                    Some(source.handlers[0].command.clone())
+                })
+        };
+        assert_eq!(command(&app).as_deref(), Some("first"));
+        let before = current_watch_signature(&app.watch_input());
+        fs::write(&hooks, r#"{"guard": {"Stop": [{"command": "second"}]}}"#).unwrap();
+        assert_ne!(current_watch_signature(&app.watch_input()), before);
+        app.reload_from_disk();
+        assert_eq!(command(&app).as_deref(), Some("second"));
         let before = current_watch_signature(&app.watch_input());
         fs::write(
             plugin.join("plugin.json"),

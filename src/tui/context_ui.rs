@@ -67,7 +67,9 @@ impl ContextUi {
             sources: Vec::new(),
             summary: String::new(),
             warnings: Vec::new(),
-            hooks: None,
+            grok_hooks: None,
+            antigravity_hooks: None,
+            antigravity_plugins: None,
             compared_files: Vec::new(),
             watched_files: Vec::new(),
         });

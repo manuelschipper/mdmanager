@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **Antigravity hooks and plugins in Context** — `mdmanager context --runtime antigravity` and the
+  TUI now list the hook files an Antigravity session reads (`~/.gemini/config/hooks.json`, each
+  dot directory's `hooks.json` along the walk and in the `personal_customization_dir`, and each
+  enabled, unshadowed plugin's root `hooks.json`), each hook with its name, `enabled`, event,
+  matcher, command and working folder, and the order `agy` runs them in: by hook name across
+  files (`HOOK RUN ORDER`, JSON `hook_run_order`). `~/.gemini/hooks.json`, the legacy
+  `~/.gemini/antigravity-cli/hooks.json`, plugin `hooks/hooks.json` and hooks of off or shadowed
+  plugins show as not run, and workspace hooks as held back until the launch directory is
+  trusted. Warnings cover a command that runs more than once per event (with the count), a file
+  `agy` silently drops (invalid JSON, wrong field types, non-command hooks, a missing command, a
+  matcher group under a flat event), flat entries under tool events, matchers that never match a
+  tool (Claude names, legacy `view_file`-style names, case or partial names, invalid regular
+  expressions), imported Gemini CLI hooks, and a legacy hooks file that `agy`'s next start would
+  move over the shared one. A new `PLUGINS` section (JSON `plugins`) lists each plugin's route,
+  on/off state and why, shadowing, import source, rules with trigger and startup flag, skills and
+  hook names. mdmanager only reads these files; the TUI resolves them on its reload worker and
+  watches every hook file.
 - **Antigravity Context runtime** — `mdmanager context --runtime antigravity` and the TUI runtime
   picker now cover Antigravity (the `agy` CLI; the IDE and 2.0 App are
   documented to read the same files). Context lists sources in the prompt order agy 1.5.25 sends:
