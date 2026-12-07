@@ -53,6 +53,11 @@ const TOPICS: &[Topic] = &[
         "../docs/pi.md"
     ),
     topic!(
+        "antigravity",
+        "Understand Antigravity rules, plugins, triggers, and folder trust.",
+        "../docs/antigravity.md"
+    ),
+    topic!(
         "concepts",
         "Understand awareness, ownership, rendering, and status.",
         "../docs/concepts.md"

@@ -30,7 +30,7 @@ mdmanager local restore RUNTIME [--yes]
 ```
 
 `context`, `docs`, the TUI, and Project commands need no personal configuration. Context accepts
-`claude` (default), `codex`, `cursor` (editor), `grok`, or `pi`; JSON reports the same resolution
+`claude` (default), `codex`, `cursor` (editor), `grok`, `pi`, or `antigravity`; JSON reports the same resolution
 details.
 
 `init` accepts Global targets `claude`, `codex`, `cursor`, `grok`, and `pi` and creates exactly

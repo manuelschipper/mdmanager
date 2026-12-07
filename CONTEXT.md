@@ -68,6 +68,17 @@ imports, and size caps do not apply. The prompt carries project files first as w
 home files last as user rules; Context lists them in that order and warns when the same
 instructions load twice.
 
+## Antigravity
+
+Antigravity (the `agy` CLI; the IDE and 2.0 App are documented to share its files) loads the four
+`user_global` files in `~/.gemini` and `~/.gemini/config`, then enabled plugin rules by path, then
+every other rule by depth: `AGENTS.md`, `GEMINI.md`, and the `.agent`, `.agents`, `_agent` and
+`_agents` folders on the walk from the Git root to the launch directory, plus
+`~/.gemini/config/rules`. Rule files need a frontmatter `trigger`; `model_decision` rules load when
+relevant. A file reached twice loads once within its dedupe set. An interactive session holds back
+workspace sources until the exact launch directory is trusted. Context reports plugins,
+manifests and trust read-only.
+
 ## Ownership
 
 ```text

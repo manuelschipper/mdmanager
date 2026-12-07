@@ -11,6 +11,7 @@ use walkdir::WalkDir;
 
 use super::inspection::{InspectionInput, InstructionInspection};
 use crate::config::{GlobalConfig, Paths};
+use crate::context::antigravity::antigravity_watch_paths;
 use crate::context::grok::{
     GROK_DOT_CLAUDE_CANDIDATES, GROK_INSTRUCTION_CANDIDATES, grok_extra_rule_dirs, grok_home,
 };
@@ -138,6 +139,8 @@ enum WatchTree {
     GrokHooks,
     /// Folders of Grok plugins: each subfolder's `plugin.json` and `hooks/hooks.json`.
     GrokPlugins,
+    /// Antigravity's `rules/` folders: top-level `*.md` files, no subdirectories.
+    AntigravityRules,
 }
 
 impl WatchTree {
@@ -194,7 +197,7 @@ impl DirectoryListing {
             candidates: Vec::new(),
         };
         let rule_extension = match tree {
-            WatchTree::ClaudeRules => Some("md"),
+            WatchTree::ClaudeRules | WatchTree::AntigravityRules => Some("md"),
             WatchTree::CursorRules => Some("mdc"),
             WatchTree::GrokRules | WatchTree::GrokHooks | WatchTree::GrokPlugins => None,
             WatchTree::ClaudeDescendants => is_rule_path(directory).then_some("md"),
@@ -222,8 +225,10 @@ impl DirectoryListing {
                 continue;
             }
             // A linked rule directory can appear even while this listing stays unchanged.
-            if !matches!(tree, WatchTree::GrokRules | WatchTree::GrokHooks)
-                && (kind.is_dir() || kind.is_symlink() && tree.follows_directory_link(&path))
+            if !matches!(
+                tree,
+                WatchTree::GrokRules | WatchTree::GrokHooks | WatchTree::AntigravityRules
+            ) && (kind.is_dir() || kind.is_symlink() && tree.follows_directory_link(&path))
             {
                 listing.directories.push(path.clone());
             }
@@ -483,6 +488,14 @@ fn hash_candidates(paths: &Paths, directory: &Path, listings: &mut DirectoryList
     {
         hash_file(&path, &mut hasher);
     }
+    // Antigravity's home and walk files, rule folders and plugin manifests.
+    let (antigravity_files, antigravity_rules) = antigravity_watch_paths(directory, paths);
+    for path in &antigravity_files {
+        hash_file(path, &mut hasher);
+    }
+    for rules in &antigravity_rules {
+        listings.hash_tree(rules, WatchTree::AntigravityRules, &mut hasher, |_| true);
+    }
     // Claude's settings chain includes the main checkout's local settings from a linked
     // worktree; new managed drop-ins join it.
     for path in claude_settings_files(directory, paths) {
@@ -713,9 +726,11 @@ fn discovered_global_sources(
         .into_iter()
         .flat_map(|runtime| {
             // Cursor has no user instruction file; its always-applied home rules play that role.
-            // Grok loads every home source it finds, named files and rules alike.
-            let every_home_source =
-                matches!(runtime, ContextRuntime::Cursor | ContextRuntime::Grok);
+            // Grok and Antigravity load every home source they find, named files and rules alike.
+            let every_home_source = matches!(
+                runtime,
+                ContextRuntime::Cursor | ContextRuntime::Grok | ContextRuntime::Antigravity
+            );
             Audit::resolve_sources(runtime, directory, paths, None)
                 .sources
                 .into_iter()
@@ -986,6 +1001,9 @@ mod tests {
             // Grok reads only top-level JSON hook files.
             ".grok/hooks/nested/guard.json",
             ".grok/hooks/notes.txt",
+            // Antigravity reads only top-level `.md` rules, with a lowercase extension.
+            ".agents/rules/nested/deep.md",
+            "_agent/rules/upper.MD",
         ] {
             let path = repository.path().join(churn);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1017,6 +1035,12 @@ mod tests {
             ".cursor/hooks.json",
             ".grok/plugins/team/hooks/hooks.json",
             ".claude/plugins/team/plugin.json",
+            // Antigravity's walk files, dot-directory rules and manifests.
+            "GEMINI.md",
+            "_agents/GEMINI.md",
+            ".agent/rules/team.md",
+            ".agents/rules.json",
+            ".agents/plugins.json",
         ] {
             let nested = repository.path().join(nested);
             fs::create_dir_all(nested.parent().unwrap()).unwrap();
@@ -1036,6 +1060,10 @@ mod tests {
             ".grok/installed-plugins/registry.json",
             ".grok/plugins/team/hooks/hooks.json",
             ".claude/plugins/team/hooks/hooks.json",
+            ".gemini/GEMINI.md",
+            ".gemini/config/rules/team.md",
+            ".gemini/config/config.json",
+            ".gemini/antigravity-cli/settings.json",
         ] {
             let global = home.path().join(global);
             fs::create_dir_all(global.parent().unwrap()).unwrap();

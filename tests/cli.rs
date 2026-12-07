@@ -289,11 +289,11 @@ fn cursor_global_rule_deploys_and_loads_at_startup() {
     );
     let rule = home.join(".cursor/rules/mdmanager.mdc");
 
-    // A project below HOME gets the rule from the Cursor editor's ancestor walk; Grok reads
-    // only `.md` rules, so the Cursor rule does not reach it.
+    // A project below HOME gets the rule from the Cursor editor's ancestor walk; Grok and
+    // Antigravity read only `.md` rules, so the Cursor rule does not reach them.
     let repository = home.join("repo");
     fs::create_dir_all(&repository).unwrap();
-    for runtime in ["cursor", "grok"] {
+    for runtime in ["cursor", "grok", "antigravity"] {
         let output = mdmanager_in(
             &home,
             &repository,

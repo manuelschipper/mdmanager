@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Antigravity Context runtime** — `mdmanager context --runtime antigravity` and the TUI runtime
+  picker now cover Antigravity (the `agy` CLI; the IDE and 2.0 App are
+  documented to read the same files). Context lists sources in the prompt order agy 1.5.25 sends:
+  the `user_global` files in `~/.gemini`, enabled plugin rules, then the walk's `AGENTS.md`,
+  `GEMINI.md`, `.agent`/`.agents`/`_agent`/`_agents` rules and `rules.json` entries with home
+  rules by depth. It reads rule triggers (`model_decision` loads when relevant, `glob` and
+  `manual` on demand, a missing or invalid trigger is excluded), plugin enablement and same-name
+  shadowing, and shows a second path to a loaded file as "same file as …". Workspace sources show
+  as held back while the exact launch directory is not in `trustedWorkspaces`, with a note that
+  `agy -p` loads them anyway. Warnings cover the 24,000-byte per-file cut, the ~20,000-token rules
+  budget and rule files that leave the Git root. See `mdmanager docs antigravity`; Antigravity
+  gets no Global target or duplicate warnings yet.
 - **Duplicate-instruction warnings for every runtime** — Context now warns when Claude, Codex,
   the Cursor editor or Pi load the same instructions twice at startup, as it already did for Grok:
   identical text, shared Personal or Project Sections, or shared paragraphs of at least 40 bytes.

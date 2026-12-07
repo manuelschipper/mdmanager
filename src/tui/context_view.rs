@@ -278,6 +278,16 @@ pub(super) fn render_context(
                     item_width,
                 )));
             }
+            if group == SourceGroup::Startup
+                && input.inspection.context.runtime == ContextRuntime::Antigravity
+            {
+                items.push(ListItem::new(wrapped_list_message(
+                    "  ",
+                    "Prompt order: ~/.gemini user_global files, then plugin rules, then other rules by depth.",
+                    Style::new().fg(active_theme().muted),
+                    item_width,
+                )));
+            }
         }
         let mut startup_position = 0;
         for index in source_indices {

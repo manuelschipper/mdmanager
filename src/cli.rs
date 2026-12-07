@@ -45,7 +45,7 @@ enum Command {
     Tui,
     /// Show the Markdown instruction files a runtime would load.
     Context {
-        /// Runtime to inspect: claude, codex, cursor (editor), grok, or pi.
+        /// Runtime to inspect: claude, codex, cursor (editor), grok, pi, or antigravity.
         #[arg(long, default_value = "claude")]
         runtime: String,
         /// Emit stable machine-readable output.

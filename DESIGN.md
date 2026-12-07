@@ -48,6 +48,8 @@ by mdmanager so restore leaves repository-provided and pre-existing local rules 
 - Cursor **.cursor/rules/**/*.mdc**, including always, relevant, manual, and glob-scoped rules.
 - Grok top-level `*.md` rules in **.grok/rules**, **.claude/rules**, **.cursor/rules**, home rule
   directories, and `extra_rule_dirs`, all always applied.
+- Antigravity `AGENTS.md`/`GEMINI.md`, `rules/*.md` by `trigger`, `rules.json` entries and
+  enabled plugin rules in **.agent**, **.agents**, **_agent**, **_agents** and **~/.gemini**.
 - Direct Markdown imports from **CLAUDE.md** and **CLAUDE.local.md**.
 - Ancestor and nested instruction files.
 - Runtime exclusions and candidate selection that affect these Markdown files.

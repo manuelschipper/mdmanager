@@ -14,6 +14,7 @@ use duplicate_instructions::{
     FileIdentity, LoadedInstructions, file_identity, rule_without_frontmatter,
 };
 
+pub(crate) mod antigravity;
 mod duplicate_instructions;
 pub(crate) mod grok;
 pub(crate) mod grok_hooks;
@@ -36,15 +37,17 @@ pub(crate) enum ContextRuntime {
     Cursor,
     Grok,
     Pi,
+    Antigravity,
 }
 
 impl ContextRuntime {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Claude,
         Self::Codex,
         Self::Cursor,
         Self::Grok,
         Self::Pi,
+        Self::Antigravity,
     ];
 
     pub(crate) const fn label(self) -> &'static str {
@@ -54,6 +57,7 @@ impl ContextRuntime {
             Self::Cursor => "Cursor editor",
             Self::Grok => "Grok",
             Self::Pi => "Pi",
+            Self::Antigravity => "Antigravity",
         }
     }
 
@@ -64,8 +68,9 @@ impl ContextRuntime {
             "cursor" => Ok(Self::Cursor),
             "grok" => Ok(Self::Grok),
             "pi" => Ok(Self::Pi),
+            "antigravity" => Ok(Self::Antigravity),
             _ => Err(format!(
-                "unknown runtime {raw}; expected claude, codex, cursor, grok, or pi"
+                "unknown runtime {raw}; expected claude, codex, cursor, grok, pi, or antigravity"
             )),
         }
     }
@@ -77,6 +82,7 @@ impl ContextRuntime {
             Self::Cursor => "cursor",
             Self::Grok => "grok",
             Self::Pi => "pi",
+            Self::Antigravity => "antigravity",
         }
     }
 }
@@ -235,6 +241,7 @@ impl Audit {
             ContextRuntime::Cursor => resolve_cursor(&directory, paths),
             ContextRuntime::Grok => grok::resolve_grok(&directory, paths),
             ContextRuntime::Pi => resolve_pi(&directory, paths),
+            ContextRuntime::Antigravity => antigravity::resolve_antigravity(&directory, paths),
         };
         if let Some(global) = global {
             annotate_managed(&mut audit, global);
@@ -243,12 +250,14 @@ impl Audit {
     }
 
     /// The files this runtime loads at startup, with the text each sends, that the
-    /// duplicate-instruction check compares.
+    /// duplicate-instruction check compares. Unsupported: Antigravity duplicate-instruction
+    /// warnings, which need its two dedupe sets and include expansion; it compares nothing.
     fn loaded_instructions(&self, paths: &Paths) -> Vec<LoadedInstructions> {
         match self.runtime {
             ContextRuntime::Claude => {
                 claude_loaded_instructions(&self.sources, paths, &self.directory)
             }
+            ContextRuntime::Antigravity => Vec::new(),
             runtime => startup_instructions(&self.sources, runtime),
         }
     }
