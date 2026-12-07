@@ -9,12 +9,12 @@
 //! themselves, and every other rule together. A `user_global` file that is also reached as a rule
 //! loads twice.
 //!
-//! Hooks are reported by `antigravity_hooks.rs` and the plugin inventory by
-//! `antigravity_plugins.rs`, both from `antigravity_plugin_scan`'s discovery.
+//! `antigravity_duplicates.rs` expands `@[label](path)` includes for duplicate warnings; Context
+//! does not list included files as sources. Hooks are reported by `antigravity_hooks.rs` and the
+//! plugin inventory by `antigravity_plugins.rs`, both from `antigravity_plugin_scan`'s discovery.
 //!
-//! Unsupported: `@[label](path)` include expansion; the per-session flags `--add-dir`,
-//! `--project` and `--gemini_dir`; and which files agy demotes to pointers over its rules budget
-//! (Context only estimates the total).
+//! Unsupported: the per-session flags `--add-dir`, `--project` and `--gemini_dir`; and which files
+//! agy demotes to pointers over its rules budget (Context only estimates the total).
 
 use std::collections::HashMap;
 use std::env;
@@ -257,7 +257,7 @@ impl ManifestScope<'_> {
 
 /// `path` with `.` dropped and each `..` removing the component before it, without following
 /// symlinks: the label and depth agy gives a manifest entry such as `shared/../other/b.md`.
-fn antigravity_clean_path(path: &Path) -> PathBuf {
+pub(super) fn antigravity_clean_path(path: &Path) -> PathBuf {
     let mut clean = PathBuf::new();
     for component in path.components() {
         match component {
@@ -427,7 +427,7 @@ pub(super) fn antigravity_child_directories(directory: &Path) -> Vec<PathBuf> {
 }
 
 /// The first plugin manifest `directory` holds.
-fn antigravity_plugin_manifest(directory: &Path) -> Option<PathBuf> {
+pub(super) fn antigravity_plugin_manifest(directory: &Path) -> Option<PathBuf> {
     ANTIGRAVITY_PLUGIN_MANIFESTS
         .iter()
         .map(|name| directory.join(name))
@@ -983,10 +983,7 @@ fn antigravity_inline_state(
     if text.len() <= ANTIGRAVITY_MAX_FILE_BYTES {
         return (SourceState::Startup, text.len());
     }
-    let included = text.as_bytes()[..ANTIGRAVITY_MAX_FILE_BYTES]
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-        .map_or(0, |index| index + 1);
+    let included = antigravity_inline_bytes(text);
     warnings.push(format!(
         "Antigravity truncates {display}: it is {} bytes over the 24,000-byte limit per file, so agy cuts it at a line boundary",
         text.len() - ANTIGRAVITY_MAX_FILE_BYTES
@@ -998,6 +995,18 @@ fn antigravity_inline_state(
         },
         included,
     )
+}
+
+/// How many bytes of `text` agy inlines: all of it up to 24,000 bytes, else the whole lines that
+/// fit. It cuts a file's text after expanding its includes.
+pub(super) fn antigravity_inline_bytes(text: &str) -> usize {
+    if text.len() <= ANTIGRAVITY_MAX_FILE_BYTES {
+        return text.len();
+    }
+    text.as_bytes()[..ANTIGRAVITY_MAX_FILE_BYTES]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |index| index + 1)
 }
 
 fn antigravity_source(
@@ -1291,9 +1300,10 @@ pub(super) fn resolve_antigravity(directory: &Path, paths: &Paths) -> Audit {
 }
 
 /// Files and rule folders whose change can change what Antigravity loads or runs for a launch in
-/// `directory`, hook files included, for the TUI's reload watch. Unsupported: files a manifest
-/// entry names, and a `personal_customization_dir`, which are watched once a resolution
-/// consulted them (`Audit::watched_files`).
+/// `directory`, hook files included, or how its duplicate warnings name a plugin
+/// (`import_manifest.json`), for the TUI's reload watch. Unsupported: files a manifest entry
+/// names, and a `personal_customization_dir`, which are watched once a resolution consulted them
+/// (`Audit::watched_files`).
 pub(crate) fn antigravity_watch_paths(
     directory: &Path,
     paths: &Paths,

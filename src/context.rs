@@ -15,6 +15,7 @@ use duplicate_instructions::{
 };
 
 pub(crate) mod antigravity;
+mod antigravity_duplicates;
 pub(crate) mod antigravity_hooks;
 pub(crate) mod antigravity_plugins;
 mod duplicate_instructions;
@@ -204,7 +205,7 @@ pub(crate) struct Audit {
     /// The Antigravity plugin inventory, set with `antigravity_hooks`.
     pub(crate) antigravity_plugins: Option<Vec<antigravity_plugins::AntigravityPluginReport>>,
     /// Every file the duplicate-instruction check compared, Claude's `@` imports at any depth
-    /// included. The TUI watches them so that editing one refreshes the warnings.
+    /// and Antigravity's includes included. The TUI watches them so that editing one refreshes the warnings.
     pub(crate) compared_files: Vec<PathBuf>,
     /// Files besides the sources whose change can change this audit, present or not, such as
     /// the settings and manifests Antigravity consulted. The TUI watches them.
@@ -229,10 +230,16 @@ impl Audit {
         global: Option<&GlobalConfig>,
     ) -> Self {
         let mut audit = Self::resolve_sources(runtime, directory, paths, global);
-        let loaded = audit.loaded_instructions(paths);
+        let loaded = audit.loaded_instructions(paths, global);
         let warnings = audit.duplicate_warnings(&loaded, paths, global);
         audit.warnings.extend(warnings);
-        audit.compared_files = loaded.into_iter().map(|file| file.path).collect();
+        audit.compared_files = loaded
+            .into_iter()
+            .flat_map(|file| {
+                let included = file.parts.into_iter().map(|part| part.path);
+                std::iter::once(file.path).chain(included)
+            })
+            .collect();
         audit
     }
 
@@ -260,14 +267,20 @@ impl Audit {
     }
 
     /// The files this runtime loads at startup, with the text each sends, that the
-    /// duplicate-instruction check compares. Unsupported: Antigravity duplicate-instruction
-    /// warnings, which need its two dedupe sets and include expansion; it compares nothing.
-    fn loaded_instructions(&self, paths: &Paths) -> Vec<LoadedInstructions> {
+    /// duplicate-instruction check compares. `global` names the Global targets Antigravity
+    /// includes.
+    fn loaded_instructions(
+        &self,
+        paths: &Paths,
+        global: Option<&GlobalConfig>,
+    ) -> Vec<LoadedInstructions> {
         match self.runtime {
             ContextRuntime::Claude => {
                 claude_loaded_instructions(&self.sources, paths, &self.directory)
             }
-            ContextRuntime::Antigravity => Vec::new(),
+            ContextRuntime::Antigravity => {
+                antigravity_duplicates::antigravity_loaded_instructions(self, paths, global)
+            }
             runtime => startup_instructions(&self.sources, runtime),
         }
     }
@@ -536,12 +549,17 @@ pub(crate) fn status_duplicate_warnings(
             .into_iter()
             .map(|runtime| Audit::resolve_sources(runtime, directory, paths, None))
             .filter(|audit| {
+                // A target the runtime cuts still loads, such as an oversized Antigravity rule.
                 audit.sources.iter().any(|source| {
-                    source.state == SourceState::Startup && targets.contains(&source.path)
+                    matches!(
+                        source.state,
+                        SourceState::Startup | SourceState::Truncated { .. }
+                    ) && targets.contains(&source.path)
                 })
             })
             .flat_map(|audit| {
-                audit.duplicate_warnings(&audit.loaded_instructions(paths), paths, Some(global))
+                let loaded = audit.loaded_instructions(paths, Some(global));
+                audit.duplicate_warnings(&loaded, paths, Some(global))
             })
             .collect()
     })
@@ -902,6 +920,8 @@ fn startup_instructions(
                 display: source.display.clone(),
                 identity,
                 text: text.to_owned(),
+                fix: None,
+                parts: Vec::new(),
             })
         })
         .collect()
@@ -927,6 +947,8 @@ fn claude_loaded_instructions(
                 text: fs::read_to_string(&import).unwrap_or_default(),
                 identity: file_identity(&import),
                 path: import,
+                fix: None,
+                parts: Vec::new(),
             })
             .filter(|import| import.identity != file.identity)
             .collect::<Vec<_>>();

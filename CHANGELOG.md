@@ -19,6 +19,19 @@
   on/off state and why, shadowing, import source, rules with trigger and startup flag, skills and
   hook names. mdmanager only reads these files; the TUI resolves them on its reload worker and
   watches every hook file.
+- **Antigravity duplicate-instruction warnings** — Context and `mdmanager status` now warn when
+  the same instructions reach an Antigravity session twice, which agy never deduplicates by
+  content: `GEMINI.md` and `AGENTS.md` with the same text, the same Sections in several home or
+  project files, hard links, a `user_global` file linked from a rule, plugin rules repeating
+  another file, `model_decision` rules listing the same description, and `@[label](path)`
+  includes. Each file is compared as agy sends it, with includes expanded one level and then cut
+  at 24,000 bytes, so an include of `~/.claude/CLAUDE.md`, of a rule agy also loads, or of the
+  same file twice is caught, and text the cut drops is not. The warning names the include's file
+  and line and the included file's owner, such as Claude's user instructions or a Global target.
+  Plugin warnings name the plugin and, for a plugin in `~/.gemini/config/plugins/`, its
+  `agy plugin import` source or `migrate-agent-settings` origin and `agy plugin disable <folder>`
+  as a fix. `mdmanager status` also warns when it cuts an oversized Global target. Rules that do
+  not load at startup are not compared, and symlinks Antigravity loads once are not duplicates.
 - **Antigravity Context runtime** — `mdmanager context --runtime antigravity` and the TUI runtime
   picker now cover Antigravity (the `agy` CLI; the IDE and 2.0 App are
   documented to read the same files). Context lists sources in the prompt order agy 1.5.25 sends:
@@ -30,8 +43,7 @@
   shadowing, and shows a second path to a loaded file as "same file as …". Workspace sources show
   as held back while the exact launch directory is not in `trustedWorkspaces`, with a note that
   `agy -p` loads them anyway. Warnings cover the 24,000-byte per-file cut, the ~20,000-token rules
-  budget and rule files that leave the Git root. See `mdmanager docs antigravity`; Antigravity
-  gets no duplicate warnings yet.
+  budget and rule files that leave the Git root. See `mdmanager docs antigravity`.
 - **Antigravity Global target** — `mdmanager init antigravity` configures
   `~/.gemini/config/rules/mdmanager.md`, a rule the Antigravity CLI `agy` loads in every folder
   (the IDE and App document the same location) and no other supported runtime reads. Any `.md`

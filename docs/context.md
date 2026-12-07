@@ -29,9 +29,12 @@ least 40 bytes; shorter shared paragraphs, such as a one-line heading, do not co
 the text the runtime sends: rule frontmatter, which Claude, Cursor and Grok drop, does not count,
 and a truncated file counts only its included part. Two paths to one file, by symlink or hard
 link, load once and are not duplicates, except where the runtime reads both (a symlinked Claude
-user `CLAUDE.md`, and the Cursor editor). A Claude `@` import counts as the imported file loading once on its own, not as a copy of
-the file that imports it. Files that load later, such as path-filtered rules and subfolder
-instructions, are not compared. Antigravity gets no duplicate-instruction warnings yet.
+user `CLAUDE.md`, the Cursor editor, and Antigravity's hard links and `user_global` files that a
+rule links to). A Claude `@` import counts as the imported file loading once on its own, not as a copy of
+the file that imports it. An Antigravity `@[label](path)` include is compared as part of the file
+that includes it, as agy sends it, and the warning names the includes the repeated text came
+through; a file whose includes repeat each other or the rest of it also warns. Files that load
+later, such as path-filtered rules and subfolder instructions, are not compared.
 
 Each warning starts with `Duplicate instructions:` and names a fix that fits its files; the runtime
 guides list the fixes. The warnings appear in the Context summary, in `--json` output, and in the

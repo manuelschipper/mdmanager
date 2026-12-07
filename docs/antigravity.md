@@ -159,6 +159,50 @@ twice works the same way: a route held back by folder trust or leaving the Git r
 folder, and its name, to a later route. A `user_global` file that is also reached as a rule loads
 twice. Two different files with the same text both load; hard links count as two files.
 
+## Duplicate instructions
+
+Antigravity never compares text, so Context warns when the same instructions reach a session twice
+(see [duplicate instructions](context.md#duplicate-instructions)). It compares what loads at
+startup: the `user_global` files, `always_on` rules, and `AGENTS.md`/`GEMINI.md` wherever Antigravity
+reads them, from home, the walk and enabled plugins that are not shadowed, leaving out sources held
+back by folder trust. Each file is compared as agy sends it: with its includes expanded and then
+cut at 24,000 bytes (see [Includes](#includes)). A `model_decision` rule contributes only the
+description the prompt lists, so two rules with the same description are duplicates. `glob` and
+`manual` rules, bodies of `model_decision` rules, rules without a valid trigger and a plugin's
+root Markdown never load at startup and are not compared. A file reached twice that Antigravity
+loads once (see above) is not a duplicate; a hard link or a `user_global` file linked from a rule
+is.
+
+Common cases and their fixes:
+
+- `GEMINI.md` and `AGENTS.md` with the same content, at one level or two: remove one.
+- The same Sections in several home files, such as `~/.gemini/GEMINI.md` and the Global target:
+  compose them into only one.
+- A plugin rule repeating another file. The warning names the plugin. For a plugin in
+  `~/.gemini/config/plugins/`, it also names where the text came from: the `source` that
+  `agy plugin import` recorded for that folder in `~/.gemini/config/import_manifest.json`
+  (`claude-code`, `gemini-cli`), or the file the `migrate-agent-settings` skill copies to
+  `rules/claude.md`, `rules/codex.md` or `rules/gemini.md`. Only such a plugin gets
+  `agy plugin disable <folder>` as a fix: the command takes the folder name and finds no workspace
+  or `plugins.json` plugin, so for those remove the rule instead. A migrated copy is edited text,
+  so it may share only some Sections or paragraphs.
+- An include repeating a loaded file, the same file included twice, or an include of another
+  runtime's file, such as `@[claude](~/.claude/CLAUDE.md)`, repeating what an Antigravity file
+  carries. The warning names the including file, the line of each include the repeated text came
+  through, and the included file's owner, such as Claude's user instructions or the Global target
+  that writes it. Drop the include or the copy.
+
+### Includes
+
+`@[label](path)` inlines another file where it appears. `path` is absolute, starts with `~/` for
+the home folder, or is relative to the including file. The included file's frontmatter is
+dropped, and includes inside it stay as written, so includes go one level deep. A missing file
+leaves the directive as written. A bare `@path` is not an include. agy cuts a file at 24,000
+bytes after expanding its includes, so a large include can push the rest of the file, and the end
+of the include, out of the prompt. Context expands includes only to compare text: it does not list
+included files as sources, and a source's partial state counts only its own text. An include
+written mid-line is untested; Context expands every directive.
+
 ## Folder trust
 
 An interactive session holds back every workspace source, plugins included, until
@@ -231,7 +275,9 @@ disables, imports or edits plugins. `agy plugin list` sees only `~/.gemini/confi
 ## Limits and warnings
 
 - **Per-file cap.** Antigravity inlines at most 24,000 bytes of a file, counted after a rule's
-  frontmatter, and cuts the rest at a line boundary. Context marks the file truncated and warns.
+  frontmatter and after expanding its includes, and cuts the rest at a line boundary. Context marks
+  the file truncated and warns when its own text is over; included text is counted only by the
+  duplicate check.
 - **Rules budget.** Past about 20,000 tokens, Antigravity lists the largest files as path pointers
   instead of inlining them, `~/.gemini` files first. Context warns when its estimate (4 bytes per
   token) exceeds the budget. It does not predict which files Antigravity demotes.
@@ -242,11 +288,11 @@ disables, imports or edits plugins. `agy plugin list` sees only `~/.gemini/confi
 - **Per-session flags.** `--add-dir`, `--project` and the hidden `--gemini_dir` change what a
   session loads. Context cannot see them. Multi-folder IDE and App workspaces add folders the same
   way (documented).
-- **Includes.** `@[label](path)` inlines another file one level deep. Context does not expand
-  includes; a bare `@path` is only rewritten to an absolute path.
-- **Not reported:** skill contents, plugin agents, commands and MCP servers, organization-required
-  hooks, and duplicate-instruction warnings. Hook reporting follows the CLI; IDE and App hook files
-  beyond the CLI's are not modeled.
+- **Includes.** `@[label](path)` inlines another file one level deep (see [Includes](#includes)).
+  Context compares included text for duplicates but does not list included files as sources.
+- **Not reported:** skill contents, plugin agents, commands and MCP servers, and
+  organization-required hooks. Hook reporting follows the CLI; IDE and App hook files beyond the
+  CLI's are not modeled.
 - **Reload.** The TUI reloads when a file on the walk, a rule folder, a manifest, settings, a hook
   file or any plugin's manifest or `hooks.json` changes, registered plugins included. A new file in a folder that only a
   manifest names (an entry folder or a registered plugin's `rules/`), or in a

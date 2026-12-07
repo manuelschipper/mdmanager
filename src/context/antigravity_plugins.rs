@@ -7,6 +7,7 @@
 //! a plugin's agents, commands and MCP servers, and which name `config.json` keys a plugin by
 //! beyond its folder name.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -101,26 +102,29 @@ impl AntigravityPluginReport {
     }
 }
 
-/// `source` per imported plugin name in `~/.gemini/config/import_manifest.json`.
-fn antigravity_import_sources(paths: &Paths) -> Vec<(String, String)> {
+/// Plugin folders `agy plugin import` created under `~/.gemini/config/plugins/`, by the name it
+/// recorded in `~/.gemini/config/import_manifest.json`, with the runtime each came from, such as
+/// `claude-code` or `gemini-cli`.
+pub(super) fn antigravity_plugin_imports(paths: &Paths) -> HashMap<String, String> {
     let manifest = antigravity_home(paths).join("config/import_manifest.json");
-    fs::read_to_string(manifest)
+    let Some(value) = fs::read_to_string(manifest)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|manifest| {
-            manifest.get("imports")?.as_array().map(|imports| {
-                imports
-                    .iter()
-                    .filter_map(|import| {
-                        Some((
-                            import.get("name")?.as_str()?.to_owned(),
-                            import.get("source")?.as_str()?.to_owned(),
-                        ))
-                    })
-                    .collect()
-            })
+    else {
+        return HashMap::new();
+    };
+    value
+        .get("imports")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|import| {
+            Some((
+                import.get("name")?.as_str()?.to_owned(),
+                import.get("source")?.as_str()?.to_owned(),
+            ))
         })
-        .unwrap_or_default()
+        .collect()
 }
 
 fn antigravity_plugin_rule(path: &Path, on: bool, display: String) -> AntigravityPluginRule {
@@ -156,7 +160,7 @@ pub(super) fn resolve_antigravity_plugins(
     paths: &Paths,
     scan: &AntigravityPluginScan,
 ) -> (Vec<AntigravityPluginReport>, Vec<PathBuf>) {
-    let imports = antigravity_import_sources(paths);
+    let imports = antigravity_plugin_imports(paths);
     let imported_folder = antigravity_home(paths).join("config/plugins");
     let mut considered = vec![antigravity_home(paths).join("config/import_manifest.json")];
     let display = |path: &Path| display_path(path, paths, directory);
@@ -181,10 +185,12 @@ pub(super) fn resolve_antigravity_plugins(
                 // agy plugin import stages each plugin in ~/.gemini/config/plugins/<name>, so
                 // only that folder carries the import's origin, not a same-named plugin found
                 // elsewhere.
-                import_source: imports
-                    .iter()
-                    .find(|(name, _)| imported_folder.join(name) == plugin.directory)
-                    .map(|(_, source)| source.clone()),
+                import_source: plugin
+                    .directory
+                    .parent()
+                    .filter(|parent| *parent == imported_folder)
+                    .and_then(|_| imports.get(plugin.directory.file_name()?.to_str()?))
+                    .cloned(),
                 rules: rule_files
                     .iter()
                     .map(|path| antigravity_plugin_rule(path, on, display(path)))
