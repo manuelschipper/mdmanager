@@ -7,8 +7,9 @@
   documented to read the same files). Context lists sources in the prompt order agy 1.5.25 sends:
   the `user_global` files in `~/.gemini`, enabled plugin rules, then the walk's `AGENTS.md`,
   `GEMINI.md`, `.agent`/`.agents`/`_agent`/`_agents` rules and `rules.json` entries with home
-  rules by depth. It reads rule triggers (`model_decision` loads when relevant, `glob` and
-  `manual` on demand, a missing or invalid trigger is excluded), plugin enablement and same-name
+  rules by depth. It reads rule triggers from YAML frontmatter (`model_decision` loads when
+  relevant, `glob` and `manual` on demand, a missing or invalid trigger is excluded, a file with
+  no text shows as empty), plugin enablement and same-name
   shadowing, and shows a second path to a loaded file as "same file as …". Workspace sources show
   as held back while the exact launch directory is not in `trustedWorkspaces`, with a note that
   `agy -p` loads them anyway. Warnings cover the 24,000-byte per-file cut, the ~20,000-token rules

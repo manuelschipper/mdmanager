@@ -67,6 +67,7 @@ fn known_paths(inspection: &InstructionInspection) -> Vec<PathBuf> {
         .iter()
         .flat_map(|source| std::iter::once(&source.path).chain(&source.imports))
         .chain(&inspection.context.compared_files)
+        .chain(&inspection.context.watched_files)
         .chain(
             inspection
                 .context
@@ -139,7 +140,7 @@ enum WatchTree {
     GrokHooks,
     /// Folders of Grok plugins: each subfolder's `plugin.json` and `hooks/hooks.json`.
     GrokPlugins,
-    /// Antigravity's `rules/` folders: top-level `*.md` files, no subdirectories.
+    /// Antigravity's `rules/` folders: the names of top-level `*.md` files, no subdirectories.
     AntigravityRules,
 }
 
@@ -305,6 +306,12 @@ impl DirectoryListings {
                 continue;
             };
             for path in &listing.candidates {
+                // Antigravity rule files are hashed by name: while Antigravity is selected each
+                // loaded rule is a known path, and its edits count there.
+                if tree == WatchTree::AntigravityRules {
+                    path.hash(hasher);
+                    continue;
+                }
                 if includes(path)
                     && let Ok(metadata) = fs::metadata(path)
                     && metadata.is_file()
@@ -724,13 +731,14 @@ fn discovered_global_sources(
     let mut seen = HashSet::new();
     ContextRuntime::ALL
         .into_iter()
+        // Antigravity has no Global target yet, and resolving its plugins and rules on every
+        // refresh would slow every runtime switch; the overview lists no Antigravity files.
+        .filter(|runtime| *runtime != ContextRuntime::Antigravity)
         .flat_map(|runtime| {
             // Cursor has no user instruction file; its always-applied home rules play that role.
-            // Grok and Antigravity load every home source they find, named files and rules alike.
-            let every_home_source = matches!(
-                runtime,
-                ContextRuntime::Cursor | ContextRuntime::Grok | ContextRuntime::Antigravity
-            );
+            // Grok loads every home source it finds, named files and rules alike.
+            let every_home_source =
+                matches!(runtime, ContextRuntime::Cursor | ContextRuntime::Grok);
             Audit::resolve_sources(runtime, directory, paths, None)
                 .sources
                 .into_iter()
@@ -1847,6 +1855,58 @@ custom = ["common"]
         assert_ne!(current_watch_signature(&app.watch_input()), before);
         app.reload_from_disk();
         assert!(!duplicated(&app), "{:#?}", app.context.audit.warnings);
+    }
+
+    #[test]
+    fn watcher_refreshes_antigravity_when_a_registered_plugin_manifest_changes() {
+        let home = TempDir::new().unwrap();
+        let project = TempDir::new().unwrap();
+        let root = fs::canonicalize(project.path()).unwrap();
+        let settings = home.path().join(".gemini/antigravity-cli");
+        fs::create_dir_all(&settings).unwrap();
+        fs::write(
+            settings.join("settings.json"),
+            serde_json::json!({ "trustedWorkspaces": [&root] }).to_string(),
+        )
+        .unwrap();
+        // shared/p is a plugin only because .agents/plugins.json registers it.
+        let plugin = root.join("shared/p");
+        fs::create_dir_all(plugin.join("rules")).unwrap();
+        fs::write(plugin.join("plugin.json"), r#"{"name": "p"}"#).unwrap();
+        let rule = plugin.join("rules/r.md");
+        fs::write(&rule, "---\ntrigger: always_on\n---\nrule\n").unwrap();
+        fs::create_dir_all(root.join(".agents")).unwrap();
+        fs::write(
+            root.join(".agents/plugins.json"),
+            r#"{"entries": [{"path": "shared/p"}]}"#,
+        )
+        .unwrap();
+
+        let mut app = App::new_at(Paths::for_home(home.path()), None, root.clone()).unwrap();
+        app.select_runtime_resolved(
+            ContextRuntime::ALL
+                .iter()
+                .position(|runtime| *runtime == ContextRuntime::Antigravity)
+                .unwrap(),
+        );
+        let state = |app: &App| {
+            app.context
+                .audit
+                .sources
+                .iter()
+                .find(|source| source.path == rule)
+                .map(|source| source.state.clone())
+        };
+        assert_eq!(state(&app), Some(SourceState::Startup));
+        let before = current_watch_signature(&app.watch_input());
+        fs::write(
+            plugin.join("plugin.json"),
+            r#"{"name": "p", "disabled": true}"#,
+        )
+        .unwrap();
+        assert_ne!(current_watch_signature(&app.watch_input()), before);
+        app.reload_from_disk();
+        assert!(matches!(state(&app), Some(SourceState::Excluded(_))));
     }
 
     #[test]

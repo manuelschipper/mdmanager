@@ -199,6 +199,9 @@ pub(crate) struct Audit {
     /// Every file the duplicate-instruction check compared, Claude's `@` imports at any depth
     /// included. The TUI watches them so that editing one refreshes the warnings.
     pub(crate) compared_files: Vec<PathBuf>,
+    /// Files besides the sources whose change can change this audit, present or not, such as
+    /// the settings and manifests Antigravity consulted. The TUI watches them.
+    pub(crate) watched_files: Vec<PathBuf>,
 }
 
 impl Audit {
@@ -477,6 +480,7 @@ fn resolve_claude(directory: &Path, paths: &Paths) -> Audit {
     Audit {
         hooks: None,
         compared_files: Vec::new(),
+        watched_files: Vec::new(),
         runtime: ContextRuntime::Claude,
         directory: directory.to_owned(),
         sources,
@@ -1293,6 +1297,7 @@ fn resolve_codex(directory: &Path, paths: &Paths) -> Audit {
     Audit {
         hooks: None,
         compared_files: Vec::new(),
+        watched_files: Vec::new(),
         runtime: ContextRuntime::Codex,
         directory: directory.to_owned(),
         sources,
@@ -1405,6 +1410,7 @@ fn resolve_cursor(directory: &Path, paths: &Paths) -> Audit {
     Audit {
         hooks: None,
         compared_files: Vec::new(),
+        watched_files: Vec::new(),
         runtime: ContextRuntime::Cursor,
         directory: directory.to_owned(),
         sources,
@@ -1781,6 +1787,7 @@ fn resolve_pi(directory: &Path, paths: &Paths) -> Audit {
     Audit {
         hooks: None,
         compared_files: Vec::new(),
+        watched_files: Vec::new(),
         runtime: ContextRuntime::Pi,
         directory: directory.to_owned(),
         sources,

@@ -53,15 +53,19 @@ a `rules/` folder or a plugin's `rules/`. Every other rule file needs frontmatte
 | `manual` | on demand. Documented to load when @-mentioned in the IDE or App; the CLI has no rule mentions. |
 | missing, misspelled (`alwaysOn`) or no frontmatter | excluded with the reason; Antigravity drops it silently |
 
-Rule files are the `*.md` files directly in a `rules/` folder; the extension is case-sensitive and
-subfolders are not read.
+The frontmatter is YAML: comments, quoted keys and folded (`>`) descriptions read as YAML reads
+them, and a key written twice makes the header invalid, so the rule is dropped. Rule files are the
+`*.md` files directly in a `rules/` folder; the extension is case-sensitive and subfolders are not
+read. A file that sends no text, such as an empty `GEMINI.md` or a rule with nothing after its
+frontmatter, does not load and shows as empty; a file of whitespace still loads.
 
 ## `rules.json` and `plugins.json`
 
 A manifest has `entries` and `inherits`, each a list of `{path, include_only, exclude}`.
 
 - A folder entry lists the `.md` files directly inside it, or the plugin folders inside it. A file
-  or plugin entry lists itself.
+  or plugin entry lists itself, if a `.md` file or a plugin, and only when its own filters keep its
+  name.
 - `include_only` and `exclude` take exact item names, with or without `.md`. `include_only` may
   name a nested item (`deep/z`). Globs and regular expressions match nothing.
 - `inherits` merges another manifest's entries and then applies its own filters.
@@ -125,9 +129,11 @@ sources as loading.
   includes; a bare `@path` is only rewritten to an absolute path.
 - **Not reported:** Antigravity hooks, skills, duplicate-instruction warnings and a plugin
   inventory beyond plugin rules.
-- **Reload.** The TUI reloads when a file on the walk, a rule folder, a manifest or a plugin's
-  manifest changes. A new file in a folder that only a manifest entry names, or in a
-  `personal_customization_dir`, shows up once something else triggers a reload.
+- **Reload.** The TUI reloads when a file on the walk, a rule folder, a manifest, settings or any
+  plugin's manifest changes, registered plugins included. A new file in a folder that only a
+  manifest names (an entry folder or a registered plugin's `rules/`), or in a
+  `personal_customization_dir`, shows up once something else triggers a reload. The TUI overview
+  lists no Antigravity files under Global instructions.
 
 mdmanager reports Antigravity plugins, `rules.json`, `plugins.json`, `config.json`,
 `trustedWorkspaces` and settings, and never edits them. Ask your coding agent to change them, then

@@ -23,7 +23,7 @@ use serde_json::Value;
 
 use super::{
     Audit, ContextRuntime, ContextSource, SourceGroup, SourceState, ancestors_from, display_path,
-    frontmatter_list, regular_file, scope_for, sort_sources,
+    regular_file, scope_for, sort_sources,
 };
 use crate::config::Paths;
 
@@ -82,26 +82,51 @@ pub(crate) fn antigravity_walk(directory: &Path) -> (Vec<PathBuf>, PathBuf) {
     }
 }
 
+/// What one resolution reads besides its sources: its warnings, and every settings file,
+/// manifest and plugin manifest it consulted, present or not, which the TUI watches.
+#[derive(Default)]
+struct AntigravityReads {
+    warnings: Vec<String>,
+    consulted: Vec<PathBuf>,
+}
+
 /// A JSON file Antigravity reads; a missing file is `None` without a warning.
-fn read_antigravity_json(path: &Path, warnings: &mut Vec<String>) -> Option<Value> {
+fn read_antigravity_json(path: &Path, reads: &mut AntigravityReads) -> Option<Value> {
+    reads.consulted.push(path.to_owned());
     match fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text)
-            .map_err(|error| warnings.push(format!("invalid {}: {error}", path.display())))
+            .map_err(|error| {
+                reads
+                    .warnings
+                    .push(format!("invalid {}: {error}", path.display()))
+            })
             .ok(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
-            warnings.push(format!("cannot read {}: {error}", path.display()));
+            reads
+                .warnings
+                .push(format!("cannot read {}: {error}", path.display()));
             None
         }
     }
 }
 
+/// A path's bytes, the order agy sorts plugins and rule labels by. `Path`'s own ordering
+/// compares components, which puts `a/x` before `a-b/x`.
+fn antigravity_path_bytes(path: &Path) -> &[u8] {
+    path.as_os_str().as_encoded_bytes()
+}
+
 /// Whether `trustedWorkspaces` in `~/.gemini/antigravity-cli/settings.json` lists the exact
 /// launch directory. Trusting a parent folder does not count.
-fn antigravity_launch_trusted(directory: &Path, paths: &Paths, warnings: &mut Vec<String>) -> bool {
+fn antigravity_launch_trusted(
+    directory: &Path,
+    paths: &Paths,
+    reads: &mut AntigravityReads,
+) -> bool {
     let settings = read_antigravity_json(
         &antigravity_home(paths).join("antigravity-cli/settings.json"),
-        warnings,
+        reads,
     );
     let canonical = fs::canonicalize(directory).unwrap_or_else(|_| directory.to_owned());
     settings
@@ -121,9 +146,9 @@ fn antigravity_launch_trusted(directory: &Path, paths: &Paths, warnings: &mut Ve
 fn antigravity_personal_directory(
     root: &Path,
     paths: &Paths,
-    warnings: &mut Vec<String>,
+    reads: &mut AntigravityReads,
 ) -> Option<PathBuf> {
-    let config = read_antigravity_json(&root.join(".gemini/config.json"), warnings)?;
+    let config = read_antigravity_json(&root.join(".gemini/config.json"), reads)?;
     let raw = config.get("personal_customization_dir")?.as_str()?;
     let raw = if raw.contains("{user}") {
         if env::var_os("HOME").map(PathBuf::from).as_ref() != Some(&paths.home) {
@@ -234,15 +259,27 @@ fn antigravity_manifest_entry_items(
     entry: &AntigravityManifestEntry,
     items: ManifestItems,
 ) -> Vec<(String, PathBuf)> {
-    let is_plugin = |path: &Path| antigravity_plugin_manifest(path).is_some();
-    if items == ManifestItems::Rules && target.is_file()
-        || items == ManifestItems::Plugins && is_plugin(target)
-    {
-        let name = target
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        return vec![(name, target.to_owned())];
+    // A direct file or plugin entry answers to the same filters, by its stem or folder name.
+    let direct = match items {
+        ManifestItems::Rules if target.is_file() => Some(
+            target
+                .extension()
+                .is_some_and(|extension| extension == "md")
+                .then(|| target.file_stem())
+                .flatten(),
+        ),
+        ManifestItems::Plugins if antigravity_plugin_manifest(target).is_some() => {
+            Some(target.file_name())
+        }
+        _ => None,
+    };
+    if let Some(name) = direct {
+        return name
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| entry.keeps(name))
+            .map(|name| (name, target.to_owned()))
+            .into_iter()
+            .collect();
     }
     if !target.is_dir() {
         return Vec::new();
@@ -286,21 +323,25 @@ fn antigravity_manifest_items(
     manifest: &Path,
     scope: &ManifestScope<'_>,
     items: ManifestItems,
-    warnings: &mut Vec<String>,
+    reads: &mut AntigravityReads,
 ) -> Vec<PathBuf> {
-    let read = |path: &Path, warnings: &mut Vec<String>| {
-        let value = read_antigravity_json(path, warnings)?;
+    let read = |path: &Path, reads: &mut AntigravityReads| {
+        let value = read_antigravity_json(path, reads)?;
         serde_json::from_value::<AntigravityManifest>(value)
-            .map_err(|error| warnings.push(format!("invalid {}: {error}", path.display())))
+            .map_err(|error| {
+                reads
+                    .warnings
+                    .push(format!("invalid {}: {error}", path.display()))
+            })
             .ok()
     };
-    let Some(parsed) = read(manifest, warnings) else {
+    let Some(parsed) = read(manifest, reads) else {
         return Vec::new();
     };
-    let resolve = |entry: &AntigravityManifestEntry, warnings: &mut Vec<String>| {
+    let resolve = |entry: &AntigravityManifestEntry, reads: &mut AntigravityReads| {
         let target = scope.resolve(&entry.path)?;
         if scope.leaves(&target) {
-            warnings.push(format!(
+            reads.warnings.push(format!(
                 "Antigravity skips entry {} in {}: it leaves the Git root",
                 entry.path,
                 manifest.display()
@@ -311,7 +352,7 @@ fn antigravity_manifest_items(
     };
     let mut found = Vec::new();
     for entry in &parsed.entries {
-        if let Some(target) = resolve(entry, warnings) {
+        if let Some(target) = resolve(entry, reads) {
             found.extend(
                 antigravity_manifest_entry_items(&target, entry, items)
                     .into_iter()
@@ -320,12 +361,11 @@ fn antigravity_manifest_items(
         }
     }
     for inherit in &parsed.inherits {
-        let Some(inherited) = resolve(inherit, warnings).and_then(|path| read(&path, warnings))
-        else {
+        let Some(inherited) = resolve(inherit, reads).and_then(|path| read(&path, reads)) else {
             continue;
         };
         for entry in &inherited.entries {
-            if let Some(target) = resolve(entry, warnings) {
+            if let Some(target) = resolve(entry, reads) {
                 found.extend(
                     antigravity_manifest_entry_items(&target, entry, items)
                         .into_iter()
@@ -386,7 +426,7 @@ struct AntigravityPlugin {
 /// order wins, else the first home plugin.
 fn antigravity_plugins(
     launch: &AntigravityLaunch<'_>,
-    warnings: &mut Vec<String>,
+    reads: &mut AntigravityReads,
 ) -> Vec<AntigravityPlugin> {
     let AntigravityLaunch {
         levels,
@@ -416,7 +456,7 @@ fn antigravity_plugins(
                     &dot.join("plugins.json"),
                     &scope,
                     ManifestItems::Plugins,
-                    warnings,
+                    reads,
                 )
                 .into_iter()
                 .map(|path| (path, true)),
@@ -437,14 +477,14 @@ fn antigravity_plugins(
             &config.join("plugins.json"),
             &scope,
             ManifestItems::Plugins,
-            warnings,
+            reads,
         )
         .into_iter()
         .map(|path| (path, false)),
     );
 
     let config_json = config.join("config.json");
-    let enabled_settings = read_antigravity_json(&config_json, warnings);
+    let enabled_settings = read_antigravity_json(&config_json, reads);
     let mut seen = Vec::new();
     let mut plugins = Vec::new();
     for (directory, workspace) in found {
@@ -453,6 +493,11 @@ fn antigravity_plugins(
             continue;
         }
         seen.push(canonical);
+        reads.consulted.extend(
+            ANTIGRAVITY_PLUGIN_MANIFESTS
+                .iter()
+                .map(|name| directory.join(name)),
+        );
         let folder = directory
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -460,7 +505,7 @@ fn antigravity_plugins(
         let manifest_path = antigravity_plugin_manifest(&directory);
         let manifest = manifest_path
             .clone()
-            .and_then(|path| read_antigravity_json(&path, warnings).map(|value| (path, value)));
+            .and_then(|path| read_antigravity_json(&path, reads).map(|value| (path, value)));
         let configured = enabled_settings.as_ref().and_then(|settings| {
             settings
                 .get("plugins")?
@@ -505,7 +550,12 @@ fn antigravity_plugins(
         if plugin.excluded.is_some() {
             continue;
         }
-        let rank = |plugin: &AntigravityPlugin| (!plugin.workspace, plugin.directory.clone());
+        let rank = |plugin: &AntigravityPlugin| {
+            (
+                !plugin.workspace,
+                antigravity_path_bytes(&plugin.directory).to_vec(),
+            )
+        };
         winners
             .entry(plugin.name.clone())
             .and_modify(|winner| {
@@ -532,11 +582,11 @@ fn antigravity_plugins(
         ));
     }
     // Workspace plugins come before home plugins in the order that picks a shared file's label.
-    plugins.sort_by_key(|plugin| {
+    plugins.sort_by_cached_key(|plugin| {
         (
             plugin.excluded.is_some(),
             !plugin.workspace,
-            plugin.directory.clone(),
+            antigravity_path_bytes(&plugin.directory).to_vec(),
         )
     });
     plugins
@@ -554,8 +604,10 @@ enum AntigravityTrigger {
     Manual,
 }
 
-/// A rule's `trigger` and the text after its frontmatter. agy accepts leading blank lines, CRLF
-/// and quoted values; a missing header, a missing trigger or any other value drops the rule.
+/// A rule's `trigger` and the text after its frontmatter. The header between the `---` lines,
+/// which may follow blank lines and use CRLF, is YAML: comments, quoted keys and folded
+/// descriptions read as YAML does, and a duplicated key makes it invalid. A missing header, a
+/// missing trigger, invalid YAML or any other trigger value drops the rule.
 fn antigravity_rule_trigger(content: &str) -> Result<(AntigravityTrigger, &str), String> {
     const VALUES: &str = "always_on, model_decision, glob or manual";
     let mut offset = 0;
@@ -568,7 +620,7 @@ fn antigravity_rule_trigger(content: &str) -> Result<(AntigravityTrigger, &str),
     if opening.map(str::trim_end) != Some("---") {
         return Err(missing());
     }
-    let mut fields = Vec::new();
+    let mut header = String::new();
     let mut body = None;
     for line in lines {
         offset += line.len();
@@ -577,27 +629,36 @@ fn antigravity_rule_trigger(content: &str) -> Result<(AntigravityTrigger, &str),
             body = Some(&content[offset..]);
             break;
         }
-        fields.push(line);
+        header.push_str(line);
+        header.push('\n');
     }
     let body = body.ok_or_else(missing)?;
-    let field = |key: &str| {
-        fields.iter().find_map(|line| {
-            let value = line.strip_prefix(key)?.strip_prefix(':')?.trim();
-            Some(value.trim_matches(['"', '\'']).to_owned())
-        })
+    let header = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&header).map_err(|error| {
+        format!("Antigravity drops a rule whose frontmatter is not valid YAML: {error}")
+    })?;
+    let text = |key: &str| header.get(key).and_then(serde_yaml_ng::Value::as_str);
+    let list = |key: &str| match header.get(key) {
+        Some(serde_yaml_ng::Value::String(glob)) => vec![glob.clone()],
+        Some(serde_yaml_ng::Value::Sequence(globs)) => globs
+            .iter()
+            .filter_map(serde_yaml_ng::Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
     };
-    let trigger = match field("trigger").as_deref() {
+    let trigger = match text("trigger") {
         None => return Err(missing()),
         Some("always_on") => AntigravityTrigger::AlwaysOn,
-        Some("model_decision") => {
-            AntigravityTrigger::ModelDecision(field("description").unwrap_or_default())
-        }
+        Some("model_decision") => AntigravityTrigger::ModelDecision(
+            text("description").unwrap_or_default().trim().to_owned(),
+        ),
         Some("glob") => {
-            let mut globs = frontmatter_list(&fields, "globs");
-            if globs.is_empty() {
-                globs = frontmatter_list(&fields, "glob");
-            }
-            AntigravityTrigger::Glob(globs)
+            let globs = list("globs");
+            AntigravityTrigger::Glob(if globs.is_empty() {
+                list("glob")
+            } else {
+                globs
+            })
         }
         Some("manual") => AntigravityTrigger::Manual,
         Some(other) => {
@@ -644,7 +705,7 @@ struct AntigravityRow {
 fn antigravity_rule_candidates(
     launch: &AntigravityLaunch<'_>,
     plugins: &[AntigravityPlugin],
-    warnings: &mut Vec<String>,
+    reads: &mut AntigravityReads,
 ) -> Vec<AntigravityCandidate> {
     let AntigravityLaunch {
         levels,
@@ -679,9 +740,7 @@ fn antigravity_rule_candidates(
         };
         for dot in ANTIGRAVITY_DOT_DIRECTORIES {
             let manifest = level.join(dot).join("rules.json");
-            for path in
-                antigravity_manifest_items(&manifest, &scope, ManifestItems::Rules, warnings)
-            {
+            for path in antigravity_manifest_items(&manifest, &scope, ManifestItems::Rules, reads) {
                 candidates.push(project(path, "project rule", true));
             }
         }
@@ -709,7 +768,7 @@ fn antigravity_rule_candidates(
             &config.join("rules.json"),
             &scope,
             ManifestItems::Rules,
-            warnings,
+            reads,
         )
         .into_iter()
         .map(home_rule),
@@ -746,7 +805,7 @@ fn antigravity_rule_candidates(
                 &plugin.directory.join("rules.json"),
                 &manifest_scope,
                 ManifestItems::Rules,
-                warnings,
+                reads,
             ));
         for path in files {
             candidates.push(AntigravityCandidate {
@@ -771,6 +830,10 @@ fn antigravity_inline_state(
     display: &str,
     warnings: &mut Vec<String>,
 ) -> (SourceState, usize) {
+    // agy leaves a file out when it sends no bytes; whitespace alone still loads.
+    if text.is_empty() {
+        return (SourceState::Empty, 0);
+    }
     if text.len() <= ANTIGRAVITY_MAX_FILE_BYTES {
         return (SourceState::Startup, text.len());
     }
@@ -816,20 +879,24 @@ fn antigravity_source(
 /// `user_global` files, plugin rules by path, then the other rules by depth and path; conditional
 /// and on-demand rules follow in their own group.
 pub(super) fn resolve_antigravity(directory: &Path, paths: &Paths) -> Audit {
-    let mut warnings = Vec::new();
+    let mut reads = AntigravityReads::default();
     let (levels, root) = antigravity_walk(directory);
     let launch = AntigravityLaunch {
         canonical_root: fs::canonicalize(&root).unwrap_or_else(|_| root.clone()),
-        trusted: antigravity_launch_trusted(directory, paths, &mut warnings),
-        personal: antigravity_personal_directory(&root, paths, &mut warnings),
+        trusted: antigravity_launch_trusted(directory, paths, &mut reads),
+        personal: antigravity_personal_directory(&root, paths, &mut reads),
         levels,
         root,
         directory,
         paths,
     };
     let trusted = launch.trusted;
-    let plugins = antigravity_plugins(&launch, &mut warnings);
-    let candidates = antigravity_rule_candidates(&launch, &plugins, &mut warnings);
+    let plugins = antigravity_plugins(&launch, &mut reads);
+    let candidates = antigravity_rule_candidates(&launch, &plugins, &mut reads);
+    let AntigravityReads {
+        mut warnings,
+        mut consulted,
+    } = reads;
 
     let mut rows = Vec::new();
     let mut sent_bytes = 0;
@@ -871,67 +938,83 @@ pub(super) fn resolve_antigravity(directory: &Path, paths: &Paths) -> Audit {
         });
     }
 
-    // Dedupe set B: every other rule, by resolved path; the first path found labels the file.
+    // Dedupe set B: every other rule, by resolved path. The first route agy may use claims the
+    // file and labels it, even when its trigger then drops it; a route it may not use, such as
+    // one held back by folder trust, leaves the file to a later route, even one at the same path.
+    // Each path keeps one row.
     let mut row_by_path: HashMap<PathBuf, usize> = HashMap::new();
-    let mut loaded_by_file: HashMap<PathBuf, usize> = HashMap::new();
+    let mut claimed_by_file: HashMap<PathBuf, usize> = HashMap::new();
     for candidate in candidates {
-        if row_by_path.contains_key(&candidate.path) {
-            continue;
-        }
-        let display = display_path(&candidate.path, paths, directory);
-        let content = fs::read_to_string(&candidate.path);
+        let existing = row_by_path.get(&candidate.path).copied();
         let canonical =
             fs::canonicalize(&candidate.path).unwrap_or_else(|_| candidate.path.clone());
+        let block = if candidate.plugin {
+            AntigravityBlock::Plugin
+        } else {
+            AntigravityBlock::Ordinary
+        };
+        let leaves_root = candidate
+            .confine
+            .as_ref()
+            .filter(|root| !canonical.starts_with(root));
         let excluded = candidate.excluded.clone().or_else(|| {
             if candidate.workspace && !trusted {
                 return Some(antigravity_held_back_reason());
             }
-            let root = candidate.confine.as_ref()?;
-            (!canonical.starts_with(root)).then(|| {
-                warnings.push(format!(
-                    "Antigravity skips {display}: it resolves outside the Git root {}",
-                    root.display()
-                ));
+            leaves_root.map(|root| {
                 format!(
                     "resolves outside the Git root {}; Antigravity skips rule files that leave it",
                     root.display()
                 )
             })
         });
-        let block = if candidate.plugin {
-            AntigravityBlock::Plugin
-        } else {
-            AntigravityBlock::Ordinary
-        };
-        let content = match content {
+        let claimed = claimed_by_file.get(&canonical).copied();
+        if excluded.is_none()
+            && let Some(winner) = claimed
+            && candidate.plugin
+        {
+            // A file a plugin also reaches stays in the plugin block under its first label.
+            rows[winner].block = AntigravityBlock::Plugin;
+        }
+        // A later route only replaces a row its path already has when it claims the file.
+        if existing.is_some() && (excluded.is_some() || claimed.is_some()) {
+            continue;
+        }
+        let display = display_path(&candidate.path, paths, directory);
+        let content = match fs::read_to_string(&candidate.path) {
             Ok(content) => content,
             Err(error) => {
-                row_by_path.insert(candidate.path.clone(), rows.len());
-                rows.push(AntigravityRow {
-                    source: antigravity_source(
-                        &candidate.path,
-                        &candidate.scope,
-                        SourceGroup::Startup,
-                        SourceState::Unreadable(error.to_string()),
-                        String::new(),
-                        paths,
-                        directory,
-                    ),
-                    block,
-                });
+                if existing.is_none() {
+                    row_by_path.insert(candidate.path.clone(), rows.len());
+                    rows.push(AntigravityRow {
+                        source: antigravity_source(
+                            &candidate.path,
+                            &candidate.scope,
+                            SourceGroup::Startup,
+                            SourceState::Unreadable(error.to_string()),
+                            String::new(),
+                            paths,
+                            directory,
+                        ),
+                        block,
+                    });
+                }
                 continue;
             }
         };
-        // agy dedupes before it reads triggers: the first path claims the file even when its
-        // trigger then drops it.
-        let claimed = loaded_by_file.get(&canonical).copied();
+        if candidate.excluded.is_none()
+            && (trusted || !candidate.workspace)
+            && let Some(root) = leaves_root
+        {
+            warnings.push(format!(
+                "Antigravity skips {display}: it resolves outside the Git root {}",
+                root.display()
+            ));
+        }
+        let index = existing.unwrap_or(rows.len());
         let trigger = match (excluded, claimed) {
             (Some(reason), _) => Err(reason),
             (None, Some(winner)) => {
-                if candidate.plugin {
-                    // A file a plugin also reaches stays in the plugin block under its first label.
-                    rows[winner].block = AntigravityBlock::Plugin;
-                }
                 let winner = &rows[winner].source;
                 Err(if matches!(winner.state, SourceState::Excluded(_)) {
                     format!(
@@ -943,7 +1026,7 @@ pub(super) fn resolve_antigravity(directory: &Path, paths: &Paths) -> Audit {
                 })
             }
             (None, None) => {
-                loaded_by_file.insert(canonical, rows.len());
+                claimed_by_file.insert(canonical, index);
                 if !candidate.rule || is_antigravity_instruction_file(&candidate.path) {
                     Ok((AntigravityTrigger::AlwaysOn, content.as_str()))
                 } else {
@@ -953,37 +1036,40 @@ pub(super) fn resolve_antigravity(directory: &Path, paths: &Paths) -> Audit {
         };
         let (group, state) = match trigger {
             Err(reason) => (SourceGroup::Startup, SourceState::Excluded(reason)),
-            Ok((trigger, text)) => {
-                match trigger {
-                    AntigravityTrigger::AlwaysOn => {
-                        let (state, bytes) = antigravity_inline_state(text, &display, &mut warnings);
-                        sent_bytes += bytes;
-                        (SourceGroup::Startup, state)
-                    }
-                    AntigravityTrigger::ModelDecision(description) => (
-                        SourceGroup::PathFiltered,
-                        SourceState::Relevant(if description.is_empty() {
-                            "model_decision rule without a description: the prompt lists only its path, and the model reads it when relevant".into()
-                        } else {
-                            format!("model_decision rule: the prompt lists its path and description, and the model reads it when relevant: {description}")
-                        }),
-                    ),
-                    AntigravityTrigger::Glob(globs) => (
-                        SourceGroup::PathFiltered,
-                        SourceState::Nested(format!(
-                            "glob rule for {}: documented to load when the agent works with matching files; agy 1.5.25 was not seen to load one",
-                            if globs.is_empty() { "no globs".to_owned() } else { globs.join(", ") }
-                        )),
-                    ),
-                    AntigravityTrigger::Manual => (
-                        SourceGroup::PathFiltered,
-                        SourceState::Nested("manual rule: loads only when @-mentioned in the Antigravity IDE or App (documented); agy has no rule mentions".into()),
-                    ),
-                }
+            Ok((AntigravityTrigger::AlwaysOn, text)) => {
+                let (state, bytes) = antigravity_inline_state(text, &display, &mut warnings);
+                sent_bytes += bytes;
+                (SourceGroup::Startup, state)
             }
+            Ok((AntigravityTrigger::ModelDecision(description), _)) => (
+                SourceGroup::PathFiltered,
+                SourceState::Relevant(if description.is_empty() {
+                    "model_decision rule without a description: the prompt lists only its path, and the model reads it when relevant".into()
+                } else {
+                    format!(
+                        "model_decision rule: the prompt lists its path and description, and the model reads it when relevant: {description}"
+                    )
+                }),
+            ),
+            Ok((AntigravityTrigger::Glob(globs), _)) => (
+                SourceGroup::PathFiltered,
+                SourceState::Nested(format!(
+                    "glob rule for {}: documented to load when the agent works with matching files; agy 1.5.25 was not seen to load one",
+                    if globs.is_empty() {
+                        "no globs".to_owned()
+                    } else {
+                        globs.join(", ")
+                    }
+                )),
+            ),
+            Ok((AntigravityTrigger::Manual, _)) => (
+                SourceGroup::PathFiltered,
+                SourceState::Nested(
+                    "manual rule: loads only when @-mentioned in the Antigravity IDE or App (documented); agy has no rule mentions".into(),
+                ),
+            ),
         };
-        row_by_path.insert(candidate.path.clone(), rows.len());
-        rows.push(AntigravityRow {
+        let row = AntigravityRow {
             source: antigravity_source(
                 &candidate.path,
                 &candidate.scope,
@@ -994,7 +1080,13 @@ pub(super) fn resolve_antigravity(directory: &Path, paths: &Paths) -> Audit {
                 directory,
             ),
             block,
-        });
+        };
+        if existing.is_some() {
+            rows[index] = row;
+        } else {
+            row_by_path.insert(candidate.path.clone(), index);
+            rows.push(row);
+        }
     }
 
     let held_back_reason = SourceState::Excluded(antigravity_held_back_reason());
@@ -1016,7 +1108,8 @@ pub(super) fn resolve_antigravity(directory: &Path, paths: &Paths) -> Audit {
         ));
     }
 
-    // Prompt order: user_global as listed, the plugin block by path, the rest by depth and path.
+    // Prompt order: user_global as listed, the plugin block by path bytes, the rest by depth
+    // and then path bytes.
     rows.sort_by_cached_key(|row| {
         let path = &row.source.path;
         let depth = if row.block == AntigravityBlock::Ordinary {
@@ -1025,9 +1118,9 @@ pub(super) fn resolve_antigravity(directory: &Path, paths: &Paths) -> Audit {
             0
         };
         let label = if row.block == AntigravityBlock::UserGlobal {
-            PathBuf::new()
+            Vec::new()
         } else {
-            path.clone()
+            antigravity_path_bytes(path).to_vec()
         };
         (row.block, depth, label)
     });
@@ -1042,6 +1135,8 @@ pub(super) fn resolve_antigravity(directory: &Path, paths: &Paths) -> Audit {
             )
         })
         .count();
+    consulted.sort();
+    consulted.dedup();
     Audit {
         runtime: ContextRuntime::Antigravity,
         directory: directory.to_owned(),
@@ -1052,6 +1147,7 @@ pub(super) fn resolve_antigravity(directory: &Path, paths: &Paths) -> Audit {
         warnings,
         hooks: None,
         compared_files: Vec::new(),
+        watched_files: consulted,
     }
 }
 
@@ -1479,6 +1575,18 @@ mod tests {
         }
         fs::create_dir_all(&launch).unwrap();
 
+        // A file a workspace manifest and a home manifest both name loads through the home
+        // route while the workspace route is held back.
+        write(&root.join("shared/single.md"), ALWAYS_ON);
+        write(
+            &root.join(".agents/rules.json"),
+            r#"{"entries": [{"path": "shared/single.md"}]}"#,
+        );
+        write(
+            &config.join("rules.json"),
+            &serde_json::json!({ "entries": [{ "path": root.join("shared/single.md") }] })
+                .to_string(),
+        );
         // Trusting the Git root does not trust its subfolder.
         trust(&home, &root);
         let audit = resolve_antigravity(&launch, &paths);
@@ -1498,6 +1606,7 @@ mod tests {
         };
         assert!(loads(&audit, &home_rule));
         assert!(loads(&audit, &config.join("rules/g.md")));
+        assert!(loads(&audit, &root.join("shared/single.md")));
         assert!(
             audit
                 .warnings
@@ -1520,6 +1629,129 @@ mod tests {
                 .warnings
                 .iter()
                 .any(|warning| warning.contains("holds back"))
+        );
+    }
+
+    /// Each case was checked against the prompt agy 1.5.25 sent for the same files.
+    #[test]
+    fn antigravity_reads_rule_frontmatter_as_yaml() {
+        let trigger = |header: &str| {
+            antigravity_rule_trigger(&format!("---\n{header}\n---\nbody\n")).map(|(trigger, _)| {
+                match trigger {
+                    AntigravityTrigger::AlwaysOn => "always_on".to_owned(),
+                    AntigravityTrigger::ModelDecision(description) => {
+                        format!("model_decision: {description}")
+                    }
+                    AntigravityTrigger::Glob(globs) => format!("glob: {}", globs.join(",")),
+                    AntigravityTrigger::Manual => "manual".to_owned(),
+                }
+            })
+        };
+        for header in [
+            "trigger: always_on # comment",
+            "trigger : always_on",
+            "  trigger: always_on",
+            "\"trigger\": always_on",
+        ] {
+            assert_eq!(trigger(header).as_deref(), Ok("always_on"), "{header}");
+        }
+        assert_eq!(
+            trigger("trigger: model_decision\ndescription: >\n  First line\n  Second line")
+                .as_deref(),
+            Ok("model_decision: First line Second line")
+        );
+        assert_eq!(
+            trigger("trigger: glob\nglobs: [\"*.py\", \"*.rs\"]").as_deref(),
+            Ok("glob: *.py,*.rs")
+        );
+        for header in [
+            "trigger: manual\ntrigger: always_on",
+            "trigger: alwaysOn",
+            "other: x",
+        ] {
+            assert!(trigger(header).is_err(), "{header}");
+        }
+        let (_, body) =
+            antigravity_rule_trigger("\r\n---\r\ntrigger: always_on\r\n---\r\nbody\r\n").unwrap();
+        assert_eq!(body, "body\r\n");
+    }
+
+    /// Each fixture mirrors one the d2 review captured from agy 1.5.25 (launch at the Git root).
+    #[test]
+    fn antigravity_matches_agy_for_shared_paths_byte_order_filters_and_empty_files() {
+        let temp = TempDir::new().unwrap();
+        let fixture = fs::canonicalize(temp.path()).unwrap();
+        let home = fixture.join("home");
+        let paths = Paths::for_home(&home);
+        let root = fixture.join("r");
+        git_init(&root);
+        trust(&home, &root);
+        // A manifest names a workspace plugin's rule: it stays in the plugin block.
+        write(&root.join("AGENTS.md"), "project\n");
+        plugin(&root.join(".agents/plugins/p"), "p", &["a.md"]);
+        // Byte order puts `a-x` before `a/` and `a-b/x.md` before `a/x.md`.
+        plugin(&root.join(".agents/plugins/a"), "a", &["a.md"]);
+        plugin(&root.join(".agents/plugins/a-x"), "a-x", &["a.md"]);
+        write(&root.join("a/x.md"), ALWAYS_ON);
+        write(&root.join("a-b/x.md"), ALWAYS_ON);
+        // Direct entries answer to filters and must be Markdown.
+        write(&root.join("shared/single.md"), ALWAYS_ON);
+        write(&root.join(".agents/rules/text.txt"), ALWAYS_ON);
+        write(
+            &root.join(".agents/rules.json"),
+            r#"{"entries": [{"path": ".agents/plugins/p/rules/a.md"}, {"path": "a"}, {"path": "a-b"},
+                {"path": ".agents/rules/text.txt"}, {"path": "shared/single.md", "exclude": ["single"]}]}"#,
+        );
+        for name in ["filtered", "kept", "also-filtered"] {
+            plugin(&root.join("store").join(name), name, &["r.md"]);
+        }
+        write(
+            &root.join(".agents/plugins.json"),
+            r#"{"entries": [{"path": "store/filtered", "exclude": ["filtered"]},
+                {"path": "store/kept", "include_only": ["kept"]},
+                {"path": "store/also-filtered", "include_only": ["other"]}]}"#,
+        );
+        // Files that send no bytes do not load; whitespace does.
+        write(&home.join(".gemini/GEMINI.md"), "");
+        write(&root.join("GEMINI.md"), "   \n\n");
+        write(
+            &root.join(".agents/rules/empty.md"),
+            "---\ntrigger: always_on\n---\n",
+        );
+
+        let audit = resolve_antigravity(&root, &paths);
+        let inline = |state: &SourceState| {
+            matches!(state, SourceState::Startup | SourceState::Truncated { .. })
+        };
+        assert_eq!(
+            labels(&audit, inline, &fixture),
+            [
+                "r/.agents/plugins/a-x/rules/a.md",
+                "r/.agents/plugins/a/rules/a.md",
+                "r/.agents/plugins/p/rules/a.md",
+                "r/store/kept/rules/r.md",
+                "r/AGENTS.md",
+                "r/GEMINI.md",
+                "r/a-b/x.md",
+                "r/a/x.md",
+            ]
+        );
+        for empty in [
+            home.join(".gemini/GEMINI.md"),
+            root.join(".agents/rules/empty.md"),
+        ] {
+            assert!(
+                audit
+                    .sources
+                    .iter()
+                    .any(|source| source.path == empty && source.state == SourceState::Empty)
+            );
+        }
+        // Registered plugins' manifests are watched even though no default plugins/ holds them.
+        assert!(
+            audit
+                .watched_files
+                .contains(&root.join("store/kept/plugin.json"))
         );
     }
 }
