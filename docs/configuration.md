@@ -76,15 +76,19 @@ Global requirements:
 - IDs use lowercase ASCII letters, digits, `-`, or `_`, and start with a letter.
 - Section paths are relative and their UTF-8 files are non-empty.
 - Target paths remain beneath home and end with `AGENTS.md` or `CLAUDE.md`, or are a `.mdc` Cursor
-  rule under `.cursor/rules/`, or a `.md` Grok rule directly in `~/.grok/rules/` or
-  `$GROK_HOME/rules/`. A Cursor rule renders with an `alwaysApply: true` header before its title; a
-  Grok rule renders plain Markdown.
+  rule under `.cursor/rules/`, a `.md` Grok rule directly in `~/.grok/rules/` or
+  `$GROK_HOME/rules/`, or a `.md` Antigravity rule directly in `~/.gemini/config/rules/`. A Cursor
+  rule renders with an `alwaysApply: true` header before its title, an Antigravity rule with a
+  `trigger: always_on` header; a Grok rule renders plain Markdown.
 - `~/.claude/AGENTS.md` is refused. Claude has no user-level `AGENTS.md`: it reads that file only
   as an ancestor project `.claude/AGENTS.md` for launches under home, beside `~/.claude/CLAUDE.md`,
   and Grok loads both. Use `~/.claude/CLAUDE.md`.
 - Grok's named files directly in `~/.grok` or `$GROK_HOME` (`AGENTS.md`, `CLAUDE.md`, `AGENT.md`,
   `CLAUDE.local.md` and their spellings) are refused. Grok loads them, but its documented user rule
   location is `rules/*.md`. Use `~/.grok/rules/mdmanager.md`.
+- Antigravity's named files `AGENTS.md` and `GEMINI.md` directly in `~/.gemini`,
+  `~/.gemini/config` or `~/.gemini/config/rules`, in any letter case, are refused; see
+  [Antigravity](antigravity.md#global-target). Use `~/.gemini/config/rules/mdmanager.md`.
 - Section IDs and expanded target paths are unique.
 - `[targets.*]` is the shared catalog. Each Profile names a non-empty subset of those Targets.
   Lists are non-empty and duplicate-free; unknown Target keys fail.

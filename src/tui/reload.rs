@@ -731,8 +731,9 @@ fn discovered_global_sources(
     let mut seen = HashSet::new();
     ContextRuntime::ALL
         .into_iter()
-        // Antigravity has no Global target yet, and resolving its plugins and rules on every
-        // refresh would slow every runtime switch; the overview lists no Antigravity files.
+        // Resolving Antigravity's plugins and rules on every refresh would slow every runtime
+        // switch, so the overview lists only a configured Antigravity Global target, no other
+        // Antigravity home files.
         .filter(|runtime| *runtime != ContextRuntime::Antigravity)
         .flat_map(|runtime| {
             // Cursor has no user instruction file; its always-applied home rules play that role.

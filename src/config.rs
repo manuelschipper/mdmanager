@@ -267,6 +267,15 @@ impl GlobalConfig {
                 "---\nalwaysApply: true\n---\n\n# {}\n",
                 target_config.title.trim()
             )
+        } else if is_antigravity_rule(
+            &expand_target_path(&target_config.path, &self.paths.home)?,
+            &self.paths,
+        ) {
+            // Antigravity silently drops a rule whose frontmatter sets no trigger.
+            format!(
+                "{ANTIGRAVITY_RULE_FRONTMATTER}\n# {}\n",
+                target_config.title.trim()
+            )
         } else {
             format!("# {}\n", target_config.title.trim())
         };
@@ -316,6 +325,66 @@ pub(crate) fn is_grok_rule(path: &Path, paths: &Paths) -> bool {
         })
 }
 
+/// An Antigravity rule Target: a `.md` file directly inside `~/.gemini/config/rules`. Antigravity
+/// (agy, the IDE and the App) loads an always-on rule there in every folder, and no other supported
+/// runtime reads it. No environment variable moves `~/.gemini`. `validate_manifest` refuses the
+/// standalone names `AGENTS.md` and `GEMINI.md` there (see `antigravity_named_file_refusal`).
+pub(crate) fn is_antigravity_rule(path: &Path, paths: &Paths) -> bool {
+    path.extension().is_some_and(|extension| extension == "md")
+        && path.parent() == Some(paths.home.join(".gemini/config/rules").as_path())
+}
+
+/// The frontmatter every Antigravity rule Target renders first. agy strips it from the prompt.
+const ANTIGRAVITY_RULE_FRONTMATTER: &str = "---\ntrigger: always_on\n---\n";
+
+/// The Antigravity rule size limit in bytes, counted after the frontmatter: agy cuts a larger rule
+/// on a line boundary and replaces the rest with a `<truncated N bytes>` marker.
+const ANTIGRAVITY_RULE_BYTE_LIMIT: usize = 24_000;
+
+/// Warns when a rendered Antigravity rule Target exceeds the Antigravity rule size limit.
+pub(crate) fn antigravity_rule_size_warning(
+    path: &Path,
+    paths: &Paths,
+    rendered: &str,
+) -> Option<String> {
+    let rule = rendered.strip_prefix(ANTIGRAVITY_RULE_FRONTMATTER)?;
+    (is_antigravity_rule(path, paths) && rule.len() > ANTIGRAVITY_RULE_BYTE_LIMIT).then(|| {
+        format!(
+            "Antigravity truncates rules over {ANTIGRAVITY_RULE_BYTE_LIMIT} bytes: {} has {} bytes after its frontmatter, {} over; agy drops the rest",
+            path.display(),
+            rule.len(),
+            rule.len() - ANTIGRAVITY_RULE_BYTE_LIMIT
+        )
+    })
+}
+
+/// Why Antigravity's named files are refused as Global targets: `AGENTS.md` and `GEMINI.md` in
+/// `~/.gemini`, `~/.gemini/config` and `~/.gemini/config/rules`. Spellings below HOME compare
+/// ASCII-case-insensitively, because a case-insensitive disk (default APFS) resolves another
+/// spelling such as `~/.GEMINI/AGENTS.md` to the same file.
+fn antigravity_named_file_refusal(path: &Path, paths: &Paths) -> Option<&'static str> {
+    let relative = path
+        .strip_prefix(&paths.home)
+        .ok()?
+        .to_str()?
+        .to_ascii_lowercase();
+    match relative.as_str() {
+        ".gemini/gemini.md" => Some(
+            "Gemini CLI also reads it as its own global file and its memory feature writes to it",
+        ),
+        // Antigravity's user_global files.
+        ".gemini/agents.md" | ".gemini/config/agents.md" | ".gemini/config/gemini.md" => Some(
+            "Antigravity loads it as a user_global file, demotes it first when rules exceed its budget, and never deduplicates it against rules",
+        ),
+        // agy loads these standalone names without a trigger, but the IDE and App documentation
+        // require a trigger for every file in rules, and a header would reach agy's prompt as text.
+        ".gemini/config/rules/agents.md" | ".gemini/config/rules/gemini.md" => Some(
+            "agy loads it as a standalone file without a trigger, while Antigravity's IDE and App documentation require a trigger for every file in rules",
+        ),
+        _ => None,
+    }
+}
+
 /// A Grok named instruction file (`AGENTS.md`, `AGENT.md`, `CLAUDE.local.md`, ...) directly inside
 /// `~/.grok` or `$GROK_HOME`. Grok loads these but does not document them as a user rule location.
 fn is_grok_home_named_file(path: &Path, paths: &Paths) -> bool {
@@ -362,14 +431,23 @@ fn validate_manifest(manifest: &Manifest, paths: &Paths) -> Result<(), String> {
                 target.path
             ));
         }
+        // Checked before the filename family so every Antigravity named file, GEMINI.md included,
+        // gets the Antigravity path to use.
+        if let Some(reason) = antigravity_named_file_refusal(&output, paths) {
+            return Err(format!(
+                "target {id} path {} is not an Antigravity Global target: {reason}; use ~/.gemini/config/rules/mdmanager.md",
+                target.path
+            ));
+        }
         if !matches!(
             output.file_name().and_then(|name| name.to_str()),
             Some("AGENTS.md" | "CLAUDE.md")
         ) && !is_cursor_rule(&output)
             && !is_grok_rule(&output, paths)
+            && !is_antigravity_rule(&output, paths)
         {
             return Err(format!(
-                "target {id} path must end with AGENTS.md or CLAUDE.md, or be a .mdc file under .cursor/rules or a .md file directly in ~/.grok/rules"
+                "target {id} path must end with AGENTS.md or CLAUDE.md, or be a .mdc file under .cursor/rules, a .md file directly in ~/.grok/rules, or a .md file directly in ~/.gemini/config/rules"
             ));
         }
         if output == paths.home.join(".claude/AGENTS.md") {
@@ -957,6 +1035,9 @@ path = "sections/local.md"
             "~/.cursor/shared.mdc",
             "~/.grok/rules/nested/shared.md",
             "~/.grok/shared.md",
+            "~/.gemini/config/rules/nested/shared.md",
+            "~/.gemini/config/rules/shared.mdc",
+            "~/.gemini/rules/shared.md",
         ] {
             let source = VALID.replace("~/.claude/CLAUDE.md", path);
             let (_temp, global) = global(&source, &[("sections/common.md", "text")]);
@@ -987,6 +1068,47 @@ path = "sections/local.md"
                 "{path}"
             );
         }
+        // Antigravity's named files are refused in every spelling a case-insensitive disk resolves
+        // to them, including the standalone names in rules, which would otherwise pass as AGENTS.md.
+        for path in [
+            "~/.gemini/AGENTS.md",
+            "~/.gemini/GEMINI.md",
+            "~/.gemini/config/AGENTS.md",
+            "~/.gemini/config/GEMINI.md",
+            "~/.gemini/config/rules/AGENTS.md",
+            "~/.gemini/config/rules/GEMINI.md",
+            "~/.GEMINI/AGENTS.md",
+            "~/.gemini/CONFIG/AGENTS.md",
+            "~/.gemini/config/rules/agents.md",
+        ] {
+            let source = VALID.replace("~/.claude/CLAUDE.md", path);
+            let (_temp, global) = global(&source, &[("sections/common.md", "text")]);
+            assert!(
+                global
+                    .unwrap_err()
+                    .contains("use ~/.gemini/config/rules/mdmanager.md"),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_rule_target_renders_an_always_on_trigger() {
+        let source = VALID.replace("~/.claude/CLAUDE.md", "~/.gemini/config/rules/mdmanager.md");
+        let (_temp, global) = global(&source, &[("sections/common.md", "Text\n")]);
+        let global = global.unwrap();
+        assert_eq!(
+            global.render("default", "claude").unwrap(),
+            "---\ntrigger: always_on\n---\n\n# Global Claude\n\nText\n"
+        );
+        // agy cuts a rule past 24,000 bytes after its frontmatter; only Antigravity rules warn.
+        let rule = global.target_path("claude").unwrap();
+        let at_limit = format!("{ANTIGRAVITY_RULE_FRONTMATTER}{}", "x".repeat(24_000));
+        let over_limit = format!("{ANTIGRAVITY_RULE_FRONTMATTER}{}", "x".repeat(24_001));
+        assert!(antigravity_rule_size_warning(&rule, &global.paths, &at_limit).is_none());
+        assert!(antigravity_rule_size_warning(&rule, &global.paths, &over_limit).is_some());
+        let claude = global.paths.home.join(".claude/CLAUDE.md");
+        assert!(antigravity_rule_size_warning(&claude, &global.paths, &over_limit).is_none());
     }
 
     #[test]

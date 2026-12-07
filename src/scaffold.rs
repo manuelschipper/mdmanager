@@ -49,9 +49,17 @@ pub(crate) fn manifest(paths: &Paths, targets: &[String]) -> Result<String, Stri
                 "mdmanager.md",
                 "Global Grok",
             ),
+            // Antigravity (agy, the IDE and the App) loads every always-on rule in
+            // `~/.gemini/config/rules` in every folder; no environment variable moves `~/.gemini`.
+            "antigravity" => (
+                paths.home.join(".gemini/config/rules"),
+                "HOME",
+                "mdmanager.md",
+                "Global Antigravity",
+            ),
             _ => {
                 return Err(format!(
-                    "unknown Global target {id}; expected claude, codex, cursor, grok, or pi"
+                    "unknown Global target {id}; expected antigravity, claude, codex, cursor, grok, or pi"
                 ));
             }
         };

@@ -11,8 +11,8 @@ those instructions without taking ownership of it.
 - [Codex](codex.md) — `AGENTS.md` discovery and overrides.
 - [Cursor](cursor.md) — editor `AGENTS.md`, `CLAUDE.md`, and `.cursor/rules/*.mdc` discovery.
 - [Grok](grok.md) — Grok Build instruction files, folder trust, and compatibility cells.
+- [Antigravity](antigravity.md) — `agy`, IDE and App Global rule, rules, plugins, and folder trust.
 - [Pi](pi.md) — instruction-file selection.
-- [Antigravity](antigravity.md) — `agy`, IDE and App rules, plugins, triggers, and folder trust.
 - [Concepts](concepts.md) — scopes, rendering, and status.
 - [Configuration](configuration.md) — Global, Project, and Local manifests plus UI preferences.
 - [TUI](tui.md) — inspection screens, runtime and theme pickers, and keyboard controls.

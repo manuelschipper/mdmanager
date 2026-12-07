@@ -1,14 +1,66 @@
-# Antigravity context
+# Antigravity
 
-`mdmanager context --runtime antigravity` reports the instruction Markdown that an Antigravity
-session loads. The model follows the prompt that the Antigravity CLI `agy` 1.5.25 sent in offline
-captures. Context reads the files itself and never runs `agy`. The Antigravity IDE and the
-Antigravity 2.0 App are documented to read the same files, but their behavior was not observed;
-statements about them below are marked as documented. A later release can change any of this.
+Antigravity covers the `agy` CLI, the Antigravity IDE and the Antigravity 2.0 App. They share one
+instruction chain under `~/.gemini/config`. The behavior below was observed in `agy` 1.5.25 through
+its captured prompts; IDE and App behavior is documented by Google, not observed, and marked as
+documented. A later release can change any of this.
+
+`mdmanager context --runtime antigravity` reports the instruction Markdown an Antigravity session
+loads, in the order of its prompt. Context reads the files itself and never runs `agy`.
 
 ```sh
 mdmanager context --runtime antigravity
 ```
+
+## Managed files
+
+### Global target
+
+`mdmanager init antigravity` configures the Global target `antigravity`, the rule
+`~/.gemini/config/rules/mdmanager.md`. `agy` loads it in every folder, and the IDE and App document
+the same location. No other runtime mdmanager supports reads it, and Gemini CLI does not read
+`~/.gemini/config`. No environment variable moves `~/.gemini`; `agy`'s hidden `--gemini_dir` flag
+does, per session, and the target does not follow it.
+
+- **Frontmatter.** The target renders `trigger: always_on` frontmatter before its title, because
+  Antigravity silently drops a rule whose frontmatter sets no valid trigger. The frontmatter does
+  not reach the prompt. Any `.md` file directly in `~/.gemini/config/rules` other than `AGENTS.md`
+  and `GEMINI.md` can be a Global target and renders the same way. Files in subdirectories, `.mdc`
+  files and other extensions are not loaded and are refused.
+- **Size.** `agy` cuts a rule past 24,000 bytes after its frontmatter, on a line boundary, and
+  drops the rest. `mdmanager apply` and `mdmanager status` warn when the rendered target is larger.
+- **Budget.** Past a 20,000-token budget for all rules, Antigravity replaces whole rules with path
+  pointers, `~/.gemini` entries first. `apply` and `status` do not estimate this; Context does
+  (see [Limits and warnings](#limits-and-warnings)).
+- **Shared files.** A project rule or plugin rule that is a link to the same file loads once with
+  it. Identical text under another file name loads twice.
+
+These paths are refused as Global targets, with `~/.gemini/config/rules/mdmanager.md` as the path
+to use:
+
+- `~/.gemini/GEMINI.md` is also Gemini CLI's global file, and Gemini CLI's memory feature writes to
+  it.
+- `~/.gemini/AGENTS.md`, `~/.gemini/config/AGENTS.md` and `~/.gemini/config/GEMINI.md` load as
+  unlabeled `user_global` files. Antigravity demotes them first when rules exceed its budget, and
+  never treats them as the same file as a rule that links to them, so such a pair loads twice. The
+  IDE documentation also leaves out the two `config` files.
+- `~/.gemini/config/rules/AGENTS.md` and `~/.gemini/config/rules/GEMINI.md` load in `agy` as
+  standalone files without a trigger, but the IDE and App documentation require a trigger for every
+  file in `rules`, and a trigger header would reach `agy`'s prompt as text.
+
+These names are matched case-insensitively below home, because a case-insensitive disk resolves
+spellings such as `~/.GEMINI/AGENTS.md` to the same file.
+
+mdmanager never writes Antigravity's `rules.json`, `plugins.json`, `config.json`, plugins, hooks,
+settings or folder trust.
+
+### Project targets
+
+Antigravity needs no Project target of its own. It loads the root `AGENTS.md` of the existing
+`agents` target, and `GEMINI.md` beside it when both exist. It never reads `CLAUDE.md`, so a
+Project `CLAUDE.md` that imports `@AGENTS.md` adds nothing for Antigravity, and Antigravity would
+not expand a Claude-style `@AGENTS.md` anyway. It reads no Local file: neither `CLAUDE.local.md`,
+`AGENTS.override.md` nor `GEMINI.local.md`.
 
 ## What loads
 
@@ -137,8 +189,8 @@ sources as loading.
   plugin's manifest changes, registered plugins included. A new file in a folder that only a
   manifest names (an entry folder or a registered plugin's `rules/`), or in a
   `personal_customization_dir`, shows up once something else triggers a reload. The TUI overview
-  lists no Antigravity files under Global instructions.
+  lists a configured Antigravity Global target but no other Antigravity home files under Global
+  instructions.
 
-mdmanager reports Antigravity plugins, `rules.json`, `plugins.json`, `config.json`,
-`trustedWorkspaces` and settings, and never edits them. Ask your coding agent to change them, then
-confirm the result with `mdmanager context --runtime antigravity`.
+Context reports those files but, as with the Global target, mdmanager never edits them. Ask your
+coding agent to change them, then confirm the result with `mdmanager context --runtime antigravity`.
