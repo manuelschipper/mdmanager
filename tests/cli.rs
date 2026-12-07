@@ -317,6 +317,41 @@ fn cursor_global_rule_deploys_and_loads_at_startup() {
 }
 
 #[test]
+fn antigravity_global_rule_deploys_with_a_trigger_and_warns_past_the_size_limit() {
+    let temp = TempDir::new().unwrap();
+    let home = fs::canonicalize(temp.path()).unwrap();
+    assert!(mdmanager(&home, &["init", "antigravity"]).status.success());
+    let common = home.join(".mdmanager/sections/common.md");
+    fs::write(&common, "### Common\n\nShared rule.\n").unwrap();
+    assert!(
+        mdmanager(&home, &["apply", "default", "--yes"])
+            .status
+            .success()
+    );
+    // Antigravity drops a rule whose frontmatter sets no trigger.
+    let rule = home.join(".gemini/config/rules/mdmanager.md");
+    assert_eq!(
+        fs::read_to_string(&rule).unwrap(),
+        "---\ntrigger: always_on\n---\n\n# Global Antigravity\n\n### Common\n\nShared rule.\n"
+    );
+
+    // agy truncates a rule file past 24,000 bytes, so apply and status warn about the target.
+    let names_rule = |stdout: &[u8]| {
+        String::from_utf8_lossy(stdout)
+            .lines()
+            .any(|line| line.starts_with("Warning:") && line.contains(rule.to_str().unwrap()))
+    };
+    assert!(!names_rule(&mdmanager(&home, &["status"]).stdout));
+    fs::write(&common, format!("### Common\n\n{}\n", "x".repeat(24_000))).unwrap();
+    let apply = mdmanager(&home, &["apply", "default", "--yes"]);
+    assert!(apply.status.success());
+    assert!(names_rule(&apply.stdout));
+    let status = mdmanager(&home, &["status"]);
+    assert!(status.status.success());
+    assert!(names_rule(&status.stdout));
+}
+
+#[test]
 fn grok_global_rule_deploys_and_names_the_claude_compat_fix() {
     let temp = TempDir::new().unwrap();
     let home = fs::canonicalize(temp.path()).unwrap();
@@ -598,6 +633,7 @@ fn bundled_docs_work_without_configuration() {
         ("configuration", include_str!("../docs/configuration.md")),
         ("cli", include_str!("../docs/cli.md")),
         ("cursor", include_str!("../docs/cursor.md")),
+        ("antigravity", include_str!("../docs/antigravity.md")),
         ("migrate", include_str!("../docs/migrate.md")),
         ("start", include_str!("../docs/start.md")),
         ("tui", include_str!("../docs/tui.md")),

@@ -48,6 +48,11 @@ const TOPICS: &[Topic] = &[
         "../docs/grok.md"
     ),
     topic!(
+        "antigravity",
+        "Understand the Antigravity Global rule and Project files.",
+        "../docs/antigravity.md"
+    ),
+    topic!(
         "pi",
         "Understand Pi instruction-file selection.",
         "../docs/pi.md"

@@ -61,10 +61,10 @@ commands, output styles, tools, and conversations are otherwise outside its scop
 - **Project Instructions** are shared repository configuration. Their source manifest and Sections
   live under committed `.mdmanager/`; their generated root `AGENTS.md` and `CLAUDE.md` are also
   intended to be committed. Existing root files remain external until explicitly adopted.
-  `AGENTS.md` is the default: Codex, Pi, Cursor and Grok read it, and Claude reads it when no
-  `CLAUDE.md` is on the launch path. Add a Project `CLAUDE.md` only when the user asks for one or the
-  repository already has one; beside `AGENTS.md` it renders as an `@AGENTS.md` import plus only the
-  Claude-only Sections.
+  `AGENTS.md` is the default: Codex, Pi, Cursor, Grok and Antigravity read it, and Claude reads it
+  when no `CLAUDE.md` is on the launch path. Add a Project `CLAUDE.md` only when the user asks for
+  one or the repository already has one; beside `AGENTS.md` it renders as an `@AGENTS.md` import
+  plus only the Claude-only Sections.
 - **Local Instructions** are private to one repository checkout and machine. Their compositions live
   under `~/.mdmanager/projects/`; `AGENTS.override.md` and `CLAUDE.local.md` stay ignored and
   untracked. On first Apply, mdmanager uses the repository's common `.git/info/exclude` only when no
@@ -79,12 +79,14 @@ commands, output styles, tools, and conversations are otherwise outside its scop
   Profiles compose Personal Sections into the catalog Targets they name. Cursor's Global target is
   the rule `~/.cursor/rules/mdmanager.mdc`; see [Cursor](cursor.md#managed-files). Grok's is the
   rule `~/.grok/rules/mdmanager.md`; see [Grok](grok.md#managed-files) for keeping Grok from also
-  loading `~/.claude/CLAUDE.md`. Claude's is `~/.claude/CLAUDE.md`; Claude has no user-level
-  `AGENTS.md`.
+  loading `~/.claude/CLAUDE.md`. Antigravity's is the always-on rule
+  `~/.gemini/config/rules/mdmanager.md`; see [Antigravity](antigravity.md#global-target).
+  Claude's is `~/.claude/CLAUDE.md`; Claude has no user-level `AGENTS.md`.
 
 Project and Local Instructions require a Git worktree. Global and Local compositions resolve
 Personal Sections through `~/.mdmanager/mdmanager.toml`; **mdmanager init [GLOBAL_TARGET...]**
-creates the library and exactly the requested Claude, Codex, Cursor, Grok, or Pi targets without deploying them.
+creates the library and exactly the requested Antigravity, Claude, Codex, Cursor, Grok, or Pi
+targets without deploying them.
 With no targets it creates only the library.
 
 ## Symlink aliases

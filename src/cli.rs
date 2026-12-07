@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-use crate::config::{GlobalConfig, Paths, target_display_name};
+use crate::config::{GlobalConfig, Paths, antigravity_rule_size_warning, target_display_name};
 use crate::context::{Audit, ContextRuntime, SourceGroup, SourceState};
 use crate::deploy::{self, GlobalTargetStatus};
 use crate::git_worktree::Topology;
@@ -33,10 +33,10 @@ enum Command {
     },
     /// Create the Personal Section library and selected Global targets without deploying.
     #[command(
-        long_about = "Create the Personal Section library and selected Global targets without deploying.\n\nAvailable Global targets: claude, codex, cursor, grok, pi. Pass none to create only the Personal Section library. cursor writes the always-applied rule ~/.cursor/rules/mdmanager.mdc, which the Cursor editor loads for projects below HOME. grok writes the user rule ~/.grok/rules/mdmanager.md, which Grok loads in every folder."
+        long_about = "Create the Personal Section library and selected Global targets without deploying.\n\nAvailable Global targets: antigravity, claude, codex, cursor, grok, pi. Pass none to create only the Personal Section library. antigravity writes the always-on rule ~/.gemini/config/rules/mdmanager.md, which agy loads in every folder; the Antigravity IDE and App document the same location. cursor writes the always-applied rule ~/.cursor/rules/mdmanager.mdc, which the Cursor editor loads for projects below HOME. grok writes the user rule ~/.grok/rules/mdmanager.md, which Grok loads in every folder."
     )]
     Init {
-        /// Global targets to configure: claude, codex, cursor, grok, pi.
+        /// Global targets to configure: antigravity, claude, codex, cursor, grok, pi.
         #[arg(value_name = "GLOBAL_TARGET")]
         targets: Vec<String>,
     },
@@ -905,6 +905,13 @@ fn status(global: &GlobalConfig) -> Result<ExitCode, String> {
             view.path.display()
         );
     }
+    for view in &views {
+        if let Some(warning) =
+            antigravity_rule_size_warning(&view.path, &global.paths, &view.expected)
+        {
+            println!("Warning: {warning}");
+        }
+    }
     // Like Context, duplicate warnings describe a launch in the current directory.
     if let Ok(directory) = std::env::current_dir() {
         for warning in crate::context::status_duplicate_warnings(&directory, &global.paths, global)
@@ -1079,6 +1086,11 @@ fn apply(
         );
         if view.status != GlobalTargetStatus::Current {
             println!("{}", view.diff);
+        }
+        if let Some(warning) =
+            antigravity_rule_size_warning(&view.path, &global.paths, &view.expected)
+        {
+            println!("Warning: {warning}");
         }
     }
 
