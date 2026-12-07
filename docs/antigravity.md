@@ -33,9 +33,9 @@ contributes:
 - in each of `.agent`, `.agents`, `_agent` and `_agents`: `AGENTS.md`, `GEMINI.md`, the `*.md`
   files directly in `rules/`, the files a `rules.json` lists, and plugins.
 
-A repository-root `.gemini/config.json` with `personal_customization_dir` adds one more folder
-read the same way; `{user}` stands for `$USER`. Home rules come from `~/.gemini/config/rules/*.md`
-and `~/.gemini/config/rules.json`.
+A repository-root `.gemini/config.json` with `personal_customization_dir` adds one more folder read
+the same way, plugins included; `{user}` stands for `$USER`. Home rules come from
+`~/.gemini/config/rules/*.md` and `~/.gemini/config/rules.json`.
 
 Antigravity reads no other runtime's files: not `CLAUDE.md`, `CLAUDE.local.md`,
 `AGENTS.override.md`, `~/.claude`, `~/.codex` or `.cursor/rules`. `.gitignore` removes nothing.
@@ -70,7 +70,9 @@ A manifest has `entries` and `inherits`, each a list of `{path, include_only, ex
   name a nested item (`deep/z`). Globs and regular expressions match nothing.
 - `inherits` merges another manifest's entries and then applies its own filters.
 - A project manifest resolves a relative path against the folder that holds the dot directory,
-  then the Git root. Entries that leave the repository are skipped with a warning.
+  then the Git root; one in the personal folder resolves against the Git root only. `.` and `..`
+  are removed before the path is used, so `shared/../other/b.md` loads as `other/b.md`. Entries
+  that leave the repository are skipped with a warning.
 - The home manifests resolve against `~/.gemini/config` and may point anywhere. A path starting
   with `~` resolves to nothing.
 
@@ -99,9 +101,10 @@ The first path found names the file, and Context lists the later paths as "same 
 order is project `rules/` and `rules.json` files from the Git root down, then home rules, then
 `GEMINI.md` before `AGENTS.md` from the launch directory up, then plugin rules. Antigravity keeps
 the first path even when its trigger drops the file, so a trigger-less rule linked to `AGENTS.md`
-removes both. A file a plugin also reaches appears in the plugin block. A `user_global` file that
-is also reached as a rule loads twice. Two different files with the same text both load; hard links
-count as two files.
+removes both. A file a plugin also reaches appears in the plugin block. A plugin folder reached
+twice works the same way: a route held back by folder trust or leaving the Git root leaves the
+folder, and its name, to a later route. A `user_global` file that is also reached as a rule loads
+twice. Two different files with the same text both load; hard links count as two files.
 
 ## Folder trust
 
@@ -119,8 +122,9 @@ sources as loading.
 - **Rules budget.** Past about 20,000 tokens, Antigravity lists the largest files as path pointers
   instead of inlining them, `~/.gemini` files first. Context warns when its estimate (4 bytes per
   token) exceeds the budget. It does not predict which files Antigravity demotes.
-- **Leaving the Git root.** Project and workspace-plugin rule files, rule folders and manifest
-  entries that resolve outside the Git root are skipped. Context excludes them and warns.
+- **Leaving the Git root.** Project rule files, workspace plugins and their rule files, rule
+  folders and manifest entries that resolve outside the Git root are skipped. A skipped workspace
+  plugin does not shadow a home plugin of the same name. Context excludes them and warns.
   Standalone `AGENTS.md`/`GEMINI.md` and home files may link anywhere.
 - **Per-session flags.** `--add-dir`, `--project` and the hidden `--gemini_dir` change what a
   session loads. Context cannot see them. Multi-folder IDE and App workspaces add folders the same

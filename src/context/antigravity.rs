@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -229,19 +229,20 @@ struct ManifestScope<'a> {
 }
 
 impl ManifestScope<'_> {
-    /// The path an entry names: absolute as written, relative against the first base where it
-    /// exists. A `~/` path resolves to nothing, as in agy 1.5.25.
+    /// The path an entry names, with `.` and `..` removed lexically: absolute as written,
+    /// relative against the first base where it exists. A `~/` path resolves to nothing, as in
+    /// agy 1.5.25.
     fn resolve(&self, raw: &str) -> Option<PathBuf> {
         if raw.is_empty() || raw.starts_with('~') {
             return None;
         }
         let raw = Path::new(raw);
         if raw.is_absolute() {
-            return Some(raw.to_owned());
+            return Some(antigravity_clean_path(raw));
         }
         self.bases
             .iter()
-            .map(|base| base.join(raw))
+            .map(|base| antigravity_clean_path(&base.join(raw)))
             .find(|path| path.exists())
     }
 
@@ -249,6 +250,22 @@ impl ManifestScope<'_> {
         self.confine
             .is_some_and(|root| fs::canonicalize(path).is_ok_and(|path| !path.starts_with(root)))
     }
+}
+
+/// `path` with `.` dropped and each `..` removing the component before it, without following
+/// symlinks: the label and depth agy gives a manifest entry such as `shared/../other/b.md`.
+fn antigravity_clean_path(path: &Path) -> PathBuf {
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other),
+        }
+    }
+    clean
 }
 
 /// The items one entry names, each with the name filters match: a file entry is that file; a
@@ -412,6 +429,23 @@ struct AntigravityLaunch<'a> {
     trusted: bool,
 }
 
+impl AntigravityLaunch<'_> {
+    /// Each folder whose dot directories hold workspace rules and plugins, with the folders its
+    /// manifests resolve relative paths against: walk levels try their own folder, then the Git
+    /// root; the personal folder comes last and resolves against the Git root only.
+    fn workspace_folders(&self) -> Vec<(&Path, Vec<PathBuf>)> {
+        self.levels
+            .iter()
+            .map(|level| (level.as_path(), vec![level.clone(), self.root.clone()]))
+            .chain(
+                self.personal
+                    .as_deref()
+                    .map(|personal| (personal, vec![self.root.clone()])),
+            )
+            .collect()
+    }
+}
+
 /// One plugin folder Antigravity found, and why its rules do not load, if they do not.
 struct AntigravityPlugin {
     directory: PathBuf,
@@ -421,16 +455,14 @@ struct AntigravityPlugin {
     excluded: Option<String>,
 }
 
-/// Every plugin folder in discovery order, once per resolved folder, with enablement, folder
-/// trust and name shadowing applied: per name, the first enabled workspace plugin in path byte
-/// order wins, else the first home plugin.
+/// Every plugin folder in discovery order, once per resolved folder among the routes agy may use,
+/// with enablement, folder trust and name shadowing applied: per name, the first enabled workspace
+/// plugin in path byte order wins, else the first home plugin.
 fn antigravity_plugins(
     launch: &AntigravityLaunch<'_>,
     reads: &mut AntigravityReads,
 ) -> Vec<AntigravityPlugin> {
     let AntigravityLaunch {
-        levels,
-        root,
         canonical_root,
         trusted,
         paths,
@@ -439,16 +471,16 @@ fn antigravity_plugins(
     let display = |path: &Path| display_path(path, paths, launch.directory);
     let config = antigravity_home(paths).join("config");
     let mut found = Vec::new();
-    for level in levels {
+    for (folder, bases) in launch.workspace_folders() {
         for dot in ANTIGRAVITY_DOT_DIRECTORIES {
-            let dot = level.join(dot);
+            let dot = folder.join(dot);
             found.extend(
                 antigravity_child_directories(&dot.join("plugins"))
                     .into_iter()
                     .map(|path| (path, true)),
             );
             let scope = ManifestScope {
-                bases: vec![level.clone(), root.clone()],
+                bases: bases.clone(),
                 confine: Some(canonical_root),
             };
             found.extend(
@@ -492,7 +524,24 @@ fn antigravity_plugins(
         if seen.contains(&canonical) {
             continue;
         }
-        seen.push(canonical);
+        // A route agy may not use claims neither the folder nor its name, leaving both to a later
+        // route: a workspace route held back by folder trust, or one that leaves the Git root.
+        let route_excluded = if workspace && !trusted {
+            Some(antigravity_held_back_reason())
+        } else if workspace && !canonical.starts_with(canonical_root) {
+            reads.warnings.push(format!(
+                "Antigravity skips plugin {}: it resolves outside the Git root {}",
+                display(&directory),
+                canonical_root.display()
+            ));
+            Some(format!(
+                "resolves outside the Git root {}; Antigravity skips workspace plugins that leave it",
+                canonical_root.display()
+            ))
+        } else {
+            seen.push(canonical);
+            None
+        };
         reads.consulted.extend(
             ANTIGRAVITY_PLUGIN_MANIFESTS
                 .iter()
@@ -535,8 +584,7 @@ fn antigravity_plugins(
                 (name, excluded)
             }
         };
-        let excluded =
-            excluded.or_else(|| (workspace && !trusted).then(antigravity_held_back_reason));
+        let excluded = excluded.or(route_excluded);
         plugins.push(AntigravityPlugin {
             directory,
             name,
@@ -709,7 +757,6 @@ fn antigravity_rule_candidates(
 ) -> Vec<AntigravityCandidate> {
     let AntigravityLaunch {
         levels,
-        root,
         canonical_root,
         paths,
         directory,
@@ -726,20 +773,19 @@ fn antigravity_rule_candidates(
         plugin: false,
         excluded: None,
     };
-    let walk = levels.iter().map(PathBuf::as_path).chain(personal);
     let mut candidates = Vec::new();
-    for level in walk {
+    for (folder, bases) in launch.workspace_folders() {
         for dot in ANTIGRAVITY_DOT_DIRECTORIES {
-            for path in antigravity_rule_files(&level.join(dot).join("rules")) {
+            for path in antigravity_rule_files(&folder.join(dot).join("rules")) {
                 candidates.push(project(path, "project rule", true));
             }
         }
         let scope = ManifestScope {
-            bases: vec![level.to_path_buf(), root.clone()],
+            bases,
             confine: Some(canonical_root),
         };
         for dot in ANTIGRAVITY_DOT_DIRECTORIES {
-            let manifest = level.join(dot).join("rules.json");
+            let manifest = folder.join(dot).join("rules.json");
             for path in antigravity_manifest_items(&manifest, &scope, ManifestItems::Rules, reads) {
                 candidates.push(project(path, "project rule", true));
             }
@@ -1587,6 +1633,16 @@ mod tests {
             &serde_json::json!({ "entries": [{ "path": root.join("shared/single.md") }] })
                 .to_string(),
         );
+        // So does a plugin folder that a workspace and a home plugins.json both register.
+        plugin(&root.join("shared/p"), "p", &["p.md"]);
+        write(
+            &root.join(".agents/plugins.json"),
+            r#"{"entries": [{"path": "shared/p"}]}"#,
+        );
+        write(
+            &config.join("plugins.json"),
+            &serde_json::json!({ "entries": [{ "path": root.join("shared/p") }] }).to_string(),
+        );
         // Trusting the Git root does not trust its subfolder.
         trust(&home, &root);
         let audit = resolve_antigravity(&launch, &paths);
@@ -1607,6 +1663,7 @@ mod tests {
         assert!(loads(&audit, &home_rule));
         assert!(loads(&audit, &config.join("rules/g.md")));
         assert!(loads(&audit, &root.join("shared/single.md")));
+        assert!(loads(&audit, &root.join("shared/p/rules/p.md")));
         assert!(
             audit
                 .warnings
@@ -1678,7 +1735,7 @@ mod tests {
 
     /// Each fixture mirrors one the d2 review captured from agy 1.5.25 (launch at the Git root).
     #[test]
-    fn antigravity_matches_agy_for_shared_paths_byte_order_filters_and_empty_files() {
+    fn antigravity_matches_agy_for_shared_paths_byte_order_filters_and_personal_folder() {
         let temp = TempDir::new().unwrap();
         let fixture = fs::canonicalize(temp.path()).unwrap();
         let home = fixture.join("home");
@@ -1694,13 +1751,40 @@ mod tests {
         plugin(&root.join(".agents/plugins/a-x"), "a-x", &["a.md"]);
         write(&root.join("a/x.md"), ALWAYS_ON);
         write(&root.join("a-b/x.md"), ALWAYS_ON);
-        // Direct entries answer to filters and must be Markdown.
+        // Direct entries answer to filters and must be Markdown; `.` and `..` leave the label.
         write(&root.join("shared/single.md"), ALWAYS_ON);
         write(&root.join(".agents/rules/text.txt"), ALWAYS_ON);
+        write(&root.join("another/b.md"), ALWAYS_ON);
+        write(&root.join("shared/c.md"), ALWAYS_ON);
         write(
             &root.join(".agents/rules.json"),
             r#"{"entries": [{"path": ".agents/plugins/p/rules/a.md"}, {"path": "a"}, {"path": "a-b"},
-                {"path": ".agents/rules/text.txt"}, {"path": "shared/single.md", "exclude": ["single"]}]}"#,
+                {"path": ".agents/rules/text.txt"}, {"path": "shared/single.md", "exclude": ["single"]},
+                {"path": "shared/../another/b.md"}, {"path": "shared/./c.md"}]}"#,
+        );
+        // A workspace plugin linked outside the Git root does not take its name from a home
+        // plugin.
+        plugin(&fixture.join("outside/twin"), "twin", &["outside.md"]);
+        link(
+            &root.join(".agents/plugins/twin"),
+            &fixture.join("outside/twin"),
+        );
+        plugin(
+            &home.join(".gemini/config/plugins/twin"),
+            "twin",
+            &["home.md"],
+        );
+        // The personal folder adds its plugins; its manifests resolve against the Git root only.
+        write(
+            &root.join(".gemini/config.json"),
+            r#"{"personal_customization_dir": "people/me"}"#,
+        );
+        plugin(&root.join("people/me/.agents/plugins/pd"), "pd", &["a.md"]);
+        write(&root.join("people/me/mine.md"), ALWAYS_ON);
+        write(&root.join("from-root.md"), ALWAYS_ON);
+        write(
+            &root.join("people/me/.agents/rules.json"),
+            r#"{"entries": [{"path": "mine.md"}, {"path": "from-root.md"}]}"#,
         );
         for name in ["filtered", "kept", "also-filtered"] {
             plugin(&root.join("store").join(name), name, &["r.md"]);
@@ -1726,14 +1810,19 @@ mod tests {
         assert_eq!(
             labels(&audit, inline, &fixture),
             [
+                "home/.gemini/config/plugins/twin/rules/home.md",
                 "r/.agents/plugins/a-x/rules/a.md",
                 "r/.agents/plugins/a/rules/a.md",
                 "r/.agents/plugins/p/rules/a.md",
+                "r/people/me/.agents/plugins/pd/rules/a.md",
                 "r/store/kept/rules/r.md",
                 "r/AGENTS.md",
                 "r/GEMINI.md",
+                "r/from-root.md",
                 "r/a-b/x.md",
                 "r/a/x.md",
+                "r/another/b.md",
+                "r/shared/c.md",
             ]
         );
         for empty in [
