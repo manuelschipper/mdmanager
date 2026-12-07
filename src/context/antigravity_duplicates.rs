@@ -1,17 +1,22 @@
 //! Antigravity's startup text for the duplicate-instruction check (`duplicate_instructions.rs`):
 //! every file `resolve_antigravity` lists as loading at startup, with its `@[label](path)`
-//! includes expanded one level the way agy 1.5.25 does, and each include compared as its own copy
-//! named after its includer and its owner, such as Claude's user instructions. Plugin rules name
-//! their plugin and where its text came from: the `source` that `agy plugin import` recorded in
-//! `~/.gemini/config/import_manifest.json`, or the `migrate-agent-settings` copy a rule such as
-//! `rules/claude.md` usually is.
+//! includes expanded one level and the result cut at 24,000 bytes, as agy 1.5.25 sends it. Each
+//! include is kept as a part of its file, named after the line that includes it and the included
+//! file's owner, such as Claude's user instructions. `model_decision` rules contribute the
+//! description the prompt lists, not their body.
 //!
-//! Antigravity loads each listed row and each include separately: the resolver already merged the
-//! paths agy reads once (two paths to one file within a dedupe set), so the rest load once per
-//! row, including hard links and a `user_global` file that a rule links to.
+//! Plugin rules name their plugin and, for a plugin in `~/.gemini/config/plugins/`, where its text
+//! came from: the `source` that `agy plugin import` recorded in
+//! `~/.gemini/config/import_manifest.json` for that folder, or the `migrate-agent-settings` copy a
+//! rule such as `rules/claude.md` usually is. Only such a plugin gets `agy plugin disable` as a
+//! fix: the command takes the folder name and finds no other plugin.
 //!
-//! Unsupported: `model_decision` descriptions, which reach the prompt but are not compared, and
-//! glob, manual and invalid-trigger rules and plugin root Markdown, which never load at startup.
+//! Antigravity loads each listed row separately: the resolver already merged the paths agy reads
+//! once (two paths to one file within a dedupe set), so the rest load once per row, including hard
+//! links and a `user_global` file that a rule links to.
+//!
+//! Unsupported: glob, manual and invalid-trigger rules and plugin root Markdown, which never load
+//! at startup; and the origin of a plugin rule that only the plugin's `rules.json` lists.
 
 use std::collections::HashMap;
 use std::fs;
@@ -20,20 +25,22 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::antigravity::{
-    antigravity_clean_path, antigravity_home, antigravity_rule_trigger,
-    is_antigravity_instruction_file,
+    AntigravityTrigger, antigravity_clean_path, antigravity_home, antigravity_inline_bytes,
+    antigravity_plugin_manifest, antigravity_rule_trigger, is_antigravity_instruction_file,
 };
-use super::duplicate_instructions::{FileIdentity, LoadedInstructions, rule_without_frontmatter};
+use super::duplicate_instructions::{
+    FileIdentity, IncludedText, LoadedInstructions, rule_without_frontmatter,
+};
 use super::grok::grok_home;
 use super::{
-    Audit, SourceState, claude_config_dir, claude_filename_matches, codex_home, display_path,
-    pi_agent_dir,
+    Audit, ContextSource, SourceState, claude_config_dir, claude_filename_matches, codex_home,
+    display_path, pi_agent_dir,
 };
 use crate::config::{GlobalConfig, Paths};
 
-/// Each startup file of an Antigravity audit with the text it sends, followed by the files its
-/// includes inline. A file's own text leaves out the include directives agy replaces; a missing
-/// include target stays literal, as in agy, and compares as empty but is still watched.
+/// Each startup file of an Antigravity audit with the text it sends after include expansion and
+/// the 24,000-byte cut, then each `model_decision` rule's description. A missing include target
+/// stays literal, as in agy, and is kept as an empty part so that it is watched.
 pub(super) fn antigravity_loaded_instructions(
     audit: &Audit,
     paths: &Paths,
@@ -41,69 +48,139 @@ pub(super) fn antigravity_loaded_instructions(
 ) -> Vec<LoadedInstructions> {
     let imports = antigravity_plugin_imports(paths);
     let mut loaded = Vec::new();
+    let mut descriptions = Vec::new();
     for source in &audit.sources {
-        let sent = match source.state {
-            SourceState::Startup => source.content.len(),
-            SourceState::Truncated { included, .. } => included,
-            _ => continue,
-        };
         let content = &*source.content;
+        if matches!(source.state, SourceState::Relevant(_))
+            && let Ok((AntigravityTrigger::ModelDecision(description), _)) =
+                antigravity_rule_trigger(content)
+        {
+            descriptions.push(LoadedInstructions {
+                path: source.path.clone(),
+                display: format!("{} (model_decision description)", source.display),
+                identity: FileIdentity::Separate(0),
+                text: description,
+                fix: Some(format!("change the description of {}", source.display)),
+                parts: Vec::new(),
+            });
+            continue;
+        }
+        if !matches!(
+            source.state,
+            SourceState::Startup | SourceState::Truncated { .. }
+        ) {
+            continue;
+        }
         // AGENTS.md and GEMINI.md send their frontmatter; a rule sends the text after it.
-        let text = if is_antigravity_instruction_file(&source.path) {
+        let body = if is_antigravity_instruction_file(&source.path) {
             content
         } else {
             antigravity_rule_trigger(content).map_or(content, |(_, body)| body)
         };
-        let offset = content.len() - text.len();
-        let mut end = sent.min(text.len());
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        let text = &text[..end];
-
-        let plugin = source.scope.strip_prefix("plugin ");
-        let display = match plugin {
-            Some(name) => match antigravity_plugin_origin(name, &source.path, &imports) {
-                Some(origin) => format!("{} (plugin {name}, {origin})", source.display),
-                None => format!("{} (plugin {name})", source.display),
-            },
-            None => source.display.clone(),
-        };
-        let includes = antigravity_includes(text, &source.path, paths);
-        let mut own = String::new();
+        let offset = content.len() - body.len();
+        let mut text = String::new();
+        let mut parts = Vec::new();
         let mut copied = 0;
-        for include in includes.iter().filter(|include| include.text.is_some()) {
-            own.push_str(&text[copied..include.start]);
+        for include in antigravity_includes(body, &source.path, paths) {
+            let line = content[..offset + include.start].matches('\n').count() + 1;
+            let owners = antigravity_include_owners(&include.target, paths, global);
+            let shown = display_path(&include.target, paths, &audit.directory);
+            let display = if owners.is_empty() {
+                shown
+            } else {
+                format!("{shown} ({})", owners.join(", "))
+            };
+            text.push_str(&body[copied..include.start]);
+            let start = text.len();
+            match &include.text {
+                // agy drops the included file's final line break in place of the directive.
+                Some(included) => text.push_str(included.trim_end_matches(['\n', '\r'])),
+                None => text.push_str(&body[include.start..include.end]),
+            }
             copied = include.end;
+            parts.push(IncludedText {
+                range: if include.text.is_some() {
+                    start..text.len()
+                } else {
+                    text.len()..text.len()
+                },
+                path: include.target,
+                display,
+                line,
+                fix: format!(
+                    "drop the include {} at {}:{line}",
+                    include.directive, source.display
+                ),
+            });
         }
-        own.push_str(&text[copied..]);
+        text.push_str(&body[copied..]);
+        // agy cuts the expanded text, so an include can push later text out.
+        text.truncate(antigravity_inline_bytes(&text));
+        for part in &mut parts {
+            part.range = part.range.start.min(text.len())..part.range.end.min(text.len());
+        }
+
+        let (display, fix) = antigravity_plugin_label(source, &imports, paths);
         loaded.push(LoadedInstructions {
             path: source.path.clone(),
             display,
             identity: FileIdentity::Separate(loaded.len()),
-            text: own,
-            fix: plugin.map(|name| format!("run agy plugin disable {name}")),
+            text,
+            fix,
+            parts,
         });
-
-        for include in includes {
-            let line = content[..offset + include.start].matches('\n').count() + 1;
-            let at = format!("{}:{line}", source.display);
-            let owners = antigravity_include_owners(&include.target, paths, global);
-            let display = display_path(&include.target, paths, &audit.directory);
-            loaded.push(LoadedInstructions {
-                display: if owners.is_empty() {
-                    format!("{display} (included at {at})")
-                } else {
-                    format!("{display} ({}, included at {at})", owners.join(", "))
-                },
-                identity: FileIdentity::Separate(loaded.len()),
-                text: include.text.unwrap_or_default(),
-                fix: Some(format!("drop the include {} at {at}", include.directive)),
-                path: include.target,
-            });
-        }
+    }
+    for mut description in descriptions {
+        description.identity = FileIdentity::Separate(loaded.len());
+        loaded.push(description);
     }
     loaded
+}
+
+/// A plugin rule's display, naming its plugin and where its text came from, and the
+/// `agy plugin disable` fix when that command reaches the plugin. Other rules keep their display.
+fn antigravity_plugin_label(
+    source: &ContextSource,
+    imports: &HashMap<String, String>,
+    paths: &Paths,
+) -> (String, Option<String>) {
+    let Some(name) = source.scope.strip_prefix("plugin ") else {
+        return (source.display.clone(), None);
+    };
+    // The folder holding `rules/<file>`; a rule only the plugin's rules.json lists is not placed.
+    let folder = source
+        .path
+        .parent()
+        .filter(|rules| rules.file_name().is_some_and(|name| name == "rules"))
+        .and_then(Path::parent)
+        .filter(|folder| antigravity_plugin_manifest(folder).is_some());
+    // agy plugin import and migrate-agent-settings write to ~/.gemini/config/plugins/<folder>,
+    // and agy plugin disable <folder> finds only plugins there.
+    let home_folder = folder
+        .filter(|folder| folder.parent() == Some(&antigravity_home(paths).join("config/plugins")))
+        .and_then(|folder| folder.file_name()?.to_str());
+    let origin = home_folder.and_then(|folder| {
+        if let Some(source) = imports.get(folder) {
+            return Some(format!("imported from {source} by agy plugin import"));
+        }
+        let migrated = match source.path.file_name()?.to_str()? {
+            "claude.md" => "~/.claude/CLAUDE.md",
+            "codex.md" => "~/.codex/AGENTS.md",
+            "gemini.md" => "~/.gemini/GEMINI.md",
+            _ => return None,
+        };
+        Some(format!(
+            "likely migrated from {migrated} by migrate-agent-settings"
+        ))
+    });
+    let display = match origin {
+        Some(origin) => format!("{} (plugin {name}, {origin})", source.display),
+        None => format!("{} (plugin {name})", source.display),
+    };
+    (
+        display,
+        home_folder.map(|folder| format!("run agy plugin disable {folder}")),
+    )
 }
 
 /// One `@[label](path)` include in a file's sent text.
@@ -217,8 +294,9 @@ fn antigravity_include_owners(
     owners
 }
 
-/// Plugin names `agy plugin import` recorded in `~/.gemini/config/import_manifest.json`, with the
-/// runtime each came from, such as `claude-code` or `gemini-cli`.
+/// Plugin folders `agy plugin import` created under `~/.gemini/config/plugins/`, by the name it
+/// recorded in `~/.gemini/config/import_manifest.json`, with the runtime each came from, such as
+/// `claude-code` or `gemini-cli`.
 fn antigravity_plugin_imports(paths: &Paths) -> HashMap<String, String> {
     let manifest = antigravity_home(paths).join("config/import_manifest.json");
     let Some(value) = fs::read_to_string(manifest)
@@ -239,28 +317,6 @@ fn antigravity_plugin_imports(paths: &Paths) -> HashMap<String, String> {
             ))
         })
         .collect()
-}
-
-/// Where a plugin rule's text came from: the runtime `agy plugin import` copied the plugin from,
-/// or the home file that Antigravity's `migrate-agent-settings` skill copies to a rule of this
-/// name, edited and possibly partial.
-fn antigravity_plugin_origin(
-    plugin: &str,
-    rule: &Path,
-    imports: &HashMap<String, String>,
-) -> Option<String> {
-    if let Some(source) = imports.get(plugin) {
-        return Some(format!("imported from {source} by agy plugin import"));
-    }
-    let migrated = match rule.file_name()?.to_str()? {
-        "claude.md" => "~/.claude/CLAUDE.md",
-        "codex.md" => "~/.codex/AGENTS.md",
-        "gemini.md" => "~/.gemini/GEMINI.md",
-        _ => return None,
-    };
-    Some(format!(
-        "likely migrated from {migrated} by migrate-agent-settings"
-    ))
 }
 
 #[cfg(test)]
@@ -389,7 +445,7 @@ mod tests {
         // names the Section and the Global target that writes the included file.
         write(
             &paths.config,
-            "[[sections]]\nid = \"common\"\nname = \"Common\"\npath = \"sections/common.md\"\n\n[targets.claude]\npath = \"~/.claude/CLAUDE.md\"\ntitle = \"Global Claude\"\n\n[profiles.default]\nclaude = [\"common\"]\n",
+            "[[sections]]\nid = \"common\"\nname = \"Common\"\npath = \"sections/common.md\"\n\n[targets.claude]\npath = \"~/.claude/CLAUDE.md\"\ntitle = \"Global Claude\"\n\n[targets.antigravity]\npath = \"~/.gemini/config/rules/mdmanager.md\"\ntitle = \"Global Antigravity\"\n\n[profiles.default]\nclaude = [\"common\"]\nantigravity = [\"common\"]\n",
         );
         let section = "### Common\n\nEvery agent keeps this shared rule in each profile.\n";
         write(
@@ -401,9 +457,11 @@ mod tests {
             &paths.home.join(".claude/CLAUDE.md"),
             &format!("# Claude\n\n{section}"),
         );
+        // agy cuts this oversized target, which still loads the Section.
+        let filler = "filler line that pushes the target past its size limit\n".repeat(500);
         write(
             &gemini.join("config/rules/mdmanager.md"),
-            &always_on(&format!("# Antigravity\n\n{section}")),
+            &always_on(&format!("# Antigravity\n\n{section}\n{filler}")),
         );
         let audit = Audit::resolve(
             ContextRuntime::Antigravity,
@@ -417,74 +475,112 @@ mod tests {
             .find(|warning| warning.contains("Sections common"))
             .unwrap_or_else(|| panic!("{:#?}", audit.warnings));
         assert!(shared.contains("Global target claude") && shared.contains(include));
+        let status = crate::context::status_duplicate_warnings(&workspace, &paths, &global);
+        assert!(status.contains(shared), "{status:#?}");
     }
 
-    /// agy 1.5.25 inlined `docs/shared.md` twice without its frontmatter, the discovered rule
-    /// twice, left the nested and missing includes literal, and sent the imported plugin's
-    /// `rules/AGENTS.md` but not its root `AGENTS.md` (offline capture of the same tree).
+    /// agy 1.5.25 sent each repeated marker below exactly twice and the cut, shadowed and nested
+    /// text once (offline capture of the same tree).
     #[test]
-    fn antigravity_expands_includes_one_level_and_names_imported_plugins() {
+    fn antigravity_compares_expanded_text_and_names_includes_plugins_and_descriptions() {
         let temp = TempDir::new().unwrap();
         let (paths, workspace) = fixture(&temp);
-        let config = paths.home.join(".gemini/config");
+        let gemini = paths.home.join(".gemini");
+        let config = gemini.join("config");
+        let rules = workspace.join(".agents/rules");
         let line =
             |marker: &str| format!("{marker}: one instruction long enough to count twice.\n");
 
-        write(
-            &config.join("rules/inc.md"),
-            &always_on(&line("INC-GLOBAL")),
-        );
-        write(
-            &workspace.join("docs/shared.md"),
-            &format!(
-                "---\ntitle: shared\n---\n{}\n@[nested](nested.md)\n",
-                line("SHARED")
-            ),
-        );
-        // Text only the nested include holds, also in a loaded rule: never inlined, no warning.
-        write(&workspace.join("docs/nested.md"), &line("NESTED"));
-        write(
-            &workspace.join(".agents/rules/nested.md"),
-            &always_on(&line("NESTED")),
-        );
-        // A bare @path is not an include either.
-        write(&workspace.join("docs/bare.md"), &line("SAME-RULE"));
-        write(
-            &workspace.join(".agents/rules/bare.md"),
-            &always_on(&line("SAME-RULE")),
-        );
+        // A file whose text and include together equal another file, each part too short to count.
         write(
             &workspace.join("AGENTS.md"),
-            "# Project\n\n@[g](~/.gemini/config/rules/inc.md)\n@[shared](docs/shared.md)\n@[again](docs/shared.md)\n@[missing](docs/none.md)\n@docs/bare.md\n",
+            "START: keep files tidy.\n@[details](docs/details.md)\n",
         );
-        let plugin = config.join("plugins/cplug");
-        write(&plugin.join("plugin.json"), r#"{"name": "cplug"}"#);
-        write(&plugin.join("rules/AGENTS.md"), &line("CPLUG"));
-        write(&plugin.join("AGENTS.md"), &line("SHARED"));
+        write(
+            &workspace.join("docs/details.md"),
+            "END: always check tests.\n",
+        );
+        write(
+            &workspace.join("GEMINI.md"),
+            "START: keep files tidy.\nEND: always check tests.\n",
+        );
+        // An include past the 24,000-byte cut sends nothing that repeats ~/.gemini/GEMINI.md.
+        let filler = "filler line that pushes the include past the cut\n".repeat(600);
+        write(
+            &workspace.join("docs/big.md"),
+            &format!("{filler}\n{}", line("LATE")),
+        );
+        write(&gemini.join("GEMINI.md"), &line("LATE"));
+        write(
+            &rules.join("big.md"),
+            &always_on("@[big](../../docs/big.md)\n"),
+        );
+        // The same file included twice; its nested include stays literal.
+        write(
+            &workspace.join("docs/twice.md"),
+            &format!("{}\n@[nested](nested.md)\n", line("TWICE")),
+        );
+        write(&workspace.join("docs/nested.md"), &line("NESTED"));
+        write(&rules.join("nested.md"), &always_on(&line("NESTED")));
+        write(
+            &rules.join("twice.md"),
+            &always_on("# Twice\n\n@[a](../../docs/twice.md)\n\n@[b](../../docs/twice.md)\n"),
+        );
+        // An imported home plugin p, shadowed by a workspace fork of that name whose rule repeats
+        // ~/.gemini/AGENTS.md: the fork has no import origin and no disable command.
+        write(&gemini.join("AGENTS.md"), &line("SHADOW"));
+        let home_p = config.join("plugins/p");
+        write(&home_p.join("plugin.json"), r#"{"name": "p"}"#);
+        write(&home_p.join("rules/r.md"), &always_on(&line("HOME-P")));
+        let fork = workspace.join(".agents/plugins/workspace-fork");
+        write(&fork.join("plugin.json"), r#"{"name": "p"}"#);
+        write(&fork.join("rules/r.md"), &always_on(&line("SHADOW")));
+        // An imported plugin whose rule repeats a project rule only through an include.
+        let cplug = config.join("plugins/cplug");
+        write(&cplug.join("plugin.json"), r#"{"name": "cplug"}"#);
+        write(
+            &cplug.join("rules/team.md"),
+            &always_on("@[team](~/team.md)\n"),
+        );
+        write(&cplug.join("AGENTS.md"), &line("TEAM"));
+        write(&paths.home.join("team.md"), &line("TEAM"));
+        write(&rules.join("team.md"), &always_on(&line("TEAM")));
         write(
             &config.join("import_manifest.json"),
-            r#"{"imports": [{"name": "cplug", "source": "claude-code"}]}"#,
+            r#"{"imports": [{"name": "p", "source": "claude-code"}, {"name": "cplug", "source": "claude-code"}]}"#,
         );
-        write(
-            &workspace.join(".agents/rules/p.md"),
-            &always_on(&line("CPLUG")),
-        );
+        // Two model_decision rules list the same description; their bodies never load.
+        for name in ["one", "two"] {
+            write(
+                &rules.join(format!("decide-{name}.md")),
+                &format!(
+                    "---\ntrigger: model_decision\ndescription: DESCRIPTION apply when diagnosing failures\n---\n{name}\n"
+                ),
+            );
+        }
 
         let warnings = duplicates(&workspace, &paths);
-        assert_eq!(warnings.len(), 3, "{warnings:#?}");
+        assert_eq!(warnings.len(), 5, "{warnings:#?}");
         let warning = |needle: &str| {
             warnings
                 .iter()
                 .find(|warning| warning.contains(needle))
                 .unwrap_or_else(|| panic!("no warning names {needle}: {warnings:#?}"))
         };
-        let discovered = warning("./AGENTS.md:3");
-        assert!(discovered.contains("~/.gemini/config/rules/inc.md"));
-        // Both copies come from includes, so dropping either is the fix.
-        let twice = warning("./AGENTS.md:4");
-        assert!(twice.contains("./AGENTS.md:5") && !twice.contains("remove the extra file"));
+        let composed = warning("./GEMINI.md");
+        assert!(
+            composed.contains("./AGENTS.md") && composed.contains("@[details](docs/details.md)")
+        );
+        let twice = warning("./.agents/rules/twice.md:6");
+        assert!(twice.contains("./.agents/rules/twice.md:8"));
+        let fork = warning("workspace-fork");
+        assert!(fork.contains("~/.gemini/AGENTS.md"));
+        assert!(!fork.contains("claude-code") && !fork.contains("agy plugin disable"));
         let imported = warning("plugin cplug");
-        assert!(imported.contains("claude-code") && imported.contains("./.agents/rules/p.md"));
+        assert!(imported.contains("claude-code") && imported.contains("@[team](~/team.md)"));
         assert!(imported.contains("agy plugin disable cplug"));
+        let described = warning("decide-one.md");
+        assert!(described.contains("decide-two.md"));
+        assert!(warnings.iter().all(|warning| !warning.contains("big.md")));
     }
 }

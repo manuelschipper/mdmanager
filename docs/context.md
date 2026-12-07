@@ -31,9 +31,10 @@ and a truncated file counts only its included part. Two paths to one file, by sy
 link, load once and are not duplicates, except where the runtime reads both (a symlinked Claude
 user `CLAUDE.md`, the Cursor editor, and Antigravity's hard links and `user_global` files that a
 rule links to). A Claude `@` import counts as the imported file loading once on its own, not as a copy of
-the file that imports it; an Antigravity `@[label](path)` include counts as one more copy of the
-included file each time it appears. Files that load later, such as path-filtered rules and subfolder
-instructions, are not compared.
+the file that imports it. An Antigravity `@[label](path)` include is compared as part of the file
+that includes it, as agy sends it, and the warning names the includes the repeated text came
+through; a file whose includes repeat each other or the rest of it also warns. Files that load
+later, such as path-filtered rules and subfolder instructions, are not compared.
 
 Each warning starts with `Duplicate instructions:` and names a fix that fits its files; the runtime
 guides list the fixes. The warnings appear in the Context summary, in `--json` output, and in the

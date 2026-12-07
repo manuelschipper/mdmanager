@@ -411,7 +411,7 @@ fn antigravity_child_directories(directory: &Path) -> Vec<PathBuf> {
 }
 
 /// The first plugin manifest `directory` holds.
-fn antigravity_plugin_manifest(directory: &Path) -> Option<PathBuf> {
+pub(super) fn antigravity_plugin_manifest(directory: &Path) -> Option<PathBuf> {
     ANTIGRAVITY_PLUGIN_MANIFESTS
         .iter()
         .map(|name| directory.join(name))
@@ -888,10 +888,7 @@ fn antigravity_inline_state(
     if text.len() <= ANTIGRAVITY_MAX_FILE_BYTES {
         return (SourceState::Startup, text.len());
     }
-    let included = text.as_bytes()[..ANTIGRAVITY_MAX_FILE_BYTES]
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-        .map_or(0, |index| index + 1);
+    let included = antigravity_inline_bytes(text);
     warnings.push(format!(
         "Antigravity truncates {display}: it is {} bytes over the 24,000-byte limit per file, so agy cuts it at a line boundary",
         text.len() - ANTIGRAVITY_MAX_FILE_BYTES
@@ -903,6 +900,18 @@ fn antigravity_inline_state(
         },
         included,
     )
+}
+
+/// How many bytes of `text` agy inlines: all of it up to 24,000 bytes, else the whole lines that
+/// fit. It cuts a file's text after expanding its includes.
+pub(super) fn antigravity_inline_bytes(text: &str) -> usize {
+    if text.len() <= ANTIGRAVITY_MAX_FILE_BYTES {
+        return text.len();
+    }
+    text.as_bytes()[..ANTIGRAVITY_MAX_FILE_BYTES]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |index| index + 1)
 }
 
 fn antigravity_source(
@@ -1203,7 +1212,8 @@ pub(super) fn resolve_antigravity(directory: &Path, paths: &Paths) -> Audit {
 }
 
 /// Files and rule folders whose change can change what Antigravity loads for a launch in
-/// `directory`, for the TUI's reload watch. Unsupported: files a manifest entry names, and a
+/// `directory`, or how its duplicate warnings name a plugin (`import_manifest.json`), for the TUI's
+/// reload watch. Unsupported: files a manifest entry names, and a
 /// `personal_customization_dir`, which are watched only once they load.
 pub(crate) fn antigravity_watch_paths(
     directory: &Path,
@@ -1211,7 +1221,15 @@ pub(crate) fn antigravity_watch_paths(
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let config = antigravity_home(paths).join("config");
     let mut files = antigravity_user_global_files(paths).to_vec();
-    files.extend(["rules.json", "plugins.json", "config.json"].map(|name| config.join(name)));
+    files.extend(
+        [
+            "rules.json",
+            "plugins.json",
+            "config.json",
+            "import_manifest.json",
+        ]
+        .map(|name| config.join(name)),
+    );
     files.push(antigravity_home(paths).join("antigravity-cli/settings.json"));
     let mut rule_directories = vec![config.join("rules")];
     let mut plugin_roots = vec![config.join("plugins")];

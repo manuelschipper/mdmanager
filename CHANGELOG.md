@@ -6,12 +6,15 @@
   the same instructions reach an Antigravity session twice, which agy never deduplicates by
   content: `GEMINI.md` and `AGENTS.md` with the same text, the same Sections in several home or
   project files, hard links, a `user_global` file linked from a rule, plugin rules repeating
-  another file, and `@[label](path)` includes. Includes are expanded one level as agy does, so an
-  include of `~/.claude/CLAUDE.md` or of a rule agy also loads is caught; the warning names the
-  include's file and line and the included file's owner, such as Claude's user instructions or a
-  Global target. Plugin warnings name the plugin, its `agy plugin import` source or
-  `migrate-agent-settings` origin, and `agy plugin disable <name>` as a fix. Rules that do not
-  load at startup are not compared, and symlinks Antigravity loads once are not duplicates.
+  another file, `model_decision` rules listing the same description, and `@[label](path)`
+  includes. Each file is compared as agy sends it, with includes expanded one level and then cut
+  at 24,000 bytes, so an include of `~/.claude/CLAUDE.md`, of a rule agy also loads, or of the
+  same file twice is caught, and text the cut drops is not. The warning names the include's file
+  and line and the included file's owner, such as Claude's user instructions or a Global target.
+  Plugin warnings name the plugin and, for a plugin in `~/.gemini/config/plugins/`, its
+  `agy plugin import` source or `migrate-agent-settings` origin and `agy plugin disable <folder>`
+  as a fix. `mdmanager status` also warns when it cuts an oversized Global target. Rules that do
+  not load at startup are not compared, and symlinks Antigravity loads once are not duplicates.
 - **Antigravity Context runtime** — `mdmanager context --runtime antigravity` and the TUI runtime
   picker now cover Antigravity (the `agy` CLI; the IDE and 2.0 App are
   documented to read the same files). Context lists sources in the prompt order agy 1.5.25 sends:

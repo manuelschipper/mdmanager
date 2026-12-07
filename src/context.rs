@@ -198,7 +198,7 @@ pub(crate) struct Audit {
     /// placeholder while a runtime switch resolves on its reload worker.
     pub(crate) hooks: Option<Vec<grok_hooks::GrokHookSource>>,
     /// Every file the duplicate-instruction check compared, Claude's `@` imports at any depth
-    /// included. The TUI watches them so that editing one refreshes the warnings.
+    /// and Antigravity's includes included. The TUI watches them so that editing one refreshes the warnings.
     pub(crate) compared_files: Vec<PathBuf>,
     /// Files besides the sources whose change can change this audit, present or not, such as
     /// the settings and manifests Antigravity consulted. The TUI watches them.
@@ -226,7 +226,13 @@ impl Audit {
         let loaded = audit.loaded_instructions(paths, global);
         let warnings = audit.duplicate_warnings(&loaded, paths, global);
         audit.warnings.extend(warnings);
-        audit.compared_files = loaded.into_iter().map(|file| file.path).collect();
+        audit.compared_files = loaded
+            .into_iter()
+            .flat_map(|file| {
+                let included = file.parts.into_iter().map(|part| part.path);
+                std::iter::once(file.path).chain(included)
+            })
+            .collect();
         audit
     }
 
@@ -512,8 +518,12 @@ pub(crate) fn status_duplicate_warnings(
             .into_iter()
             .map(|runtime| Audit::resolve_sources(runtime, directory, paths, None))
             .filter(|audit| {
+                // A target the runtime cuts still loads, such as an oversized Antigravity rule.
                 audit.sources.iter().any(|source| {
-                    source.state == SourceState::Startup && targets.contains(&source.path)
+                    matches!(
+                        source.state,
+                        SourceState::Startup | SourceState::Truncated { .. }
+                    ) && targets.contains(&source.path)
                 })
             })
             .flat_map(|audit| {
@@ -880,6 +890,7 @@ fn startup_instructions(
                 identity,
                 text: text.to_owned(),
                 fix: None,
+                parts: Vec::new(),
             })
         })
         .collect()
@@ -906,6 +917,7 @@ fn claude_loaded_instructions(
                 identity: file_identity(&import),
                 path: import,
                 fix: None,
+                parts: Vec::new(),
             })
             .filter(|import| import.identity != file.identity)
             .collect::<Vec<_>>();
