@@ -8,9 +8,10 @@
   file directly in `~/.gemini/config/rules`, other than `AGENTS.md` and `GEMINI.md`, is a valid
   Global target and renders with `trigger: always_on` frontmatter, without which Antigravity drops
   the rule. `apply` and `status` warn when the rule exceeds 24,000 bytes after its frontmatter,
-  where `agy` truncates it. `~/.gemini/GEMINI.md`, which Gemini CLI also reads, and the other `user_global`
-  files `~/.gemini/AGENTS.md` and `~/.gemini/config/{AGENTS,GEMINI}.md` are refused with the rule
-  path to use. Antigravity needs no Project target: it loads the root `AGENTS.md` and never reads
+  where `agy` truncates it. `~/.gemini/GEMINI.md`, which Gemini CLI also reads, the other
+  `user_global` files `~/.gemini/AGENTS.md` and `~/.gemini/config/{AGENTS,GEMINI}.md`, and the
+  standalone `~/.gemini/config/rules/{AGENTS,GEMINI}.md` are refused in any letter case with the
+  rule path to use. Antigravity needs no Project target: it loads the root `AGENTS.md` and never reads
   `CLAUDE.md`.
 - **Duplicate-instruction warnings for every runtime** — Context now warns when Claude, Codex,
   the Cursor editor or Pi load the same instructions twice at startup, as it already did for Grok:

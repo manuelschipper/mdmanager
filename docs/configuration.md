@@ -86,8 +86,8 @@ Global requirements:
 - Grok's named files directly in `~/.grok` or `$GROK_HOME` (`AGENTS.md`, `CLAUDE.md`, `AGENT.md`,
   `CLAUDE.local.md` and their spellings) are refused. Grok loads them, but its documented user rule
   location is `rules/*.md`. Use `~/.grok/rules/mdmanager.md`.
-- Antigravity's named files `~/.gemini/GEMINI.md`, `~/.gemini/AGENTS.md`,
-  `~/.gemini/config/AGENTS.md` and `~/.gemini/config/GEMINI.md` are refused; see
+- Antigravity's named files `AGENTS.md` and `GEMINI.md` directly in `~/.gemini`,
+  `~/.gemini/config` or `~/.gemini/config/rules`, in any letter case, are refused; see
   [Antigravity](antigravity.md#global-target). Use `~/.gemini/config/rules/mdmanager.md`.
 - Section IDs and expanded target paths are unique.
 - `[targets.*]` is the shared catalog. Each Profile names a non-empty subset of those Targets.

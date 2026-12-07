@@ -36,6 +36,12 @@ to use:
   unlabeled `user_global` files. Antigravity demotes them first when rules exceed its budget, and
   never treats them as the same file as a rule that links to them, so such a pair loads twice. The
   IDE documentation also leaves out the two `config` files.
+- `~/.gemini/config/rules/AGENTS.md` and `~/.gemini/config/rules/GEMINI.md` load in `agy` as
+  standalone files without a trigger, but the IDE and App documentation require a trigger for every
+  file in `rules`, and a trigger header would reach `agy`'s prompt as text.
+
+These names are matched case-insensitively below home, because a case-insensitive disk resolves
+spellings such as `~/.GEMINI/AGENTS.md` to the same file.
 
 mdmanager never writes Antigravity's `rules.json`, `plugins.json`, `config.json`, plugins, hooks,
 settings or folder trust.

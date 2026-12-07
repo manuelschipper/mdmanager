@@ -325,17 +325,13 @@ pub(crate) fn is_grok_rule(path: &Path, paths: &Paths) -> bool {
         })
 }
 
-/// An Antigravity rule Target: a `.md` file directly inside `~/.gemini/config/rules`, other than
-/// `AGENTS.md` and `GEMINI.md`, which Antigravity loads with their frontmatter as text. Antigravity
+/// An Antigravity rule Target: a `.md` file directly inside `~/.gemini/config/rules`. Antigravity
 /// (agy, the IDE and the App) loads an always-on rule there in every folder, and no other supported
-/// runtime reads it. No environment variable moves `~/.gemini`.
+/// runtime reads it. No environment variable moves `~/.gemini`. `validate_manifest` refuses the
+/// standalone names `AGENTS.md` and `GEMINI.md` there (see `antigravity_named_file_refusal`).
 pub(crate) fn is_antigravity_rule(path: &Path, paths: &Paths) -> bool {
     path.extension().is_some_and(|extension| extension == "md")
         && path.parent() == Some(paths.home.join(".gemini/config/rules").as_path())
-        && !matches!(
-            path.file_name().and_then(|name| name.to_str()),
-            Some("AGENTS.md" | "GEMINI.md")
-        )
 }
 
 /// The frontmatter every Antigravity rule Target renders first. agy strips it from the prompt.
@@ -362,15 +358,32 @@ pub(crate) fn antigravity_rule_size_warning(
     })
 }
 
-/// Antigravity's `user_global` files: the named files directly in `~/.gemini` and
-/// `~/.gemini/config`. Antigravity loads them unlabeled, demotes them first when rules exceed its
-/// token budget, and never deduplicates them against rules.
-const ANTIGRAVITY_USER_GLOBAL_FILES: [&str; 4] = [
-    ".gemini/AGENTS.md",
-    ".gemini/GEMINI.md",
-    ".gemini/config/AGENTS.md",
-    ".gemini/config/GEMINI.md",
-];
+/// Why Antigravity's named files are refused as Global targets: `AGENTS.md` and `GEMINI.md` in
+/// `~/.gemini`, `~/.gemini/config` and `~/.gemini/config/rules`. Spellings below HOME compare
+/// ASCII-case-insensitively, because a case-insensitive disk (default APFS) resolves another
+/// spelling such as `~/.GEMINI/AGENTS.md` to the same file.
+fn antigravity_named_file_refusal(path: &Path, paths: &Paths) -> Option<&'static str> {
+    let relative = path
+        .strip_prefix(&paths.home)
+        .ok()?
+        .to_str()?
+        .to_ascii_lowercase();
+    match relative.as_str() {
+        ".gemini/gemini.md" => Some(
+            "Gemini CLI also reads it as its own global file and its memory feature writes to it",
+        ),
+        // Antigravity's user_global files.
+        ".gemini/agents.md" | ".gemini/config/agents.md" | ".gemini/config/gemini.md" => Some(
+            "Antigravity loads it as a user_global file, demotes it first when rules exceed its budget, and never deduplicates it against rules",
+        ),
+        // agy loads these standalone names without a trigger, but the IDE and App documentation
+        // require a trigger for every file in rules, and a header would reach agy's prompt as text.
+        ".gemini/config/rules/agents.md" | ".gemini/config/rules/gemini.md" => Some(
+            "agy loads it as a standalone file without a trigger, while Antigravity's IDE and App documentation require a trigger for every file in rules",
+        ),
+        _ => None,
+    }
+}
 
 /// A Grok named instruction file (`AGENTS.md`, `AGENT.md`, `CLAUDE.local.md`, ...) directly inside
 /// `~/.grok` or `$GROK_HOME`. Grok loads these but does not document them as a user rule location.
@@ -418,19 +431,11 @@ fn validate_manifest(manifest: &Manifest, paths: &Paths) -> Result<(), String> {
                 target.path
             ));
         }
-        // Checked before the filename family so ~/.gemini/GEMINI.md gets the Antigravity path to use.
-        if output == paths.home.join(".gemini/GEMINI.md") {
+        // Checked before the filename family so every Antigravity named file, GEMINI.md included,
+        // gets the Antigravity path to use.
+        if let Some(reason) = antigravity_named_file_refusal(&output, paths) {
             return Err(format!(
-                "target {id} path {} is not an Antigravity Global target: Gemini CLI also reads it as its own global file and its memory feature writes to it; use ~/.gemini/config/rules/mdmanager.md",
-                target.path
-            ));
-        }
-        if ANTIGRAVITY_USER_GLOBAL_FILES
-            .iter()
-            .any(|file| output == paths.home.join(file))
-        {
-            return Err(format!(
-                "target {id} path {} is not an Antigravity Global target: Antigravity loads it as a user_global file, demotes it first when rules exceed its budget, and never deduplicates it against rules; use ~/.gemini/config/rules/mdmanager.md",
+                "target {id} path {} is not an Antigravity Global target: {reason}; use ~/.gemini/config/rules/mdmanager.md",
                 target.path
             ));
         }
@@ -1032,7 +1037,6 @@ path = "sections/local.md"
             "~/.grok/shared.md",
             "~/.gemini/config/rules/nested/shared.md",
             "~/.gemini/config/rules/shared.mdc",
-            "~/.gemini/config/rules/GEMINI.md",
             "~/.gemini/rules/shared.md",
         ] {
             let source = VALID.replace("~/.claude/CLAUDE.md", path);
@@ -1064,13 +1068,18 @@ path = "sections/local.md"
                 "{path}"
             );
         }
-        // Antigravity's user_global files load unlabeled, are demoted first and are never
-        // deduplicated against rules; ~/.gemini/GEMINI.md is also Gemini CLI's global file.
+        // Antigravity's named files are refused in every spelling a case-insensitive disk resolves
+        // to them, including the standalone names in rules, which would otherwise pass as AGENTS.md.
         for path in [
             "~/.gemini/AGENTS.md",
             "~/.gemini/GEMINI.md",
             "~/.gemini/config/AGENTS.md",
             "~/.gemini/config/GEMINI.md",
+            "~/.gemini/config/rules/AGENTS.md",
+            "~/.gemini/config/rules/GEMINI.md",
+            "~/.GEMINI/AGENTS.md",
+            "~/.gemini/CONFIG/AGENTS.md",
+            "~/.gemini/config/rules/agents.md",
         ] {
             let source = VALID.replace("~/.claude/CLAUDE.md", path);
             let (_temp, global) = global(&source, &[("sections/common.md", "text")]);
