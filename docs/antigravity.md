@@ -158,6 +158,43 @@ twice works the same way: a route held back by folder trust or leaving the Git r
 folder, and its name, to a later route. A `user_global` file that is also reached as a rule loads
 twice. Two different files with the same text both load; hard links count as two files.
 
+## Duplicate instructions
+
+Antigravity never compares text, so Context warns when the same instructions reach a session twice
+(see [duplicate instructions](context.md#duplicate-instructions)). It compares what loads at
+startup: the `user_global` files, `always_on` rules, and `AGENTS.md`/`GEMINI.md` wherever Antigravity
+reads them, from home, the walk and enabled plugins that are not shadowed, leaving out sources held
+back by folder trust. `model_decision`, `glob` and `manual` rule bodies, rules without a valid
+trigger and a plugin's root Markdown never load at startup and are not compared. A file reached
+twice that Antigravity loads once (see above) is not a duplicate; a hard link or a `user_global`
+file linked from a rule is.
+
+Common cases and their fixes:
+
+- `GEMINI.md` and `AGENTS.md` with the same content, at one level or two: remove one.
+- The same Sections in several home files, such as `~/.gemini/GEMINI.md` and the Global target:
+  compose them into only one.
+- A plugin rule repeating another file. The warning names the plugin and, when it can tell, where
+  its text came from: the `source` that `agy plugin import` recorded in
+  `~/.gemini/config/import_manifest.json` (`claude-code`, `gemini-cli`), or the file the
+  `migrate-agent-settings` skill copies to `rules/claude.md`, `rules/codex.md` or `rules/gemini.md`.
+  The fix is `agy plugin disable <name>` or removing the rule. A migrated copy is edited text, so
+  it may share only some Sections or paragraphs.
+- An include repeating a loaded file, the same file included twice, or an include of another
+  runtime's file, such as `@[claude](~/.claude/CLAUDE.md)`, repeating what an Antigravity file
+  carries. The warning names the include's file and line and the included file's owner, such as
+  Claude's user instructions or the Global target that writes it. Drop the include or the copy.
+
+### Includes
+
+`@[label](path)` inlines another file where it appears. `path` is absolute, starts with `~/` for
+the home folder, or is relative to the including file. The included file's frontmatter is
+dropped, and includes inside it stay as written, so includes go one level deep. A missing file
+leaves the directive as written. A bare `@path` is not an include. Context expands includes only to
+compare text; it does not list included files as sources. An include written mid-line and the
+24,000-byte cut after expansion are untested; Context expands every directive and compares the
+text cut before expansion.
+
 ## Folder trust
 
 An interactive session holds back every workspace source, plugins included, until
@@ -181,10 +218,10 @@ sources as loading.
 - **Per-session flags.** `--add-dir`, `--project` and the hidden `--gemini_dir` change what a
   session loads. Context cannot see them. Multi-folder IDE and App workspaces add folders the same
   way (documented).
-- **Includes.** `@[label](path)` inlines another file one level deep. Context does not expand
-  includes; a bare `@path` is only rewritten to an absolute path.
-- **Not reported:** Antigravity hooks, skills, duplicate-instruction warnings and a plugin
-  inventory beyond plugin rules.
+- **Includes.** `@[label](path)` inlines another file one level deep (see [Includes](#includes)).
+  Context compares included text for duplicates but does not list included files as sources.
+- **Not reported:** Antigravity hooks, skills and a plugin inventory beyond plugin rules.
+  `model_decision` descriptions reach the prompt but are not compared for duplicates.
 - **Reload.** The TUI reloads when a file on the walk, a rule folder, a manifest, settings or any
   plugin's manifest changes, registered plugins included. A new file in a folder that only a
   manifest names (an entry folder or a registered plugin's `rules/`), or in a

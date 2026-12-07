@@ -25,6 +25,9 @@ pub(super) struct LoadedInstructions {
     /// Files with one identity load once, such as two paths to one file, and are not duplicates.
     pub(super) identity: FileIdentity,
     pub(super) text: String,
+    /// How to stop this copy loading when deleting the file is not the fix, such as disabling the
+    /// Antigravity plugin that loads it or dropping the include that inlines it.
+    pub(super) fix: Option<String>,
 }
 
 /// Which file a loaded path reads. On Unix two paths to one file, through a symlink or a hard
@@ -32,8 +35,14 @@ pub(super) struct LoadedInstructions {
 /// path a runtime reads on its own even when another path reaches the same file.
 #[derive(Debug, Eq, Hash, PartialEq)]
 pub(super) enum FileIdentity {
-    Inode { device: u64, inode: u64 },
+    Inode {
+        device: u64,
+        inode: u64,
+    },
     Path(PathBuf),
+    /// One of the copies a runtime loads separately, numbered in load order: its resolver has
+    /// already merged the paths the runtime reads once, as Antigravity's does.
+    Separate(usize),
 }
 
 /// The identity of the file `path` reads; a missing file is identified by its path.
@@ -117,20 +126,31 @@ enum Repeated {
     Paragraphs,
 }
 
-/// The fix that fits a duplicate group. Claude can also exclude a file or import a same-folder
-/// AGENTS.md from CLAUDE.md instead of copying it; other runtimes can only drop the copy.
+/// The fix that fits a duplicate group: editing the files, then each file's own `fix`, without
+/// the edit when every file has its own. Claude can also exclude a file or import a same-folder
+/// AGENTS.md from CLAUDE.md instead of copying it; other runtimes drop the copy.
 fn duplicate_fix(
     runtime: ContextRuntime,
     files: &[&LoadedInstructions],
     repeated: Repeated,
 ) -> String {
-    let remove = match repeated {
+    let edit = match repeated {
         Repeated::IdenticalText => "remove the extra file",
         Repeated::Sections => "compose them into only one of these files",
         Repeated::Paragraphs => "keep that text in only one file",
     };
+    let mut fixes = Vec::new();
+    if files.iter().any(|file| file.fix.is_none()) {
+        fixes.push(edit);
+    }
+    for fix in files.iter().filter_map(|file| file.fix.as_deref()) {
+        if !fixes.contains(&fix) {
+            fixes.push(fix);
+        }
+    }
+    let remove = fixes.join(", or ");
     if runtime != ContextRuntime::Claude {
-        return remove.to_owned();
+        return remove;
     }
     let exclude = "exclude one with claudeMdExcludes in .claude/settings.local.json";
     let import = files.iter().find(|claude| {

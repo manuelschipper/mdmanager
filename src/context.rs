@@ -15,6 +15,7 @@ use duplicate_instructions::{
 };
 
 pub(crate) mod antigravity;
+mod antigravity_duplicates;
 mod duplicate_instructions;
 pub(crate) mod grok;
 pub(crate) mod grok_hooks;
@@ -222,7 +223,7 @@ impl Audit {
         global: Option<&GlobalConfig>,
     ) -> Self {
         let mut audit = Self::resolve_sources(runtime, directory, paths, global);
-        let loaded = audit.loaded_instructions(paths);
+        let loaded = audit.loaded_instructions(paths, global);
         let warnings = audit.duplicate_warnings(&loaded, paths, global);
         audit.warnings.extend(warnings);
         audit.compared_files = loaded.into_iter().map(|file| file.path).collect();
@@ -253,14 +254,20 @@ impl Audit {
     }
 
     /// The files this runtime loads at startup, with the text each sends, that the
-    /// duplicate-instruction check compares. Unsupported: Antigravity duplicate-instruction
-    /// warnings, which need its two dedupe sets and include expansion; it compares nothing.
-    fn loaded_instructions(&self, paths: &Paths) -> Vec<LoadedInstructions> {
+    /// duplicate-instruction check compares. `global` names the Global targets Antigravity
+    /// includes.
+    fn loaded_instructions(
+        &self,
+        paths: &Paths,
+        global: Option<&GlobalConfig>,
+    ) -> Vec<LoadedInstructions> {
         match self.runtime {
             ContextRuntime::Claude => {
                 claude_loaded_instructions(&self.sources, paths, &self.directory)
             }
-            ContextRuntime::Antigravity => Vec::new(),
+            ContextRuntime::Antigravity => {
+                antigravity_duplicates::antigravity_loaded_instructions(self, paths, global)
+            }
             runtime => startup_instructions(&self.sources, runtime),
         }
     }
@@ -510,7 +517,8 @@ pub(crate) fn status_duplicate_warnings(
                 })
             })
             .flat_map(|audit| {
-                audit.duplicate_warnings(&audit.loaded_instructions(paths), paths, Some(global))
+                let loaded = audit.loaded_instructions(paths, Some(global));
+                audit.duplicate_warnings(&loaded, paths, Some(global))
             })
             .collect()
     })
@@ -871,6 +879,7 @@ fn startup_instructions(
                 display: source.display.clone(),
                 identity,
                 text: text.to_owned(),
+                fix: None,
             })
         })
         .collect()
@@ -896,6 +905,7 @@ fn claude_loaded_instructions(
                 text: fs::read_to_string(&import).unwrap_or_default(),
                 identity: file_identity(&import),
                 path: import,
+                fix: None,
             })
             .filter(|import| import.identity != file.identity)
             .collect::<Vec<_>>();

@@ -9,9 +9,12 @@
 //! themselves, and every other rule together. A `user_global` file that is also reached as a rule
 //! loads twice.
 //!
-//! Unsupported: `@[label](path)` include expansion; the per-session flags `--add-dir`,
-//! `--project` and `--gemini_dir`; which files agy demotes to pointers over its rules budget
-//! (Context only estimates the total); and Antigravity hooks.
+//! `antigravity_duplicates.rs` expands `@[label](path)` includes for duplicate warnings; Context
+//! does not list included files as sources.
+//!
+//! Unsupported: the per-session flags `--add-dir`, `--project` and `--gemini_dir`; which files
+//! agy demotes to pointers over its rules budget (Context only estimates the total); and
+//! Antigravity hooks.
 
 use std::collections::HashMap;
 use std::env;
@@ -178,7 +181,7 @@ fn antigravity_rule_files(directory: &Path) -> Vec<PathBuf> {
     rules
 }
 
-fn is_antigravity_instruction_file(path: &Path) -> bool {
+pub(super) fn is_antigravity_instruction_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| ANTIGRAVITY_INSTRUCTION_FILES.contains(&name))
@@ -254,7 +257,7 @@ impl ManifestScope<'_> {
 
 /// `path` with `.` dropped and each `..` removing the component before it, without following
 /// symlinks: the label and depth agy gives a manifest entry such as `shared/../other/b.md`.
-fn antigravity_clean_path(path: &Path) -> PathBuf {
+pub(super) fn antigravity_clean_path(path: &Path) -> PathBuf {
     let mut clean = PathBuf::new();
     for component in path.components() {
         match component {
@@ -645,7 +648,7 @@ fn antigravity_held_back_reason() -> String {
 }
 
 /// A rule file's activation, from its frontmatter `trigger`.
-enum AntigravityTrigger {
+pub(super) enum AntigravityTrigger {
     AlwaysOn,
     ModelDecision(String),
     Glob(Vec<String>),
@@ -656,7 +659,9 @@ enum AntigravityTrigger {
 /// which may follow blank lines and use CRLF, is YAML: comments, quoted keys and folded
 /// descriptions read as YAML does, and a duplicated key makes it invalid. A missing header, a
 /// missing trigger, invalid YAML or any other trigger value drops the rule.
-fn antigravity_rule_trigger(content: &str) -> Result<(AntigravityTrigger, &str), String> {
+pub(super) fn antigravity_rule_trigger(
+    content: &str,
+) -> Result<(AntigravityTrigger, &str), String> {
     const VALUES: &str = "always_on, model_decision, glob or manual";
     let mut offset = 0;
     let mut lines = content.split_inclusive('\n');
