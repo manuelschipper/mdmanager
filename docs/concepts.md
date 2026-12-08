@@ -12,9 +12,10 @@ Context resolves persistent Markdown instructions from a runtime and launch dire
 which files load at startup, which may load when relevant, which candidates are not selected, and
 which sources a runtime excludes and why. It describes files on disk, not a running conversation.
 
-Claude, Grok, and Antigravity rules, `@` imports, and Grok and Antigravity hook files are visible
-but read-only. Runtime settings are read only
-when needed to explain why Markdown is selected or excluded.
+Configured Global rule targets for Grok and Antigravity are managed like any Global target. Every
+other rule, `@` imports, and Grok and Antigravity hook files are visible but read-only; see
+[managed versus observed](context.md#managed-versus-observed). Runtime settings are read only when
+needed to explain why Markdown is selected or excluded.
 
 ## Ownership scopes
 

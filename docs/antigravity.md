@@ -300,5 +300,5 @@ disables, imports or edits plugins. `agy plugin list` sees only `~/.gemini/confi
   lists a configured Antigravity Global target but no other Antigravity home files under Global
   instructions.
 
-Context reports those files but, as with the Global target, mdmanager never edits them. Ask your
-coding agent to change them, then confirm the result with `mdmanager context --runtime antigravity`.
+Apart from the Global target, mdmanager never edits the files Context reports. Ask your coding
+agent to change them, then confirm the result with `mdmanager context --runtime antigravity`.

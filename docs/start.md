@@ -62,8 +62,9 @@ are otherwise outside its scope.
 - **Project Instructions** are shared repository configuration. Their source manifest and Sections
   live under committed `.mdmanager/`; their generated root `AGENTS.md` and `CLAUDE.md` are also
   intended to be committed. Existing root files remain external until explicitly adopted.
-  `AGENTS.md` is the default: Codex, Pi, Grok and Antigravity read it, and Claude reads it
-  when no `CLAUDE.md` is on the launch path. Add a Project `CLAUDE.md` only when the user asks for
+  `AGENTS.md` is the default: Codex, Pi, Grok and Antigravity read it, and Claude, under its
+  default **Project instructions** setting, reads it when no `CLAUDE.md` or `CLAUDE.local.md` is
+  on the launch path (see [Claude](claude-code.md#agentsmd)). Add a Project `CLAUDE.md` only when the user asks for
   one or the repository already has one; beside `AGENTS.md` it renders as an `@AGENTS.md` import
   plus only the Claude-only Sections.
 - **Local Instructions** are private to one repository checkout and machine. Their compositions live
@@ -165,13 +166,14 @@ mdmanager local status
 
 Local disable for Claude updates `.claude/settings.local.json`'s `claudeMdExcludes` list, which
 Grok ignores; its plan says how to hide the file from Grok too (see
-[Grok](grok.md#hide-a-claude-local-disable-from-grok)). Local disable for Pi writes
-`AGENTS.override.md`. Both plans show a missing common `.git/info/exclude`
+[Grok](grok.md#hide-a-claude-local-disable-from-grok)). Local disable for Pi writes an empty
+`AGENTS.override.md`, which Codex also selects, so it hides that directory's `AGENTS.md` from Codex
+too; its plan says so. Both plans show a missing common `.git/info/exclude`
 rule before confirmation and add only that rule; `--yes` still prints the plan. Restore removes the
 Git rule only when mdmanager added it, so pre-existing ignore rules remain. Because linked worktrees
 share that file, a rule another worktree's mdmanager-owned output still relies on stays, and that
-output takes ownership of it. Here, disable accepts
-`claude` or `pi`; Codex has no verified local-disable mechanism.
+output takes ownership of it. `local disable` accepts `claude` or `pi`; there is no `codex`
+value, and a Codex-only disable is not possible.
 
 To reuse a Personal Section in committed Project Instructions, copy it into
 `.mdmanager/sections/` and declare it in `project.toml`. A committed project manifest cannot

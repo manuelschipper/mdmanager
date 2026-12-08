@@ -2,8 +2,8 @@
 
 ## Product contract
 
-mdmanager manages persistent **CLAUDE.md** and **AGENTS.md** instruction-file families. Its
-awareness is broader than its ownership so Context can explain runtime-native Markdown without
+mdmanager manages persistent **CLAUDE.md** and **AGENTS.md** instruction-file families, plus
+configured Global rule targets for Grok and Antigravity. Its awareness is broader than its ownership so Context can explain runtime-native Markdown without
 taking control of it.
 
 The interfaces have separate responsibilities:

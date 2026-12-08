@@ -1,7 +1,8 @@
 # Persistent Markdown context
 
 This document records the runtime behavior mdmanager models. Product ownership remains limited to
-the `CLAUDE.md` and `AGENTS.md` families.
+the `CLAUDE.md` and `AGENTS.md` families and the configured Grok and Antigravity Global rule
+targets; see [Ownership](#ownership).
 
 ## Claude
 
@@ -11,6 +12,9 @@ Observed instruction sources:
 - user `CLAUDE.md` and rules under `~/.claude`, or `CLAUDE_CONFIG_DIR` when set
 - ancestor and project `CLAUDE.md` or `.claude/CLAUDE.md`
 - `CLAUDE.local.md`
+- project `AGENTS.md` and `.claude/AGENTS.md`, which by default load only when no unexcluded
+  `CLAUDE.md`, `.claude/CLAUDE.md`, or `CLAUDE.local.md` is on the launch path; the **Project
+  instructions** setting changes this (see `docs/claude-code.md`)
 - user and project `.claude/rules/**/*.md`
 - nested instruction files loaded when Claude works in their subtree
 
