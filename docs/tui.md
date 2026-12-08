@@ -66,7 +66,10 @@ preview; narrower ones stack it below when height permits, or show only the chai
 selects, Shift+Up/Down scrolls the preview, and Enter opens the source full-screen.
 
 Only startup sources are numbered to show load order. For Grok that is prompt order: project
-files first, then home files. Conditional rules say when they load. Warnings share one row above
+files first, then home files. For Antigravity it is also prompt order: `~/.gemini` `user_global`
+files, then plugin rules, then other rules by folder depth. Grok and Antigravity list their hook
+files under **HOOKS** after the sources, and Antigravity its plugins under **PLUGINS**; Enter shows
+a file's handlers or a plugin's rules and contents. Conditional rules say when they load. Warnings share one row above
 the sources: it shows the first warning, and Enter on it lists every warning.
 Excluded, skipped, empty, truncated, and unreadable candidates stay visible with plain-language
 reasons. Claude subfolder files form an expandable **Subfolder Instructions** group; empty groups
@@ -80,7 +83,7 @@ its last row counts the hidden ones and **a** opens every field in a scrollable 
 ## Documents
 
 Documents and previews render Markdown by default: styled headings, lists, emphasis, code, and
-links. Press **m** to switch to raw source or back; differences and Grok hook files always stay raw. The choice saves
+links. Press **m** to switch to raw source or back; differences, hook files, and plugins always stay raw. The choice saves
 as `[ui] render` in `~/.mdmanager/mdmanager.toml` and reloads after external edits. Invalid values
 keep the current mode. Rendering preserves source lines and paragraph breaks, including blank
 rows for removed delimiters, so **g** and **/** still navigate to the matching source line.
@@ -112,9 +115,11 @@ open difference.
 
 ## Automatic reload
 
-The TUI checks instruction Markdown, managed manifests and Sections, Claude and Grok rules,
-and runtime settings that affect discovery, including Grok folder trust and the repository's root
-`.gitignore`. After a disk change it recomputes status and Context, preserving
+The TUI checks instruction Markdown, managed manifests and Sections, Claude, Grok, and
+Antigravity rules, Grok and Antigravity hook files and plugin manifests, and runtime settings that
+affect discovery, including Grok and Antigravity folder trust and, for Grok, the repository's root
+`.gitignore`. Some new Antigravity files appear only on a later reload; see
+[Antigravity](antigravity.md#limits-and-warnings). After a disk change it recomputes status and Context, preserving
 the runtime, selected source, open view, and scroll position. Ordinary changes show a quiet
 **Updated from disk** message for three seconds without moving focus; a new configuration or
 deployment error opens its diagnostic. Recursive discovery reload is limited to Git worktrees.

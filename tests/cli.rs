@@ -657,6 +657,7 @@ fn bundled_docs_work_without_configuration() {
         ("context", include_str!("../docs/context.md")),
         ("claude", include_str!("../docs/claude-code.md")),
         ("codex", include_str!("../docs/codex.md")),
+        ("grok", include_str!("../docs/grok.md")),
         ("pi", include_str!("../docs/pi.md")),
         ("concepts", include_str!("../docs/concepts.md")),
         ("configuration", include_str!("../docs/configuration.md")),

@@ -52,9 +52,10 @@ or authorize Apply. The TUI has no editing or Apply mode.
 ## Ownership boundary
 
 mdmanager owns only the Project, Local, and configured Global Markdown families below. Context may
-also report Claude and Grok rules, nested files, imports, exclusions, and runtime selection as
-audit-only, and Context lists the hook files Grok runs. System prompts, memory, skills, hooks,
-commands, output styles, tools, and conversations are otherwise outside its scope.
+also report Claude, Grok, and Antigravity rules, nested files, imports, exclusions, and runtime
+selection as audit-only, and it lists the hook files Grok and Antigravity run and Antigravity's
+plugins. System prompts, memory, skills, hooks, commands, output styles, tools, and conversations
+are otherwise outside its scope.
 
 ## Choose a scope
 
@@ -162,8 +163,10 @@ mdmanager local restore RUNTIME --yes
 mdmanager local status
 ~~~
 
-Local disable for Claude updates `.claude/settings.local.json`'s `claudeMdExcludes` list. Local
-disable for Pi writes `AGENTS.override.md`. Both plans show a missing common `.git/info/exclude`
+Local disable for Claude updates `.claude/settings.local.json`'s `claudeMdExcludes` list, which
+Grok ignores; its plan says how to hide the file from Grok too (see
+[Grok](grok.md#hide-a-claude-local-disable-from-grok)). Local disable for Pi writes
+`AGENTS.override.md`. Both plans show a missing common `.git/info/exclude`
 rule before confirmation and add only that rule; `--yes` still prints the plan. Restore removes the
 Git rule only when mdmanager added it, so pre-existing ignore rules remain. Because linked worktrees
 share that file, a rule another worktree's mdmanager-owned output still relies on stays, and that

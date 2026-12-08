@@ -26,8 +26,8 @@ resolved direct imports beneath their parent. mdmanager does not adopt, compose,
 
 Codex selects one instruction candidate per directory from its configured project root through the
 launch directory. `AGENTS.override.md` precedes `AGENTS.md`, followed by configured fallback names.
-Empty candidates are skipped and the configured project-document byte limit applies across loaded
-project instructions.
+A project candidate wins even when empty; only global candidates that are empty are skipped. The
+configured project-document byte limit applies across loaded project instructions.
 
 Context reads root markers, fallback names, and the byte budget from Codex configuration only to
 explain Markdown selection. It does not manage that configuration.
@@ -52,7 +52,7 @@ directory: `.cursorrules` at the root, named files, `.claude/CLAUDE*.md`, and to
 skip files the repository's root `.gitignore` ignores. Compatibility cells remove Claude or Cursor sources. Frontmatter, `@`
 imports, and size caps do not apply. The prompt carries project files first as workspace rules and
 home files last as user rules; Context lists them in that order and warns when the same
-instructions load twice.
+instructions load twice. Context also reports the hook files Grok runs, read-only.
 
 ## Antigravity
 
@@ -62,7 +62,7 @@ every other rule by depth: `AGENTS.md`, `GEMINI.md`, and the `.agent`, `.agents`
 `_agents` folders on the walk from the Git root to the launch directory, plus
 `~/.gemini/config/rules`. Rule files need a frontmatter `trigger`; `model_decision` rules load when
 relevant. A file reached twice loads once within its dedupe set. An interactive session holds back
-workspace sources until the exact launch directory is trusted. Context reports plugins,
+workspace sources until the exact launch directory is trusted. Context reports plugins, hooks,
 manifests and trust read-only.
 
 ## Ownership
@@ -73,7 +73,7 @@ Project  root CLAUDE.md / AGENTS.md
 Local    CLAUDE.local.md / AGENTS.override.md
 ```
 
-Claude and Grok rules, imports, exclusions, ancestor files, and nested files remain
-observations.
+Claude, Grok, and Antigravity rules, imports, exclusions, hooks, plugins, ancestor files, and
+nested files remain observations.
 Only the supported Global, Project, and Local instruction-file families can be adopted. Agents make
 runtime-side configuration changes; `mdmanager context` verifies their effect.

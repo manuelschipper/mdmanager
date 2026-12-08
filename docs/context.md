@@ -46,18 +46,20 @@ mdmanager can create, adopt, compose, render, and apply only these families:
 
 - `AGENTS.md` and `CLAUDE.md`
 - `AGENTS.override.md` and `CLAUDE.local.md`
-- configured global `AGENTS.md`/`CLAUDE.md` targets
+- configured global `AGENTS.md`/`CLAUDE.md` targets, and Grok and Antigravity Global rule targets
 
 Context also observes Claude, Grok, and Antigravity rules, Antigravity plugin rules, subfolder instructions, `@` imports, and exclusions
-because they change effective Markdown context. These remain read-only. Ask the user's coding agent
+because they change effective Markdown context, and it reports Grok and Antigravity hook files and
+Antigravity plugins. These remain read-only. Ask the user's coding agent
 to configure the runtime, then run Context again or watch the open TUI reload to verify the result.
 
 ## Deliberate exclusions
 
 mdmanager does not inspect or manage system prompts, generated memory, skills, hooks, slash
 commands, output styles, prompt arguments, tool/MCP output, explicit attachments, or conversation
-state. The one exception is Grok: Context reports the hook files Grok runs, read-only. A runtime configuration file is read only to explain selection of persistent instruction
-Markdown.
+state. The exceptions are hooks for Grok and Antigravity, and Antigravity's plugin inventory:
+Context reports them read-only. A runtime configuration file is read only to explain selection of
+persistent instruction Markdown.
 
 See `mdmanager docs claude`, `mdmanager docs codex`,
 `mdmanager docs grok`, `mdmanager docs pi`, or `mdmanager docs antigravity` for runtime-specific loading and configuration

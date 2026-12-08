@@ -13,7 +13,7 @@ losing meaning or silently replacing files.
 
 ## 1. Inventory unmanaged instructions
 
-Find global Codex, Pi, and Claude files, root project `AGENTS.md`/`CLAUDE.md`, symlink
+Find global Claude, Codex, Grok, Pi, and Antigravity files, root project `AGENTS.md`/`CLAUDE.md`, symlink
 destinations, imported Markdown, Local Instructions, and installer code. Record the effective ordered
 content each runtime and machine currently receives. Distinguish canonical source fragments from
 generated output.

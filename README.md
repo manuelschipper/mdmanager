@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  Claude Code · Codex · Pi · Antigravity
+  Claude Code · Codex · Grok · Pi · Antigravity
 </p>
 
 <p align="center">

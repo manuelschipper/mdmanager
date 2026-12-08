@@ -185,8 +185,10 @@ the source full-screen in every layout. Claude
 descendant scanning has no entry cap. It skips **.git** and non-rule symlinked directories; symlinked
 Claude rule files and directories are followed. Grok Context resolves its home roots
 and every directory from the Git root to the launch directory, and lists project files before home
-files in prompt order. It does not scan descendants below the launch directory. The Grok page lists
-Grok's hook files after the instructions; Enter shows a file's handlers and contents. A runtime
+files in prompt order. It does not scan descendants below the launch directory. Antigravity Context
+lists `user_global` files, plugin rules, then other rules by depth, its prompt order. The Grok and
+Antigravity pages list hook files after the instructions, and Antigravity's page its plugins; Enter
+shows a file's handlers or a plugin's rules with the raw contents. A runtime
 switch reads no file on the input thread: `ContextUi` keeps an empty `resolving` placeholder and
 the reload worker's refresh resolves the instructions and hook files, accepted only while that
 runtime is still selected.
@@ -233,7 +235,8 @@ The TUI checks:
 
 - instruction Markdown and candidate files;
 - managed manifests and Sections;
-- Claude and Grok rules;
+- Claude, Grok, and Antigravity rules;
+- Grok and Antigravity hook files and Antigravity plugin manifests;
 - runtime settings that affect discovery or exclusion;
 - mdmanager ownership state.
 
@@ -290,6 +293,7 @@ Left/Right         previous/next Context runtime
 /                  search an open document
 g                  go to a source line
 d                  toggle a meaningful managed-target difference
+m                  switch a document between rendered and raw Markdown
 ?                  contextual help
 q or Ctrl+C        quit
 ~~~
@@ -318,4 +322,5 @@ Target arguments. The coding agent uses these CLI commands for every mutation.
 - Local ownership hashes prevent overwriting modified or external files.
 - Local write reviews include any first-use Git exclusion and are revalidated before the output or
   exclusion is changed.
-- Runtime settings are not silently edited to manage observed Claude or Grok rules or imports.
+- Runtime settings are not silently edited to manage observed Claude, Grok, or Antigravity rules,
+  imports, hooks, or plugins.

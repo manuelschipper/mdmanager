@@ -176,9 +176,11 @@ topics = dict(
 )
 groups = [
     ("Getting started", ["start", "context", "concepts", "migrate"]),
-    ("Runtimes", ["claude", "codex", "pi"]),
+    ("Runtimes", ["claude", "codex", "grok", "pi", "antigravity"]),
     ("Reference", ["configuration", "tui", "cli"]),
 ]
+# A topic left out of every group would be built but missing from the desktop sidebar.
+assert sorted(slug for _, slugs in groups for slug in slugs) == sorted(topics), "docs sidebar groups must list every topic in docs/README.md"
 
 
 def link(path, label, current):

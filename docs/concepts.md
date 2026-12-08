@@ -10,9 +10,10 @@ theme and Markdown rendering preferences.
 
 Context resolves persistent Markdown instructions from a runtime and launch directory. It shows
 which files load at startup, which may load when relevant, which candidates are not selected, and
-which Claude sources are excluded. It describes files on disk, not a running conversation.
+which sources a runtime excludes and why. It describes files on disk, not a running conversation.
 
-Claude and Grok rules and `@` imports are visible but read-only. Runtime settings are read only
+Claude, Grok, and Antigravity rules, `@` imports, and Grok and Antigravity hook files are visible
+but read-only. Runtime settings are read only
 when needed to explain why Markdown is selected or excluded.
 
 ## Ownership scopes

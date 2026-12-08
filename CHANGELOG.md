@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Grok and Antigravity guides on mdmanager.dev** — the website's documentation sidebar now links
+  the Grok and Antigravity guides, which were built but reachable only from the index, and the
+  README and homepage list Grok among the supported runtimes. The guides now describe Antigravity's
+  hooks and plugins wherever they described Grok's hooks, and `mdmanager docs` lists the runtime
+  topics in the order `context --runtime` accepts them.
 - **Cursor support removed** — mdmanager no longer models the Cursor editor, which Grok Build
   replaces: `mdmanager context --runtime cursor`, the TUI's Cursor editor runtime, `mdmanager init
   cursor`, the `.mdc` rule renderer and the `cursor` docs topic are gone. A Global catalog that
