@@ -17,8 +17,8 @@ saves on Enter, and restores the previous palette on Esc; see [TUI themes](docs/
 
 ### Managed
 
-- Global configured **CLAUDE.md** and **AGENTS.md** targets, and always-applied Cursor rule
-  targets under **.cursor/rules/**, such as **~/.cursor/rules/mdmanager.mdc**.
+- Global configured **CLAUDE.md** and **AGENTS.md** targets, and Grok and Antigravity rule
+  targets such as **~/.grok/rules/mdmanager.md**.
 - Project root **CLAUDE.md** and **AGENTS.md**.
 - Local **CLAUDE.local.md** and **AGENTS.override.md**.
 
@@ -45,7 +45,6 @@ by mdmanager so restore leaves repository-provided and pre-existing local rules 
 ### Observed read-only
 
 - Claude **.claude/rules/**/*.md**, including path-scoped rules.
-- Cursor **.cursor/rules/**/*.mdc**, including always, relevant, manual, and glob-scoped rules.
 - Grok top-level `*.md` rules in **.grok/rules**, **.claude/rules**, **.cursor/rules**, home rule
   directories, and `extra_rule_dirs`, all always applied.
 - Antigravity `AGENTS.md`/`GEMINI.md`, `rules/*.md` by `trigger`, `rules.json` entries and
@@ -184,11 +183,9 @@ Below 100 columns, Context stacks the preview below the chain when the page body
 30 rows; shorter bodies show only the chain. An empty source list has no preview. Enter opens
 the source full-screen in every layout. Claude
 descendant scanning has no entry cap. It skips **.git** and non-rule symlinked directories; symlinked
-Claude rule files and directories are followed. Cursor editor Context resolves
-`.cursor/rules/**/*.mdc`, `CLAUDE.md`, `CLAUDE.local.md`, and `AGENTS.md` from the workspace folder
-up to the filesystem root, plus `.cursorrules` at the Git root. Grok Context resolves its home roots
+Claude rule files and directories are followed. Grok Context resolves its home roots
 and every directory from the Git root to the launch directory, and lists project files before home
-files in prompt order. Neither scans descendants below the launch directory. The Grok page lists
+files in prompt order. It does not scan descendants below the launch directory. The Grok page lists
 Grok's hook files after the instructions; Enter shows a file's handlers and contents. A runtime
 switch reads no file on the input thread: `ContextUi` keeps an empty `resolving` placeholder and
 the reload worker's refresh resolves the instructions and hook files, accepted only while that
@@ -236,7 +233,7 @@ The TUI checks:
 
 - instruction Markdown and candidate files;
 - managed manifests and Sections;
-- Claude and Cursor rules;
+- Claude and Grok rules;
 - runtime settings that affect discovery or exclusion;
 - mdmanager ownership state.
 
@@ -303,7 +300,7 @@ The TUI is **mdmanager** and **mdmanager tui**. Context is independently scripta
 
 ~~~sh
 mdmanager context --runtime claude
-mdmanager context --runtime cursor
+mdmanager context --runtime grok
 mdmanager context --runtime codex --json
 ~~~
 
@@ -321,4 +318,4 @@ Target arguments. The coding agent uses these CLI commands for every mutation.
 - Local ownership hashes prevent overwriting modified or external files.
 - Local write reviews include any first-use Git exclusion and are revalidated before the output or
   exclusion is changed.
-- Runtime settings are not silently edited to manage observed Claude or Cursor rules or imports.
+- Runtime settings are not silently edited to manage observed Claude or Grok rules or imports.

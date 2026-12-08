@@ -12,7 +12,7 @@ Context resolves persistent Markdown instructions from a runtime and launch dire
 which files load at startup, which may load when relevant, which candidates are not selected, and
 which Claude sources are excluded. It describes files on disk, not a running conversation.
 
-Claude and Cursor rules and `@` imports are visible but read-only. Runtime settings are read only
+Claude and Grok rules and `@` imports are visible but read-only. Runtime settings are read only
 when needed to explain why Markdown is selected or excluded.
 
 ## Ownership scopes

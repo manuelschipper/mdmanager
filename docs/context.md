@@ -6,7 +6,6 @@ directory?"
 ```sh
 mdmanager context --runtime claude
 mdmanager context --runtime codex
-mdmanager context --runtime cursor
 mdmanager context --runtime grok
 mdmanager context --runtime pi
 mdmanager context --runtime antigravity
@@ -26,10 +25,10 @@ Context warns when the same instructions reach a runtime twice at startup, with 
 group of files. It names the files that have identical text, that contain the same Personal Sections
 from your Global catalog or Project Sections from the repository, or that share a paragraph of at
 least 40 bytes; shorter shared paragraphs, such as a one-line heading, do not count. It compares
-the text the runtime sends: rule frontmatter, which Claude, Cursor and Grok drop, does not count,
+the text the runtime sends: rule frontmatter, which Claude and Grok drop, does not count,
 and a truncated file counts only its included part. Two paths to one file, by symlink or hard
 link, load once and are not duplicates, except where the runtime reads both (a symlinked Claude
-user `CLAUDE.md`, the Cursor editor, and Antigravity's hard links and `user_global` files that a
+user `CLAUDE.md`, and Antigravity's hard links and `user_global` files that a
 rule links to). A Claude `@` import counts as the imported file loading once on its own, not as a copy of
 the file that imports it. An Antigravity `@[label](path)` include is compared as part of the file
 that includes it, as agy sends it, and the warning names the includes the repeated text came
@@ -49,7 +48,7 @@ mdmanager can create, adopt, compose, render, and apply only these families:
 - `AGENTS.override.md` and `CLAUDE.local.md`
 - configured global `AGENTS.md`/`CLAUDE.md` targets
 
-Context also observes Claude, Cursor, Grok, and Antigravity rules, Antigravity plugin rules, subfolder instructions, `@` imports, and exclusions
+Context also observes Claude, Grok, and Antigravity rules, Antigravity plugin rules, subfolder instructions, `@` imports, and exclusions
 because they change effective Markdown context. These remain read-only. Ask the user's coding agent
 to configure the runtime, then run Context again or watch the open TUI reload to verify the result.
 
@@ -60,6 +59,6 @@ commands, output styles, prompt arguments, tool/MCP output, explicit attachments
 state. The one exception is Grok: Context reports the hook files Grok runs, read-only. A runtime configuration file is read only to explain selection of persistent instruction
 Markdown.
 
-See `mdmanager docs claude`, `mdmanager docs codex`, `mdmanager docs cursor`,
+See `mdmanager docs claude`, `mdmanager docs codex`,
 `mdmanager docs grok`, `mdmanager docs pi`, or `mdmanager docs antigravity` for runtime-specific loading and configuration
 recipes.

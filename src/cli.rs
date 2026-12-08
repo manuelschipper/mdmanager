@@ -34,10 +34,10 @@ enum Command {
     },
     /// Create the Personal Section library and selected Global targets without deploying.
     #[command(
-        long_about = "Create the Personal Section library and selected Global targets without deploying.\n\nAvailable Global targets: antigravity, claude, codex, cursor, grok, pi. Pass none to create only the Personal Section library. antigravity writes the always-on rule ~/.gemini/config/rules/mdmanager.md, which agy loads in every folder; the Antigravity IDE and App document the same location. cursor writes the always-applied rule ~/.cursor/rules/mdmanager.mdc, which the Cursor editor loads for projects below HOME. grok writes the user rule ~/.grok/rules/mdmanager.md, which Grok loads in every folder."
+        long_about = "Create the Personal Section library and selected Global targets without deploying.\n\nAvailable Global targets: antigravity, claude, codex, grok, pi. Pass none to create only the Personal Section library. antigravity writes the always-on rule ~/.gemini/config/rules/mdmanager.md, which agy loads in every folder; the Antigravity IDE and App document the same location. grok writes the user rule ~/.grok/rules/mdmanager.md, which Grok loads in every folder."
     )]
     Init {
-        /// Global targets to configure: antigravity, claude, codex, cursor, grok, pi.
+        /// Global targets to configure: antigravity, claude, codex, grok, pi.
         #[arg(value_name = "GLOBAL_TARGET")]
         targets: Vec<String>,
     },
@@ -46,7 +46,7 @@ enum Command {
     Tui,
     /// Show the Markdown instruction files a runtime would load.
     Context {
-        /// Runtime to inspect: claude, codex, cursor (editor), grok, pi, or antigravity.
+        /// Runtime to inspect: claude, codex, grok, pi, or antigravity.
         #[arg(long, default_value = "claude")]
         runtime: String,
         /// Emit stable machine-readable output.

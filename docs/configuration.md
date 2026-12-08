@@ -75,11 +75,13 @@ Global requirements:
 
 - IDs use lowercase ASCII letters, digits, `-`, or `_`, and start with a letter.
 - Section paths are relative and their UTF-8 files are non-empty.
-- Target paths remain beneath home and end with `AGENTS.md` or `CLAUDE.md`, or are a `.mdc` Cursor
-  rule under `.cursor/rules/`, a `.md` Grok rule directly in `~/.grok/rules/` or
-  `$GROK_HOME/rules/`, or a `.md` Antigravity rule directly in `~/.gemini/config/rules/`. A Cursor
-  rule renders with an `alwaysApply: true` header before its title, an Antigravity rule with a
-  `trigger: always_on` header; a Grok rule renders plain Markdown.
+- Target paths remain beneath home and end with `AGENTS.md` or `CLAUDE.md`, or are a `.md` Grok
+  rule directly in `~/.grok/rules/` or `$GROK_HOME/rules/`, or a `.md` Antigravity rule directly in
+  `~/.gemini/config/rules/`. An Antigravity rule renders with a `trigger: always_on` header before
+  its title; a Grok rule renders plain Markdown.
+- mdmanager no longer supports Cursor: a `.mdc` target under `.cursor/rules/` fails validation.
+  Remove that target and its Profile entries; a rule an earlier version deployed stays on disk until
+  you delete it.
 - `~/.claude/AGENTS.md` is refused. Claude has no user-level `AGENTS.md`: it reads that file only
   as an ancestor project `.claude/AGENTS.md` for launches under home, beside `~/.claude/CLAUDE.md`,
   and Grok loads both. Use `~/.claude/CLAUDE.md`.

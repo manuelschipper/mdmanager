@@ -33,7 +33,7 @@ step "mdmanager diff laptop claude" 0.7
 mdmanager diff laptop claude >/dev/null || true
 echo
 echo "  Agent Common is in every Profile, so"
-echo "  Global Claude, Codex, Cursor and Pi are"
+echo "  Global Claude, Codex, Grok and Pi are"
 echo "  out of sync. Review them in mdmanager,"
 echo "  then tell me to apply."
 echo
@@ -51,7 +51,7 @@ echo
 echo "  Applied Profile laptop:"
 echo "    ~/.claude/CLAUDE.md"
 echo "    ~/.codex/AGENTS.md"
-echo "    ~/.cursor/rules/mdmanager.mdc"
+echo "    ~/.grok/rules/mdmanager.md"
 echo "    ~/.pi/agent/AGENTS.md"
 echo
 echo "  Commit sections/agent-common.md to your"

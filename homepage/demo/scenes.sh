@@ -72,7 +72,7 @@ type_cmd() {
   cut
 
   keys Escape; sleep 0.3; keys Escape; sleep 0.6
-  scene review "Review the difference" "One edit leaves Claude, Codex, Cursor and Pi out of sync."
+  scene review "Review the difference" "One edit leaves Claude, Codex, Grok and Pi out of sync."
   sleep 2.6
   keys Up; sleep 0.2; keys Up; sleep 0.3; keys d; sleep 3.4
   cut

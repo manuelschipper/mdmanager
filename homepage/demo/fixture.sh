@@ -3,7 +3,7 @@
 # Project, "harbor", whose CLAUDE.md imports AGENTS.md and adds one Claude-only Section.
 set -euo pipefail
 
-mkdir -p "$HOME/.mdmanager/sections" "$HOME/.claude" "$HOME/.codex" "$HOME/.cursor/rules" "$HOME/.pi/agent"
+mkdir -p "$HOME/.mdmanager/sections" "$HOME/.claude" "$HOME/.codex" "$HOME/.grok/rules" "$HOME/.pi/agent"
 cat > "$HOME/.mdmanager/mdmanager.toml" <<TOML
 [ui]
 theme = "${MDMANAGER_THEME:-gruvbox-dark}"
@@ -46,9 +46,9 @@ title = "Global Claude"
 path = "~/.codex/AGENTS.md"
 title = "Global Codex"
 
-[targets.cursor]
-path = "~/.cursor/rules/mdmanager.mdc"
-title = "Global Cursor"
+[targets.grok]
+path = "~/.grok/rules/mdmanager.md"
+title = "Global Grok"
 
 [targets.pi]
 path = "~/.pi/agent/AGENTS.md"
@@ -57,7 +57,7 @@ title = "Global Pi"
 [profiles.laptop]
 claude = ["agent-common", "claude-common", "delegation"]
 codex = ["agent-common", "delegation"]
-cursor = ["agent-common", "delegation"]
+grok = ["agent-common", "delegation"]
 pi = ["agent-common", "pi-common", "delegation"]
 
 [profiles.office]
@@ -67,7 +67,7 @@ codex = ["agent-common"]
 [profiles.hosted]
 claude = ["agent-common", "claude-common", "delegation-hosted", "hosted-ops"]
 codex = ["agent-common", "delegation-hosted", "hosted-ops"]
-cursor = ["agent-common", "delegation-hosted", "hosted-ops"]
+grok = ["agent-common", "delegation-hosted", "hosted-ops"]
 pi = ["agent-common", "pi-common", "delegation-hosted", "hosted-ops"]
 TOML
 cat > "$HOME/.mdmanager/sections/agent-common.md" <<'MD'

@@ -85,7 +85,7 @@ tag. Wait for the Release workflow to succeed before deploying the website.
 ## Re-record the demo
 
 `demo/` records the demo from a clean Docker installation with VHS. The fixture is a
-fictional Personal library with three machine Profiles over Claude, Codex, Cursor and
+fictional Personal library with three machine Profiles over Claude, Codex, Grok and
 Pi, and a `harbor` Project as Context backdrop. `scenes.sh` drives the TUI in tmux
 through five scenes and logs where each starts and ends, with its title and caption;
 `agent.sh` plays the coding-agent pane with a scripted transcript around real CLI

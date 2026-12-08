@@ -38,11 +38,6 @@ const TOPICS: &[Topic] = &[
         "../docs/codex.md"
     ),
     topic!(
-        "cursor",
-        "Understand Cursor editor instructions and Project Rules.",
-        "../docs/cursor.md"
-    ),
-    topic!(
         "grok",
         "Understand Grok instructions, gating, and compatibility cells.",
         "../docs/grok.md"

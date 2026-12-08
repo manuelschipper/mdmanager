@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  Claude Code · Codex · Cursor · Pi · Antigravity
+  Claude Code · Codex · Pi · Antigravity
 </p>
 
 <p align="center">
@@ -108,8 +108,7 @@ compositions can reuse your personal Sections across repositories.
 
 Project and Local management require a Git worktree. Runtime behavior still applies: Codex and Pi's
 `AGENTS.override.md` replaces `AGENTS.md`, while Claude's `CLAUDE.local.md` adds instructions and, by
-default, stops Claude reading `AGENTS.md`. Cursor's Global target is the rule
-`~/.cursor/rules/mdmanager.mdc`, which the Cursor editor loads for projects below your home directory.
+default, stops Claude reading `AGENTS.md`.
 
 ## Work with your coding agent
 

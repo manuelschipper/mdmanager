@@ -176,7 +176,7 @@ topics = dict(
 )
 groups = [
     ("Getting started", ["start", "context", "concepts", "migrate"]),
-    ("Runtimes", ["claude", "codex", "cursor", "pi"]),
+    ("Runtimes", ["claude", "codex", "pi"]),
     ("Reference", ["configuration", "tui", "cli"]),
 ]
 

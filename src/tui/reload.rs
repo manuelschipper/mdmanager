@@ -133,7 +133,6 @@ fn hash_all(root: &Path, hasher: &mut DefaultHasher) {
 enum WatchTree {
     ClaudeDescendants,
     ClaudeRules,
-    CursorRules,
     /// Grok's rule directories: top-level `*.md` files in any letter case, no subdirectories.
     GrokRules,
     /// Grok's `hooks/` directories: top-level `*.json` files, no subdirectories.
@@ -199,7 +198,6 @@ impl DirectoryListing {
         };
         let rule_extension = match tree {
             WatchTree::ClaudeRules | WatchTree::AntigravityRules => Some("md"),
-            WatchTree::CursorRules => Some("mdc"),
             WatchTree::GrokRules | WatchTree::GrokHooks | WatchTree::GrokPlugins => None,
             WatchTree::ClaudeDescendants => is_rule_path(directory).then_some("md"),
         };
@@ -388,7 +386,7 @@ impl WatchSignature {
     }
 }
 
-/// Names Claude, Codex, Cursor, Grok or Pi look for in the launch directory and every ancestor.
+/// Names Claude, Codex, Grok or Pi look for in the launch directory and every ancestor.
 const ANCESTOR_CANDIDATES: [&str; 12] = [
     "AGENTS.override.md",
     "AGENTS.md",
@@ -523,12 +521,6 @@ fn hash_candidates(paths: &Paths, directory: &Path, listings: &mut DirectoryList
             &mut hasher,
             |_| true,
         );
-        listings.hash_tree(
-            &ancestor.join(".cursor/rules"),
-            WatchTree::CursorRules,
-            &mut hasher,
-            |_| true,
-        );
         // Grok reads top-level Markdown rules from all three runtimes' rule directories.
         for rules in [".grok/rules", ".claude/rules", ".cursor/rules"] {
             listings.hash_tree(
@@ -563,12 +555,12 @@ fn hash_candidates(paths: &Paths, directory: &Path, listings: &mut DirectoryList
         }
     }
 
-    // A repository created or removed changes Cursor's root, Project discovery and the
+    // A repository created or removed changes Grok's project root, Project discovery and the
     // subfolder scope.
     let worktree = crate::git_worktree::worktree_root(directory).ok();
     worktree.hash(&mut hasher);
-    // Grok skips project files the worktree root's .gitignore ignores, and reads project
-    // plugins from the root.
+    // Grok reads .cursorrules from the worktree root only, skips project files the root's
+    // .gitignore ignores, and reads project plugins from the root.
     let project_root = worktree.as_deref().unwrap_or(directory);
     for name in [".cursorrules", ".gitignore"] {
         hash_file(&project_root.join(name), &mut hasher);
@@ -739,10 +731,8 @@ fn discovered_global_sources(
         // Antigravity home files.
         .filter(|runtime| *runtime != ContextRuntime::Antigravity)
         .flat_map(|runtime| {
-            // Cursor has no user instruction file; its always-applied home rules play that role.
             // Grok loads every home source it finds, named files and rules alike.
-            let every_home_source =
-                matches!(runtime, ContextRuntime::Cursor | ContextRuntime::Grok);
+            let every_home_source = runtime == ContextRuntime::Grok;
             Audit::resolve_sources(runtime, directory, paths, None)
                 .sources
                 .into_iter()
@@ -1006,6 +996,8 @@ mod tests {
             // Grok reads only top-level rules.
             ".grok/rules/nested/deep.md",
             ".cursor/rules/notes.txt",
+            // No runtime reads Cursor's own `.mdc` rules.
+            ".cursor/rules/old.mdc",
             // Runtime-like names count only where a resolver looks for them.
             ".swarmr/reviews/.cursorrules",
             ".swarmr/reviews/.mdmanager/build.log",
@@ -1631,92 +1623,6 @@ custom = ["common"]
         fs::create_dir_all(custom.parent().unwrap()).unwrap();
         fs::write(custom, "# Edited\n").unwrap();
         assert_ne!(signature(&app), before);
-    }
-
-    #[test]
-    fn watcher_discovers_new_cursor_rules() {
-        use crate::context::SourceState;
-
-        for git_repository in [false, true] {
-            let home = TempDir::new().unwrap();
-            let repository = TempDir::new().unwrap();
-            if git_repository {
-                assert!(
-                    Command::new("git")
-                        .args(["init", "-q"])
-                        .current_dir(repository.path())
-                        .status()
-                        .unwrap()
-                        .success()
-                );
-            }
-            let rules = repository.path().join(".cursor/rules");
-            fs::create_dir_all(&rules).unwrap();
-            let candidates = vec![rules.join("new.mdc")];
-            #[cfg(unix)]
-            let (_external, candidates) = {
-                use std::os::unix::fs::symlink;
-
-                let mut candidates = candidates;
-                let external = TempDir::new().unwrap();
-                fs::create_dir_all(external.path().join("existing/deep")).unwrap();
-                symlink(external.path(), rules.join("shared")).unwrap();
-                symlink(external.path(), external.path().join("existing/cycle")).unwrap();
-                candidates.push(rules.join("shared/added.mdc"));
-                candidates.push(rules.join("shared/existing/deep/new.mdc"));
-                (external, candidates)
-            };
-            let mut app = App::new_at(
-                Paths::for_home(home.path()),
-                None,
-                repository.path().to_owned(),
-            )
-            .unwrap();
-            app.select_runtime_resolved(
-                ContextRuntime::ALL
-                    .iter()
-                    .position(|runtime| *runtime == ContextRuntime::Cursor)
-                    .unwrap(),
-            );
-            let signature = |app: &App| current_watch_signature(&app.watch_input());
-            let state = |app: &App, path: &Path| {
-                app.context
-                    .audit
-                    .sources
-                    .iter()
-                    .find(|source| source.path == path)
-                    .map(|source| source.state.clone())
-            };
-            for rule in candidates {
-                for content in [
-                    Some("---\nalwaysApply: true\n---\nNew rule\n"),
-                    Some("---\nglobs: ['src/**']\n---\nChanged rule\n"),
-                    None,
-                ] {
-                    let before = signature(&app);
-                    let previous = state(&app, &rule);
-                    if let Some(content) = content {
-                        fs::write(&rule, content).unwrap();
-                    } else {
-                        fs::remove_file(&rule).unwrap();
-                    }
-                    assert_ne!(signature(&app), before, "undetected change: {rule:?}");
-                    assert_eq!(state(&app, &rule), previous);
-                    app.reload_from_disk();
-                    match content {
-                        Some(content) if content.contains("alwaysApply") => {
-                            assert_eq!(state(&app, &rule), Some(SourceState::Startup));
-                        }
-                        Some(_) => assert!(matches!(
-                            state(&app, &rule),
-                            Some(SourceState::Conditional(_))
-                        )),
-                        None => assert_eq!(state(&app, &rule), None),
-                    }
-                    assert_eq!(app.watcher.signature, signature(&app));
-                }
-            }
-        }
     }
 
     #[cfg(unix)]

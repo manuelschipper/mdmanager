@@ -32,7 +32,7 @@ Use these canonical domain terms when naming and searching. Start at the owner b
 | Atomic writes / ownership hashes | [config.rs](src/config.rs): `atomic_write` replaces, `atomic_create` refuses clobbering, and `sha256_hex` defines persisted ownership hashes. Scope owners validate authority and reviewed inputs before calling these primitives. |
 
 For runtime discovery limitations, read the relevant [Claude](docs/claude-code.md),
-[Codex](docs/codex.md), [Cursor](docs/cursor.md), [Grok](docs/grok.md), [Pi](docs/pi.md), or
+[Codex](docs/codex.md), [Grok](docs/grok.md), [Pi](docs/pi.md), or
 [Antigravity](docs/antigravity.md) guide.
 For disable/restore support read [command recipes](docs/start.md#command-recipes); for reload boundaries and
 theme behavior read [TUI](docs/tui.md). [DESIGN.md](DESIGN.md) describes module composition.

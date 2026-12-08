@@ -42,20 +42,6 @@ winning override may intentionally contribute no text. Its user directory is `~/
 Pi system prompts and other prompt machinery are outside mdmanager's discovery and management
 scope.
 
-## Cursor
-
-The Cursor editor's agent rule loader is modeled on observed, undocumented behavior. It loads
-`.cursor/rules/**/*.mdc`, `CLAUDE.md`, `CLAUDE.local.md`, and `AGENTS.md` from every directory from
-the workspace folder up to the filesystem root, plus `.cursorrules` at the Git root. It decodes
-Markdown and cuts it at 100 KiB, skips binary files, parses rule headers with its own rules, and
-attaches subfolder files on demand. Rules can load always, for matching globs, when Cursor decides
-they are relevant, or when selected manually. The editor keeps duplicates and loads the Claude
-files only when its third-party extensibility setting is on, so Context reports them as uncertain.
-
-Cursor User and Team Rules live in Cursor settings and are not inspectable as Markdown files.
-Cursor's Global target is an always-applied rule at `~/.cursor/rules/mdmanager.mdc`; Cursor has no
-Local override target. mdmanager has no Cursor CLI (`cursor-agent`) runtime.
-
 ## Grok
 
 Grok Build loads every instruction file it finds. Home sources come from `$GROK_HOME`, `~/.claude`,
@@ -82,12 +68,12 @@ manifests and trust read-only.
 ## Ownership
 
 ```text
-Global   configured CLAUDE.md / AGENTS.md Targets and Cursor rule Targets
+Global   configured CLAUDE.md / AGENTS.md Targets, Grok rule Targets and Antigravity rule Targets
 Project  root CLAUDE.md / AGENTS.md
 Local    CLAUDE.local.md / AGENTS.override.md
 ```
 
-Claude, Cursor, and Grok rules, imports, exclusions, ancestor files, and nested files remain
+Claude and Grok rules, imports, exclusions, ancestor files, and nested files remain
 observations.
 Only the supported Global, Project, and Local instruction-file families can be adopted. Agents make
 runtime-side configuration changes; `mdmanager context` verifies their effect.

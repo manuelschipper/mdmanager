@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Cursor support removed** — mdmanager no longer models the Cursor editor, which Grok Build
+  replaces: `mdmanager context --runtime cursor`, the TUI's Cursor editor runtime, `mdmanager init
+  cursor`, the `.mdc` rule renderer and the `cursor` docs topic are gone. A Global catalog that
+  still has a `.mdc` target under `.cursor/rules` now fails validation; remove that `[targets.*]`
+  table and its entry in every Profile. A rule an earlier version deployed, such as
+  `~/.cursor/rules/mdmanager.mdc`, is left on disk; delete it yourself if Cursor no longer needs
+  it. Grok's reading of `~/.cursor`, `.cursor/rules`, `.cursorrules` and Cursor hooks is unchanged.
 - **Antigravity hooks and plugins in Context** — `mdmanager context --runtime antigravity` and the
   TUI now list the hook files an Antigravity session reads (`~/.gemini/config/hooks.json`, each
   dot directory's `hooks.json` along the walk and in the `personal_customization_dir`, and each

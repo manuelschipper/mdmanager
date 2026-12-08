@@ -34,14 +34,6 @@ pub(crate) fn manifest(paths: &Paths, targets: &[String]) -> Result<String, Stri
                 "AGENTS.md",
                 "Global Pi",
             ),
-            // Cursor's agent, in the CLI and the editor, reads `.cursor/rules` in every directory up
-            // to the filesystem root, so a rule in HOME reaches it for every project below HOME.
-            "cursor" => (
-                paths.home.join(".cursor/rules"),
-                "HOME",
-                "mdmanager.mdc",
-                "Global Cursor",
-            ),
             // Grok loads every top-level rule in `$GROK_HOME/rules` in every folder.
             "grok" => (
                 grok_home(paths).join("rules"),
@@ -59,7 +51,7 @@ pub(crate) fn manifest(paths: &Paths, targets: &[String]) -> Result<String, Stri
             ),
             _ => {
                 return Err(format!(
-                    "unknown Global target {id}; expected antigravity, claude, codex, cursor, grok, or pi"
+                    "unknown Global target {id}; expected antigravity, claude, codex, grok, or pi"
                 ));
             }
         };

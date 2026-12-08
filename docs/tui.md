@@ -112,7 +112,7 @@ open difference.
 
 ## Automatic reload
 
-The TUI checks instruction Markdown, managed manifests and Sections, Claude, Cursor, and Grok rules,
+The TUI checks instruction Markdown, managed manifests and Sections, Claude and Grok rules,
 and runtime settings that affect discovery, including Grok folder trust and the repository's root
 `.gitignore`. After a disk change it recomputes status and Context, preserving
 the runtime, selected source, open view, and scroll position. Ordinary changes show a quiet

@@ -52,7 +52,7 @@ or authorize Apply. The TUI has no editing or Apply mode.
 ## Ownership boundary
 
 mdmanager owns only the Project, Local, and configured Global Markdown families below. Context may
-also report Claude and Cursor rules, nested files, imports, exclusions, and runtime selection as
+also report Claude and Grok rules, nested files, imports, exclusions, and runtime selection as
 audit-only, and Context lists the hook files Grok runs. System prompts, memory, skills, hooks,
 commands, output styles, tools, and conversations are otherwise outside its scope.
 
@@ -61,7 +61,7 @@ commands, output styles, tools, and conversations are otherwise outside its scop
 - **Project Instructions** are shared repository configuration. Their source manifest and Sections
   live under committed `.mdmanager/`; their generated root `AGENTS.md` and `CLAUDE.md` are also
   intended to be committed. Existing root files remain external until explicitly adopted.
-  `AGENTS.md` is the default: Codex, Pi, Cursor, Grok and Antigravity read it, and Claude reads it
+  `AGENTS.md` is the default: Codex, Pi, Grok and Antigravity read it, and Claude reads it
   when no `CLAUDE.md` is on the launch path. Add a Project `CLAUDE.md` only when the user asks for
   one or the repository already has one; beside `AGENTS.md` it renders as an `@AGENTS.md` import
   plus only the Claude-only Sections.
@@ -76,16 +76,15 @@ commands, output styles, tools, and conversations are otherwise outside its scop
   `CLAUDE.local.md` too unless a `.gitignore` rule ignores it, because Grok does not honour
   `.git/info/exclude`; a Local Claude composition is also a Local Grok composition.
 - **Global Instructions** are personal machine configuration. `[targets.*]` is the shared catalog.
-  Profiles compose Personal Sections into the catalog Targets they name. Cursor's Global target is
-  the rule `~/.cursor/rules/mdmanager.mdc`; see [Cursor](cursor.md#managed-files). Grok's is the
-  rule `~/.grok/rules/mdmanager.md`; see [Grok](grok.md#managed-files) for keeping Grok from also
+  Profiles compose Personal Sections into the catalog Targets they name. Grok's Global target is
+  the rule `~/.grok/rules/mdmanager.md`; see [Grok](grok.md#managed-files) for keeping Grok from also
   loading `~/.claude/CLAUDE.md`. Antigravity's is the always-on rule
   `~/.gemini/config/rules/mdmanager.md`; see [Antigravity](antigravity.md#global-target).
   Claude's is `~/.claude/CLAUDE.md`; Claude has no user-level `AGENTS.md`.
 
 Project and Local Instructions require a Git worktree. Global and Local compositions resolve
 Personal Sections through `~/.mdmanager/mdmanager.toml`; **mdmanager init [GLOBAL_TARGET...]**
-creates the library and exactly the requested Antigravity, Claude, Codex, Cursor, Grok, or Pi
+creates the library and exactly the requested Antigravity, Claude, Codex, Grok, or Pi
 targets without deploying them.
 With no targets it creates only the library.
 
@@ -182,7 +181,7 @@ checks:
 
 ~~~sh
 mdmanager context --runtime claude
-mdmanager context --runtime cursor
+mdmanager context --runtime grok
 mdmanager status
 mdmanager project check
 mdmanager docs context

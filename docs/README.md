@@ -9,7 +9,6 @@ those instructions without taking ownership of it.
 - [Context](context.md) — managed versus observed Markdown.
 - [Claude](claude-code.md) — `CLAUDE.md`, rules, imports, and exclusions.
 - [Codex](codex.md) — `AGENTS.md` discovery and overrides.
-- [Cursor](cursor.md) — editor `AGENTS.md`, `CLAUDE.md`, and `.cursor/rules/*.mdc` discovery.
 - [Grok](grok.md) — Grok Build instruction files, folder trust, and compatibility cells.
 - [Antigravity](antigravity.md) — `agy`, IDE and App Global rule, rules, plugins, and folder trust.
 - [Pi](pi.md) — instruction-file selection.

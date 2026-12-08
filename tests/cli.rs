@@ -272,51 +272,6 @@ fn init_targets_follow_runtime_directory_overrides() {
 }
 
 #[test]
-fn cursor_global_rule_deploys_and_loads_at_startup() {
-    let temp = TempDir::new().unwrap();
-    // Context walks the resolved launch directory, so HOME must use the same spelling.
-    let home = fs::canonicalize(temp.path()).unwrap();
-    assert!(mdmanager(&home, &["init", "cursor"]).status.success());
-    fs::write(
-        home.join(".mdmanager/sections/common.md"),
-        "### Common\n\nShared rule.\n",
-    )
-    .unwrap();
-    assert!(
-        mdmanager(&home, &["apply", "default", "--yes"])
-            .status
-            .success()
-    );
-    let rule = home.join(".cursor/rules/mdmanager.mdc");
-
-    // A project below HOME gets the rule from the Cursor editor's ancestor walk; Grok and
-    // Antigravity read only `.md` rules, so the Cursor rule does not reach them.
-    let repository = home.join("repo");
-    fs::create_dir_all(&repository).unwrap();
-    for runtime in ["cursor", "grok", "antigravity"] {
-        let output = mdmanager_in(
-            &home,
-            &repository,
-            &["context", "--runtime", runtime, "--json"],
-        );
-        assert!(output.status.success());
-        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        let source = json["sources"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|source| source["path"] == rule.to_str().unwrap());
-        if runtime == "cursor" {
-            let source = source.unwrap();
-            assert_eq!(source["status"], "at startup");
-            assert_eq!(source["managed"]["target"], "cursor");
-        } else {
-            assert!(source.is_none());
-        }
-    }
-}
-
-#[test]
 fn antigravity_global_rule_deploys_with_a_trigger_and_warns_past_the_size_limit() {
     let temp = TempDir::new().unwrap();
     let home = fs::canonicalize(temp.path()).unwrap();
@@ -459,7 +414,7 @@ fn grok_global_rule_deploys_and_names_the_claude_compat_fix() {
 }
 
 #[test]
-fn grok_context_lists_project_files_before_home_files_hooks_last_and_refuses_cursor_agent() {
+fn grok_context_lists_project_files_before_home_files_hooks_last_and_refuses_cursor_runtimes() {
     let temp = TempDir::new().unwrap();
     let home = fs::canonicalize(temp.path()).unwrap();
     let repository = home.join("repo");
@@ -522,17 +477,17 @@ fn grok_context_lists_project_files_before_home_files_hooks_last_and_refuses_cur
     let claude: serde_json::Value = serde_json::from_slice(&claude.stdout).unwrap();
     assert!(claude.get("hooks").is_none());
 
-    let refused = mdmanager_in(
-        &home,
-        &repository,
-        &["context", "--runtime", "cursor-agent"],
-    );
-    assert!(!refused.status.success());
-    assert!(
-        String::from_utf8(refused.stderr)
-            .unwrap()
-            .contains("cursor-agent")
-    );
+    // Neither the cursor-agent CLI nor the Cursor editor is a runtime any more.
+    for runtime in ["cursor-agent", "cursor"] {
+        let refused = mdmanager_in(&home, &repository, &["context", "--runtime", runtime]);
+        assert!(!refused.status.success(), "{runtime}");
+        assert!(
+            String::from_utf8(refused.stderr)
+                .unwrap()
+                .contains(&format!("unknown runtime {runtime};")),
+            "{runtime}"
+        );
+    }
 }
 
 #[test]
@@ -667,7 +622,7 @@ fn help_exposes_commands_targets_and_navigation_keys() {
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("Usage: mdmanager init [GLOBAL_TARGET]..."));
-    assert!(help.contains("claude, codex, cursor, grok, pi"));
+    assert!(help.contains("claude, codex, grok, pi"));
 
     let output = Command::new(env!("CARGO_BIN_EXE_mdmanager"))
         .args(["tui", "--help"])
@@ -706,7 +661,6 @@ fn bundled_docs_work_without_configuration() {
         ("concepts", include_str!("../docs/concepts.md")),
         ("configuration", include_str!("../docs/configuration.md")),
         ("cli", include_str!("../docs/cli.md")),
-        ("cursor", include_str!("../docs/cursor.md")),
         ("antigravity", include_str!("../docs/antigravity.md")),
         ("migrate", include_str!("../docs/migrate.md")),
         ("start", include_str!("../docs/start.md")),
@@ -809,67 +763,6 @@ fn context_reports_rules_imports_exclusions_and_json() {
     );
     assert!(pi.status.success());
     assert!(!String::from_utf8(pi.stdout).unwrap().contains("SYSTEM.md"));
-}
-
-#[test]
-fn cursor_context_reports_agents_and_cursor_rules() {
-    let home = TempDir::new().unwrap();
-    let repository = TempDir::new().unwrap();
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(repository.path())
-            .status()
-            .unwrap()
-            .success()
-    );
-    fs::create_dir_all(repository.path().join(".cursor/rules")).unwrap();
-    fs::write(
-        repository.path().join("AGENTS.md"),
-        "# Cursor instructions\n",
-    )
-    .unwrap();
-    fs::write(
-        repository.path().join(".cursor/rules/rust.mdc"),
-        "---\nglobs: ['**/*.rs']\nalwaysApply: false\n---\nRust rule\n",
-    )
-    .unwrap();
-
-    fs::write(
-        repository.path().join(".cursor/rules/incomplete.mdc"),
-        "---\nalwaysApply: true\npaths: ['tests/**']\n",
-    )
-    .unwrap();
-
-    let output = mdmanager_in(
-        home.path(),
-        repository.path(),
-        &["context", "--runtime", "cursor", "--json"],
-    );
-
-    assert!(output.status.success());
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(json["sources"].as_array().unwrap().iter().any(|source| {
-        source["display"] == "./.cursor/rules/incomplete.mdc"
-            && source["status"] == "excluded"
-            && source["reason"]
-                .as_str()
-                .is_some_and(|reason| !reason.is_empty())
-    }));
-    assert_eq!(json["runtime"], "cursor");
-    assert!(
-        json["summary"]
-            .as_str()
-            .is_some_and(|summary| summary.contains("User and Team Rules"))
-    );
-    assert!(json["sources"].as_array().is_some_and(|sources| {
-        sources
-            .iter()
-            .any(|source| source["display"] == "./AGENTS.md")
-            && sources
-                .iter()
-                .any(|source| source["display"] == "./.cursor/rules/rust.mdc")
-    }));
 }
 
 #[test]

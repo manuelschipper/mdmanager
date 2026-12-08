@@ -13,7 +13,7 @@ losing meaning or silently replacing files.
 
 ## 1. Inventory unmanaged instructions
 
-Find global Codex, Pi, and Claude files, Cursor rules, root project `AGENTS.md`/`CLAUDE.md`, symlink
+Find global Codex, Pi, and Claude files, root project `AGENTS.md`/`CLAUDE.md`, symlink
 destinations, imported Markdown, Local Instructions, and installer code. Record the effective ordered
 content each runtime and machine currently receives. Distinguish canonical source fragments from
 generated output.
@@ -36,7 +36,7 @@ separate. Do not copy an injected global target title into a Global Section.
 ## 3. Create and verify sources
 
 If no global source exists, `mdmanager init GLOBAL_TARGET...` creates only the selected Antigravity,
-Claude, Codex, Cursor, Grok, or Pi targets without deployment. Bare `mdmanager init` creates only the Personal Section
+Claude, Codex, Grok, or Pi targets without deployment. Bare `mdmanager init` creates only the Personal Section
 library. Edit `~/.mdmanager/mdmanager.toml` and its Sections, then run
 `mdmanager render PROFILE TARGET` for every composition. Compare each result with the resolved old
 output and explain every difference.

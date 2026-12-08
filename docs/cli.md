@@ -30,13 +30,12 @@ mdmanager local restore RUNTIME [--yes]
 ```
 
 `context`, `docs`, the TUI, and Project commands need no personal configuration. Context accepts
-`claude` (default), `codex`, `cursor` (editor), `grok`, `pi`, or `antigravity`; JSON reports the
+`claude` (default), `codex`, `grok`, `pi`, or `antigravity`; JSON reports the
 same resolution details.
 
-`init` accepts Global targets `antigravity`, `claude`, `codex`, `cursor`, `grok`, and `pi` and
+`init` accepts Global targets `antigravity`, `claude`, `codex`, `grok`, and `pi` and
 creates exactly those targets without deploying them. `antigravity` is the always-on rule
-`~/.gemini/config/rules/mdmanager.md`, which `agy` loads in every folder. `cursor` is the rule `~/.cursor/rules/mdmanager.mdc`, which the
-Cursor editor loads for projects below HOME. `grok` is the user rule `~/.grok/rules/mdmanager.md`,
+`~/.gemini/config/rules/mdmanager.md`, which `agy` loads in every folder. `grok` is the user rule `~/.grok/rules/mdmanager.md`,
 which Grok loads in every folder. `apply PROFILE` writes that Profile's targets,
 not every catalog Target. With no arguments `init` creates only the Personal Section library.
 

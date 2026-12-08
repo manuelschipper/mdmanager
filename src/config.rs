@@ -261,13 +261,7 @@ impl GlobalConfig {
                 self.target_names().collect::<Vec<_>>().join(", ")
             )
         })?;
-        let mut output = if is_cursor_rule(Path::new(&target_config.path)) {
-            // Cursor loads a rule at startup only with this header.
-            format!(
-                "---\nalwaysApply: true\n---\n\n# {}\n",
-                target_config.title.trim()
-            )
-        } else if is_antigravity_rule(
+        let mut output = if is_antigravity_rule(
             &expand_target_path(&target_config.path, &self.paths.home)?,
             &self.paths,
         ) {
@@ -303,16 +297,6 @@ impl GlobalConfig {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(crate::section::render_format_1(&contents))
     }
-}
-
-/// A Cursor rule Target: a `.mdc` file below a `.cursor/rules` directory. Only Cursor reads these,
-/// so a home-level rule reaches the Cursor editor without other runtimes, Grok included, loading it.
-pub(crate) fn is_cursor_rule(path: &Path) -> bool {
-    let components = path.components().collect::<Vec<_>>();
-    path.extension().is_some_and(|extension| extension == "mdc")
-        && components
-            .windows(2)
-            .any(|pair| pair[0].as_os_str() == ".cursor" && pair[1].as_os_str() == "rules")
 }
 
 /// A Grok rule Target: a `.md` file directly inside `~/.grok/rules` or `$GROK_HOME/rules`. Grok
@@ -439,15 +423,31 @@ fn validate_manifest(manifest: &Manifest, paths: &Paths) -> Result<(), String> {
                 target.path
             ));
         }
+        // Unsupported: Cursor. The Cursor editor runtime was removed; a `.mdc` rule target that
+        // earlier mdmanager versions deployed under `.cursor/rules` is refused, not migrated, and
+        // its deployed file is left in place.
+        if output
+            .extension()
+            .is_some_and(|extension| extension == "mdc")
+            && output
+                .components()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .any(|pair| pair[0].as_os_str() == ".cursor" && pair[1].as_os_str() == "rules")
+        {
+            return Err(format!(
+                "target {id} path {} is a Cursor rule, and mdmanager no longer supports Cursor; remove [targets.{id}] and the {id} entry of every Profile from mdmanager.toml",
+                target.path
+            ));
+        }
         if !matches!(
             output.file_name().and_then(|name| name.to_str()),
             Some("AGENTS.md" | "CLAUDE.md")
-        ) && !is_cursor_rule(&output)
-            && !is_grok_rule(&output, paths)
+        ) && !is_grok_rule(&output, paths)
             && !is_antigravity_rule(&output, paths)
         {
             return Err(format!(
-                "target {id} path must end with AGENTS.md or CLAUDE.md, or be a .mdc file under .cursor/rules, a .md file directly in ~/.grok/rules, or a .md file directly in ~/.gemini/config/rules"
+                "target {id} path must end with AGENTS.md or CLAUDE.md, or be a .md file directly in ~/.grok/rules, or a .md file directly in ~/.gemini/config/rules"
             ));
         }
         if output == paths.home.join(".claude/AGENTS.md") {
@@ -1048,6 +1048,14 @@ path = "sections/local.md"
                 "{path}"
             );
         }
+        // A Cursor rule target from an earlier version is refused by name, not as a bad path.
+        let source = VALID.replace("~/.claude/CLAUDE.md", "~/.cursor/rules/mdmanager.mdc");
+        let (_temp, cursor) = global(&source, &[("sections/common.md", "text")]);
+        let error = cursor.unwrap_err();
+        assert!(
+            error.contains("Cursor") && error.contains("[targets.claude]"),
+            "{error}"
+        );
         // Claude has no user-level AGENTS.md; it would load as a project file beside CLAUDE.md.
         let source = VALID.replace("~/.claude/CLAUDE.md", "~/.claude/AGENTS.md");
         let (_temp, claude_agents) = global(&source, &[("sections/common.md", "text")]);

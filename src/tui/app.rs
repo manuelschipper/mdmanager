@@ -986,7 +986,7 @@ impl App {
 
 fn missing_project_text(id: &str) -> String {
     format!(
-        "{} does not exist in this project.\n\nAGENTS.md is the default Project file: Codex, Pi, Cursor and Grok read it, and Claude reads it when no CLAUDE.md is on the launch path. A Project CLAUDE.md is needed only for Claude-only instructions, and then imports AGENTS.md.\n\nThe TUI does not edit instructions. Ask your coding agent to run 'mdmanager docs start', inspect the repository, and create or adopt the appropriate project instructions.",
+        "{} does not exist in this project.\n\nAGENTS.md is the default Project file: Codex, Pi, Grok and Antigravity read it, and Claude reads it when no CLAUDE.md is on the launch path. A Project CLAUDE.md is needed only for Claude-only instructions, and then imports AGENTS.md.\n\nThe TUI does not edit instructions. Ask your coding agent to run 'mdmanager docs start', inspect the repository, and create or adopt the appropriate project instructions.",
         project::target_filename(id).expect("validated Project target")
     )
 }
@@ -3620,25 +3620,21 @@ agents = ["common"]
     }
 
     #[test]
-    fn home_lists_each_unconfigured_cursor_home_rule_once() {
+    fn home_lists_each_unconfigured_grok_home_rule_once() {
         let temp = TempDir::new().unwrap();
         // Context walks the resolved launch directory, so HOME must use the same spelling.
         let home = fs::canonicalize(temp.path()).unwrap();
         let repository = home.join("repo");
         fs::create_dir_all(&repository).unwrap();
-        fs::create_dir_all(home.join(".cursor/rules")).unwrap();
-        for name in ["team.mdc", "style.mdc"] {
-            fs::write(
-                home.join(".cursor/rules").join(name),
-                "---\nalwaysApply: true\n---\nrule\n",
-            )
-            .unwrap();
+        fs::create_dir_all(home.join(".grok/rules")).unwrap();
+        for name in ["team.md", "style.md"] {
+            fs::write(home.join(".grok/rules").join(name), "rule\n").unwrap();
         }
 
         let app = App::new_at(Paths::for_home(&home), None, repository).unwrap();
 
-        for name in ["team.mdc", "style.mdc"] {
-            let rule = home.join(".cursor/rules").join(name);
+        for name in ["team.md", "style.md"] {
+            let rule = home.join(".grok/rules").join(name);
             assert_eq!(
                 app.global_sources
                     .iter()

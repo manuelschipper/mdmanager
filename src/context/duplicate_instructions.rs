@@ -82,7 +82,6 @@ pub(super) fn file_identity(path: &Path) -> FileIdentity {
 }
 
 /// A Claude or Grok rule's text without its leading `---` frontmatter, which both runtimes drop.
-/// The Cursor editor parses headers its own way (`cursor_rule_body`).
 pub(super) fn rule_without_frontmatter(content: &str) -> &str {
     let Some(header) = content
         .strip_prefix("---\n")

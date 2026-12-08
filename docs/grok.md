@@ -200,7 +200,7 @@ Cursor's matcher and field checks. When in doubt, compare with `grok inspect`.
 
   or export `GROK_CLAUDE_AGENTS_ENABLED=0`. The cell also turns off every project's
   `.claude/CLAUDE.md` and `.claude/CLAUDE.local.md`, but not a root `CLAUDE.md`.
-- Grok reads neither `~/.codex/AGENTS.md` nor the Cursor rule `~/.cursor/rules/mdmanager.mdc`.
+- Grok does not read `~/.codex/AGENTS.md`.
 - Grok loads both Project Instruction files, root `AGENTS.md` and root `CLAUDE.md`. Beside an
   `agents` target the rendered `CLAUDE.md` holds only an `@AGENTS.md` line and Claude-only
   Sections, so Grok gets each shared Section once.
