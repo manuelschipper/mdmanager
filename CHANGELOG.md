@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## mdmanager 0.6.0 — Dec 7, 2026
 
 - **Grok and Antigravity guides on mdmanager.dev** — the website's documentation sidebar now links
   the Grok and Antigravity guides, which were built but reachable only from the index, and the
