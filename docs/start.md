@@ -53,7 +53,7 @@ or authorize Apply. The TUI has no editing or Apply mode.
 
 mdmanager owns only the Project, Local, and configured Global Markdown families below. Context may
 also report Claude, Grok, and Antigravity rules, nested files, imports, exclusions, and runtime
-selection as audit-only, and it lists the hook files Grok and Antigravity run and Antigravity's
+selection as audit-only, and it lists the hooks Claude, Codex, Grok and Antigravity run and Antigravity's
 plugins. System prompts, memory, skills, hooks, commands, output styles, tools, and conversations
 are otherwise outside its scope.
 
@@ -78,15 +78,15 @@ are otherwise outside its scope.
   `CLAUDE.local.md` too unless a `.gitignore` rule ignores it, because Grok does not honour
   `.git/info/exclude`; a Local Claude composition is also a Local Grok composition.
 - **Global Instructions** are personal machine configuration. `[targets.*]` is the shared catalog.
-  Profiles compose Personal Sections into the catalog Targets they name. Grok's Global target is
-  the rule `~/.grok/rules/mdmanager.md`; see [Grok](grok.md#managed-files) for keeping Grok from also
-  loading `~/.claude/CLAUDE.md`. Antigravity's is the always-on rule
+  Profiles compose Personal Sections into the catalog Targets they name. Grok Build's Global target
+  is the Cursor rule `~/.cursor/rules/mdmanager.mdc`, which both Grok Build apps load; see
+  [Grok](grok.md#managed-files) for keeping the terminal app from also loading `~/.claude/CLAUDE.md`. Antigravity's is the always-on rule
   `~/.gemini/config/rules/mdmanager.md`; see [Antigravity](antigravity.md#global-target).
   Claude's is `~/.claude/CLAUDE.md`; Claude has no user-level `AGENTS.md`.
 
 Project and Local Instructions require a Git worktree. Global and Local compositions resolve
 Personal Sections through `~/.mdmanager/mdmanager.toml`; **mdmanager init [GLOBAL_TARGET...]**
-creates the library and exactly the requested Antigravity, Claude, Codex, Grok, or Pi
+creates the library and exactly the requested Antigravity, Claude, Codex, Grok Build, or Pi
 targets without deploying them.
 With no targets it creates only the library.
 

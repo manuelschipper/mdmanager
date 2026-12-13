@@ -20,6 +20,7 @@ use super::antigravity::{
 };
 use super::antigravity_hooks::{ANTIGRAVITY_HOOK_FILE, antigravity_hook_names};
 use super::display_path;
+use super::hook_report::RuntimeHooks;
 use crate::config::Paths;
 
 /// One plugin folder Antigravity found, as the plugin inventory reports it.
@@ -41,10 +42,23 @@ pub(crate) struct AntigravityPluginReport {
     pub(crate) rules: Vec<AntigravityPluginRule>,
     /// Folder names under `skills/` that hold a `SKILL.md`.
     pub(crate) skills: Vec<String>,
-    /// The hook names its root `hooks.json` declares.
+    /// The hook names its root `hooks.json` declares, as written there. Views name each hook as
+    /// the hook grid does through `declared_hooks`.
     pub(crate) hook_names: Vec<String>,
     /// The manifest's text, empty for a folder without one.
     pub(crate) content: Arc<str>,
+}
+
+/// One hook a plugin's root `hooks.json` declares, named both ways.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct AntigravityPluginHook {
+    /// The key the plugin's `hooks.json` declares it under.
+    pub(crate) name: String,
+    /// The hook grid's label for it, or `name` when the hook report does not show the hook.
+    pub(crate) label: String,
+    /// The label with `name` added where it differs, such as
+    /// `audit-shuttle (Antigravity: plugin-local)`: the inventory's Hooks row.
+    pub(crate) listed: String,
 }
 
 /// One rule file of a plugin, with what its trigger contributes at startup.
@@ -64,10 +78,35 @@ impl AntigravityPluginReport {
         if self.excluded.is_none() { "on" } else { "off" }
     }
 
+    /// The hooks its root `hooks.json` declares, in file order, each labeled by the hook grid
+    /// row `hooks` (Antigravity's column of the hook report) puts it in, so a hook found in the
+    /// plugin inventory is found by the same name in the grid and in `status`.
+    pub(crate) fn declared_hooks(
+        &self,
+        hooks: Option<&RuntimeHooks>,
+    ) -> Vec<AntigravityPluginHook> {
+        let path = self.directory.join(ANTIGRAVITY_HOOK_FILE);
+        self.hook_names
+            .iter()
+            .map(|name| {
+                let hook = hooks.and_then(|hooks| hooks.declared_hook(&path, name));
+                AntigravityPluginHook {
+                    name: name.clone(),
+                    label: hook.map_or_else(|| name.clone(), |hook| hook.label()),
+                    listed: hook
+                        .map_or_else(|| name.clone(), |hook| hook.label_with_runtime_name(name)),
+                }
+            })
+            .collect()
+    }
+
     /// The inventory as labeled rows: how agy found it, its state and why, import origin, rules
-    /// with their triggers, skills and hook names. Context's text output and the TUI show the
-    /// same rows.
-    pub(crate) fn inventory_rows(&self) -> Vec<(&'static str, String)> {
+    /// with their triggers, skills and hooks, named as `declared_hooks` names them. Context's
+    /// text output and the TUI show the same rows.
+    pub(crate) fn inventory_rows(
+        &self,
+        hooks: Option<&RuntimeHooks>,
+    ) -> Vec<(&'static str, String)> {
         let mut rows = vec![
             ("Found", self.route.clone()),
             (
@@ -95,8 +134,16 @@ impl AntigravityPluginReport {
         if !self.skills.is_empty() {
             rows.push(("Skills", self.skills.join(", ")));
         }
-        if !self.hook_names.is_empty() {
-            rows.push(("Hooks", self.hook_names.join(", ")));
+        let declared = self.declared_hooks(hooks);
+        if !declared.is_empty() {
+            rows.push((
+                "Hooks",
+                declared
+                    .iter()
+                    .map(|hook| hook.listed.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ));
         }
         rows
     }

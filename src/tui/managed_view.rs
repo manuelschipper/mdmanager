@@ -39,7 +39,7 @@ pub(super) fn render_managed(
         Ok(workspace) => workspace,
         Err(error) => {
             let error = if matches!(reference, ManagedRef::Global { .. }) {
-                global_diagnostic_text(&error)
+                global_diagnostic_text(&error, None)
             } else {
                 error
             };

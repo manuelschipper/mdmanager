@@ -2,6 +2,8 @@
 mod context_view;
 #[path = "document.rs"]
 mod document;
+#[path = "hooks_view.rs"]
+mod hooks_view;
 #[path = "inspection.rs"]
 mod inspection;
 #[path = "library_view.rs"]
@@ -10,20 +12,23 @@ mod library_view;
 mod managed_view;
 #[path = "markdown.rs"]
 mod markdown;
+#[path = "markdown_prefix.rs"]
+mod markdown_prefix;
 #[path = "overview.rs"]
 mod overview;
 #[path = "reload.rs"]
 mod reload;
 
 use self::context_view::{
-    ContextEntry, ContextViewInput, SourceAbout, context_entries, context_report_item,
-    context_warnings_text, render_context, render_source,
+    ContextEntry, ContextRowKey, ContextViewInput, SourceAbout, context_entries,
+    context_report_item, context_warnings_text, render_context, render_source,
 };
 use self::document::{
     COMPACT_WIDTH, DocumentState, InfoLayout, LinePrompt, SearchPrompt, bounded, bounded_around,
     handle_line_prompt_key, handle_search_key, info_panel_geometry, relative_message,
     render_document, render_info, render_line_prompt, render_search, truncate_start,
 };
+use self::hooks_view::{HooksViewInput, hook_cell_preview, hook_problems_text, render_hooks};
 use self::inspection::{
     HomeItem, InstructionInspection, ManagedRef, external_file_about, global_diagnostic_text,
     managed_workspace,
@@ -40,8 +45,8 @@ use self::overview::{
     home_target_reference, render_home,
 };
 use self::reload::{
-    DirectoryListings, Observations, RefreshNotice, RefreshRequest, ReloadWatcher, WatchInput,
-    WatchSignature,
+    DirectoryListings, Observations, RefreshNotice, RefreshRequest, Refreshed, ReloadWatcher,
+    WatchInput, WatchSignature,
 };
 use super::context_ui;
 use super::{ACTIVE_THEME, activate_theme, active_theme, reset_theme};
@@ -59,7 +64,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 
 use super::context_ui::ContextUi;
 use crate::config::{self, GlobalConfig, Paths, target_display_name};
-use crate::context::{ContextRuntime, ContextSource};
+use crate::context::{ContextRuntime, ContextSource, display_path};
 use crate::git_worktree::Topology;
 use crate::local::{self, LocalRepository};
 use crate::project::{self, Workspace};
@@ -70,9 +75,17 @@ const PAGE_LINES: u16 = 8;
 // Queued input is applied for at most this long before the next draw, so a long
 // burst still shows progress.
 const INPUT_BUDGET: Duration = Duration::from_millis(50);
-// How long the session waits for input between draws while a worker result is outstanding,
-// and how long a runtime switch waits for its audit before drawing the checking state.
+// The animation frame: the intro and the scan spinner draw at most once per frame, and a runtime
+// switch waits this long for its audit before drawing the checking state.
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+// How long the session waits for input while a worker result is outstanding. Worker results
+// arrive on channels `event::poll` cannot wait on; waiting a whole frame instead would add up to
+// a frame to each result, twice for a switch to Claude (its audit, then its subfolder scan). That
+// frame quantization made switch times bimodal: a few milliseconds of real difference, such as
+// which runtime was visited before, moved a switch to Claude by a whole frame. It was mistaken for
+// Grok Build desktop work outliving the switch, but traces showed no such work. The loop polls this
+// fast only while a result is outstanding; idle, it waits `IDLE_POLL_INTERVAL`.
+const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(2);
 // How long the session waits for input between draws while no worker result is outstanding.
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const INTRO_DURATION: Duration = Duration::from_millis(1800);
@@ -138,6 +151,8 @@ enum View {
     GlobalProfile(String),
     Context,
     Source,
+    /// The hook grid: every hook in every runtime whose hooks mdmanager models.
+    Hooks,
 }
 
 struct RuntimePicker {
@@ -165,6 +180,11 @@ struct App {
     context: ContextUi,
     context_entry_index: usize,
     context_nested_expanded: bool,
+    // The Hooks page's selected cell: a row of `HookReport::rows` and a runtime column.
+    hooks_row: usize,
+    hooks_column: usize,
+    // Whether the Hooks page drew the selected cell's preview beside or below the grid.
+    hooks_preview: bool,
     view: View,
     // Each entry keeps the parent view together with its list cursor so going
     // back restores the selection, not just the screen.
@@ -203,13 +223,26 @@ impl App {
             watch: self.watch_input(),
             runtime: self.context.audit.runtime,
             document_paths: self.document_paths(),
+            hook_report: self.inspection.hook_report.clone(),
         }
+    }
+
+    /// The Global manifest's displayed path while the manifest is refused or absent.
+    fn refused_manifest(&self) -> Option<String> {
+        self.global.is_none().then(|| {
+            display_path(
+                &self.paths.config,
+                &self.paths,
+                &self.inspection.context.directory,
+            )
+        })
     }
 
     fn overview_input(&self) -> OverviewInput<'_> {
         OverviewInput {
             global: &self.global,
             global_active_profile: &self.global_active_profile,
+            global_error: &self.global_error,
             global_sources: &self.global_sources,
             inspection: &self.inspection,
             is_home: matches!(self.view, View::Home),
@@ -311,6 +344,8 @@ impl App {
                 global_error,
                 &[],
                 &baseline,
+                // The reload worker resolves hooks after startup, so Home draws first.
+                None,
             )
         });
         let mut context = ContextUi::new(paths.clone(), inspection.context.clone());
@@ -324,7 +359,13 @@ impl App {
                 } else {
                     "Global Instructions unavailable".into()
                 },
-                text: global_diagnostic_text(error),
+                text: global_diagnostic_text(
+                    error,
+                    global
+                        .is_none()
+                        .then(|| display_path(&paths.config, &paths, &directory))
+                        .as_deref(),
+                ),
             });
         Ok(Self {
             inspection,
@@ -340,6 +381,9 @@ impl App {
             context,
             context_entry_index: 0,
             context_nested_expanded: false,
+            hooks_row: 0,
+            hooks_column: 0,
+            hooks_preview: false,
             view,
             history: Vec::new(),
             home_index: 0,
@@ -478,8 +522,8 @@ impl App {
         }
     }
 
-    // The selected Context source or hook file path, or whether the nested-files row is selected.
-    fn context_selection(&self) -> (Option<PathBuf>, bool) {
+    // The selected Context row's key, or whether the nested-files row is selected.
+    fn context_selection(&self) -> (Option<ContextRowKey>, bool) {
         let entries = context_entries(&self.inspection.context, self.context_nested_expanded);
         match entries.get(self.context_entry_index) {
             Some(ContextEntry::Source(index)) => (
@@ -487,32 +531,33 @@ impl App {
                     .context
                     .sources
                     .get(*index)
-                    .map(|source| source.path.clone()),
+                    .map(|source| ContextRowKey::Path(source.path.clone())),
                 false,
             ),
             Some(ContextEntry::Nested) => (None, true),
             // Warnings sit first, where an unmatched selection returns.
             Some(ContextEntry::Warnings) | None => (None, false),
             Some(entry) => (
-                context_report_item(&self.inspection.context, *entry, &self.paths)
-                    .map(|item| item.path.to_owned()),
+                context_report_item(&self.inspection.context, *entry).map(|item| item.key),
                 false,
             ),
         }
     }
 
-    fn restore_context_selection(&mut self, (selected, was_nested): (Option<PathBuf>, bool)) {
+    fn restore_context_selection(&mut self, (selected, was_nested): (Option<ContextRowKey>, bool)) {
         self.context_entry_index = selected
-            .and_then(|path| {
+            .and_then(|key| {
                 context_entries(&self.inspection.context, self.context_nested_expanded)
                     .iter()
                     .position(|entry| match entry {
                         ContextEntry::Source(index) => {
-                            self.inspection.context.sources[*index].path == path
+                            key == ContextRowKey::Path(
+                                self.inspection.context.sources[*index].path.clone(),
+                            )
                         }
                         ContextEntry::Warnings | ContextEntry::Nested => false,
-                        entry => context_report_item(&self.inspection.context, *entry, &self.paths)
-                            .is_some_and(|item| item.path == path),
+                        entry => context_report_item(&self.inspection.context, *entry)
+                            .is_some_and(|item| item.key == key),
                     })
             })
             .or_else(|| {
@@ -527,12 +572,89 @@ impl App {
             .unwrap_or(0);
     }
 
+    // The selected Hooks cell's hook label and runtime, which a refresh selects again.
+    fn hooks_selection(&self) -> Option<(String, ContextRuntime)> {
+        let report = self.inspection.hook_report.as_ref()?;
+        let runtime = report.runtimes.get(self.hooks_column)?.runtime;
+        let label = report.rows().get(self.hooks_row)?.label.clone();
+        Some((label, runtime))
+    }
+
+    fn restore_hooks_selection(&mut self, selection: Option<(String, ContextRuntime)>) {
+        let Some(report) = self.inspection.hook_report.as_ref() else {
+            return;
+        };
+        let rows = report.rows();
+        if let Some((label, runtime)) = selection {
+            if let Some(row) = rows.iter().position(|row| row.label == label) {
+                self.hooks_row = row;
+            }
+            if let Some(column) = report
+                .runtimes
+                .iter()
+                .position(|hooks| hooks.runtime == runtime)
+            {
+                self.hooks_column = column;
+            }
+        }
+        self.hooks_row = self.hooks_row.min(rows.len().saturating_sub(1));
+        self.hooks_column = self
+            .hooks_column
+            .min(report.runtimes.len().saturating_sub(1));
+    }
+
+    fn accept_hook_report(&mut self, report: Arc<crate::context::hook_report::HookReport>) {
+        let selection = self.hooks_selection();
+        let selected_context = self.context_selection();
+        // The startup audit has no hooks yet: its runtime's column of this report gives them,
+        // so the Context page labels each hook as the Hooks grid does. A resolving runtime
+        // switch takes them from the audit the reload worker returns instead.
+        if !self.context.resolving {
+            self.context.audit.add_report_hooks(&report);
+            self.inspection.context.add_report_hooks(&report);
+        }
+        self.inspection.hook_report = Some(report);
+        self.restore_hooks_selection(selection);
+        self.restore_context_selection(selected_context);
+    }
+
+    fn move_hooks_selection(&mut self, rows: isize, columns: isize) {
+        let Some(report) = self.inspection.hook_report.as_ref() else {
+            return;
+        };
+        let last_row = report.rows().len().saturating_sub(1);
+        let last_column = report.runtimes.len().saturating_sub(1);
+        self.hooks_row = self.hooks_row.saturating_add_signed(rows).min(last_row);
+        self.hooks_column = self
+            .hooks_column
+            .saturating_add_signed(columns)
+            .min(last_column);
+        self.document.scroll = 0;
+    }
+
+    fn open_hooks_cell(&mut self) {
+        let Some(preview) = self
+            .inspection
+            .hook_report
+            .as_ref()
+            .and_then(|report| hook_cell_preview(report, self.hooks_row, self.hooks_column))
+        else {
+            return;
+        };
+        self.open(View::Info {
+            kind: DiagnosticKind::Labeled,
+            title: preview.title,
+            text: format!("{}\n\nContents\n\n{}", preview.summary, preview.content),
+        });
+    }
+
     // Accepting a refresh replaces the Context audit and drops any running Claude
     // descendant scan's receiver, so a scan of older inputs cannot publish.
     fn accept_observations(&mut self, observations: Observations, notify_reload: bool) {
         let previous_global_error = self.global_error.clone();
         let selected_home = self.home_items().get(self.home_index).map(home_item_key);
         let selected_context = self.context_selection();
+        let selected_hooks = self.hooks_selection();
         let selected_managed_section = match &self.view {
             View::Managed(reference) => managed_workspace(&self.inspection.managed, reference)
                 .ok()
@@ -599,6 +721,7 @@ impl App {
         self.source_about = None;
         self.observe_open_documents();
         self.restore_context_selection(selected_context);
+        self.restore_hooks_selection(selected_hooks);
         if let Some(key) = selected_home {
             self.home_index = self
                 .home_items()
@@ -669,7 +792,7 @@ impl App {
                     } else {
                         "Global Instructions unavailable".into()
                     },
-                    text: global_diagnostic_text(&error),
+                    text: global_diagnostic_text(&error, self.refused_manifest().as_deref()),
                 });
             } else if matches!(
                 &self.view,
@@ -736,10 +859,15 @@ impl App {
     fn poll_reload_within(&mut self, wait: Duration) -> bool {
         let refreshed = self.watcher.poll(self.context.audit.runtime, wait);
         let accepted = refreshed.is_some();
-        if let Some(refreshed) = refreshed {
-            self.accept_observations(refreshed.observations, refreshed.notify);
+        match refreshed {
+            Some(Refreshed::Observations {
+                observations,
+                notify,
+            }) => self.accept_observations(*observations, notify),
+            Some(Refreshed::HookReport(report)) => self.accept_hook_report(report),
+            None => {}
         }
-        if self.watcher.due() {
+        if self.watcher.due_with(self.inspection.hook_report.is_none()) {
             let request = self.refresh_request();
             self.watcher.start(request);
         }
@@ -802,13 +930,8 @@ impl App {
                 self.open(View::Source);
             }
             Some(ContextEntry::Nested) => self.context_nested_expanded ^= true,
-            Some(
-                entry @ (ContextEntry::GrokHook(_)
-                | ContextEntry::AntigravityHook(_)
-                | ContextEntry::AntigravityPlugin(_)),
-            ) => {
-                let Some(item) = context_report_item(&self.inspection.context, entry, &self.paths)
-                else {
+            Some(entry @ (ContextEntry::Hook(_) | ContextEntry::AntigravityPlugin(_))) => {
+                let Some(item) = context_report_item(&self.inspection.context, entry) else {
                     return;
                 };
                 let view = View::Info {
@@ -997,7 +1120,7 @@ fn missing_local_text(target: local::ManagedTarget) -> String {
             "When created, it becomes the selected project instruction file for Pi and Codex instead of AGENTS.md."
         }
         local::ManagedTarget::Claude => {
-            "When created, Claude loads it after CLAUDE.md as additive project instructions. Grok loads it too unless a .gitignore rule ignores it: Grok does not honour the .git/info/exclude rule that keeps it out of Git."
+            "When created, Claude loads it after CLAUDE.md as additive project instructions. Grok Build loads it too unless a .gitignore rule ignores it: Grok Build does not honour the .git/info/exclude rule that keeps it out of Git."
         }
     };
     format!(
@@ -1041,6 +1164,7 @@ pub(crate) fn run(
 
 fn session(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::Result<()> {
     let mut redraw = true;
+    let mut drawn_at = Instant::now();
     loop {
         redraw |= app.poll_intro();
         redraw |= app.poll_context_scan();
@@ -1051,14 +1175,13 @@ fn session(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::R
         }
         redraw |= app.poll_message();
         redraw |= app.document.expire_highlight();
-        if redraw || app.animating() {
+        if redraw || app.animating() && drawn_at.elapsed() >= FRAME_INTERVAL {
             terminal.draw(|frame| render(frame, app))?;
             redraw = false;
+            drawn_at = Instant::now();
         }
-        // Worker results arrive on channels this poll cannot wait on, so the session checks them
-        // every frame while one is outstanding instead of after the idle timeout.
         let timeout = if app.awaiting_worker() {
-            FRAME_INTERVAL
+            WORKER_POLL_INTERVAL
         } else {
             IDLE_POLL_INTERVAL
         };
@@ -1115,6 +1238,16 @@ enum SessionAction {
     Quit,
 }
 
+/// Scrolls the document down by `rows`. Reaching the end of the rows laid out so far,
+/// short of the document's end, asks for a layout before the next key.
+fn scroll_document_down(app: &mut App, rows: u16) -> SessionAction {
+    if app.document.scroll_down(rows) {
+        SessionAction::Continue
+    } else {
+        SessionAction::Scrolled
+    }
+}
+
 fn handle_key(app: &mut App, key: KeyEvent) -> SessionAction {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return SessionAction::Quit;
@@ -1157,14 +1290,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> SessionAction {
     if key.modifiers.contains(KeyModifiers::SHIFT)
         && matches!(key.code, KeyCode::Up | KeyCode::Down)
     {
-        app.document.scroll = if key.code == KeyCode::Down {
-            app.document
-                .scroll
-                .saturating_add(PAGE_LINES)
-                .min(app.document.max_scroll)
-        } else {
-            app.document.scroll.saturating_sub(PAGE_LINES)
-        };
+        if key.code == KeyCode::Down {
+            return scroll_document_down(app, PAGE_LINES);
+        }
+        app.document.scroll = app.document.scroll.saturating_sub(PAGE_LINES);
         return SessionAction::Scrolled;
     }
     match key.code {
@@ -1197,6 +1326,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> SessionAction {
             match &app.view {
                 View::Home => app.home_index = app.home_index.saturating_sub(1),
                 View::Context => app.move_context_selection(false),
+                View::Hooks => app.move_hooks_selection(-1, 0),
                 View::Managed(_) | View::LibraryBrowser | View::GlobalProfile(_) => {
                     app.section_index = app.section_index.saturating_sub(1);
                     app.document.scroll = 0;
@@ -1215,6 +1345,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> SessionAction {
                         (app.home_index + 1).min(app.home_items().len().saturating_sub(1));
                 }
                 View::Context => app.move_context_selection(true),
+                View::Hooks => app.move_hooks_selection(1, 0),
                 View::Managed(reference) => {
                     let len = managed_workspace(&app.inspection.managed, reference)
                         .map_or(1, |workspace| workspace.sections.len() + 1);
@@ -1234,15 +1365,31 @@ fn handle_key(app: &mut App, key: KeyEvent) -> SessionAction {
                     app.section_index = (app.section_index + 1).min(len.saturating_sub(1));
                     app.document.scroll = 0;
                 }
-                _ => {
-                    app.document.scroll = app
-                        .document
-                        .scroll
-                        .saturating_add(1)
-                        .min(app.document.max_scroll);
-                    return SessionAction::Scrolled;
-                }
+                _ => return scroll_document_down(app, 1),
             }
+            SessionAction::Continue
+        }
+        KeyCode::Char('p') if matches!(app.view, View::Hooks) => {
+            if let Some(text) = app
+                .inspection
+                .hook_report
+                .as_deref()
+                .and_then(hook_problems_text)
+            {
+                app.open(View::Info {
+                    kind: DiagnosticKind::General,
+                    title: "Hook problems".into(),
+                    text,
+                });
+            }
+            SessionAction::Continue
+        }
+        KeyCode::Left if matches!(app.view, View::Hooks) => {
+            app.move_hooks_selection(0, -1);
+            SessionAction::Continue
+        }
+        KeyCode::Right if matches!(app.view, View::Hooks) => {
+            app.move_hooks_selection(0, 1);
             SessionAction::Continue
         }
         KeyCode::Left if matches!(app.view, View::Context | View::Source) => {
@@ -1457,6 +1604,7 @@ fn enter(app: &mut App) {
     match app.view.clone() {
         View::Home => enter_home(app),
         View::Context => app.open_context_entry(),
+        View::Hooks => app.open_hooks_cell(),
         View::Managed(reference) => {
             if app.section_index == 0 {
                 app.open(View::ManagedDocument(reference));
@@ -1537,6 +1685,7 @@ fn enter_home(app: &mut App) {
     };
     match item {
         HomeItem::Context => app.open(View::Context),
+        HomeItem::Hooks => app.open(View::Hooks),
         HomeItem::ProjectInvalid => app.open(View::Info {
             kind: DiagnosticKind::General,
             title: "Invalid project configuration".into(),
@@ -1609,7 +1758,7 @@ fn enter_home(app: &mut App) {
             text: app
                 .global_error
                 .clone()
-                .map(|error| global_diagnostic_text(&error))
+                .map(|error| global_diagnostic_text(&error, app.refused_manifest().as_deref()))
                 .unwrap_or_else(|| "Global configuration is invalid".into()),
         }),
         HomeItem::GlobalSetup => app.open(View::Info {
@@ -1619,14 +1768,30 @@ fn enter_home(app: &mut App) {
         }),
         HomeItem::GlobalExternal(index) => {
             if let Some((runtime, source)) = app.global_sources.get(index) {
+                // An owned file keeps its Home row's name: the recorded target's.
+                let name = app
+                    .inspection
+                    .owned_global_file(&source.path)
+                    .map_or_else(|| runtime.label().to_owned(), |owned| owned.name.clone());
                 app.open(View::File {
-                    title: format!("{} · {}", runtime.label(), source.display),
+                    title: format!("{name} · {}", source.display),
                     path: source.path.clone(),
                     about: format!(
                         "Runtime: {}\n{}",
                         runtime.label(),
                         "Global instruction file"
                     ),
+                });
+            }
+        }
+        HomeItem::GlobalOwned(index) => {
+            if let Some(file) = app.inspection.global_owned_files.get(index) {
+                let display =
+                    display_path(&file.path, &app.paths, &app.inspection.context.directory);
+                app.open(View::File {
+                    title: format!("{} · {display}", file.name),
+                    path: file.path.clone(),
+                    about: "Global file".into(),
                 });
             }
         }
@@ -1644,6 +1809,17 @@ fn enter_home(app: &mut App) {
                 });
             }
         }
+        // With a refused manifest and no Project there is nothing to browse; the row explains.
+        HomeItem::Library if app.global.is_none() && app.project.is_none() => {
+            app.open(View::Info {
+                kind: DiagnosticKind::Global,
+                title: "Personal library unavailable".into(),
+                text: app.global_error.clone().map_or_else(
+                    || "Global configuration is unavailable".into(),
+                    |error| global_diagnostic_text(&error, app.refused_manifest().as_deref()),
+                ),
+            });
+        }
         HomeItem::Library => app.open(View::LibraryBrowser),
     }
 }
@@ -1653,6 +1829,7 @@ fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.message_drawn = false;
     app.scan_result_draw = ScanResultDraw::Hidden;
     app.document.hide_highlight();
+    app.document.reset_partial_scroll_limit();
     frame.render_widget(
         Block::default().style(
             Style::new()
@@ -1841,6 +2018,7 @@ fn render_page(
                 &OverviewInput {
                     global: &app.global,
                     global_active_profile: &app.global_active_profile,
+                    global_error: &app.global_error,
                     global_sources: &app.global_sources,
                     inspection: &app.inspection,
                     is_home: true,
@@ -1947,6 +2125,18 @@ fn render_page(
         View::LibraryBrowser | View::GlobalProfile(_) => {
             unreachable!("Library views use focus panels")
         }
+        View::Hooks => {
+            app.hooks_preview = render_hooks(
+                frame,
+                &HooksViewInput {
+                    report: app.inspection.hook_report.as_deref(),
+                    row: app.hooks_row,
+                    column: app.hooks_column,
+                },
+                &mut app.document,
+                body,
+            );
+        }
         View::Context | View::Source => {
             app.scan_result_draw = ScanResultDraw::Visible;
             let input = ContextViewInput {
@@ -2051,6 +2241,14 @@ fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
         View::LibraryBrowser => "Profiles & Sections".into(),
         View::GlobalProfile(profile) => format!("Global Profile {profile}"),
         View::Context => format!("Context · {}", app.inspection.context.runtime.label()),
+        View::Hooks => format!(
+            "Hooks · {}",
+            display_path(
+                &app.inspection.context.directory,
+                &app.paths,
+                Path::new("/\0")
+            )
+        ),
         View::Source => app.selected_source().map_or_else(
             || "Context · Source".into(),
             |source| source.display.clone(),
@@ -2200,6 +2398,31 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
             );
         }
         View::Source => "↑↓ scroll   ⇧↑/⇧↓ page   g line   / search   r runtime   esc back",
+        View::Hooks => {
+            let problems = if app
+                .inspection
+                .hook_report
+                .as_deref()
+                .is_some_and(|report| !report.problems().is_empty())
+            {
+                "   p problems"
+            } else {
+                ""
+            };
+            let preview = if app.hooks_preview {
+                "   ⇧↑/⇧↓ preview"
+            } else {
+                ""
+            };
+            return render_footer_line(
+                frame,
+                app,
+                area,
+                &format!(
+                    "↑↓ hook   ←→ runtime   enter open{preview}{problems}   esc back   ? help"
+                ),
+            );
+        }
         View::File { .. } | View::SectionDocument { .. } => {
             "↑↓ scroll   ⇧↑/⇧↓ page   g line   / search   esc back"
         }
@@ -2248,7 +2471,7 @@ fn render_help(frame: &mut Frame<'_>, app: &App, screen: Rect) -> Rect {
         View::Home => (
             "Overview".into(),
             format!(
-                "WHAT THIS PAGE SHOWS\nThe overview separates what a runtime loads from Project, Local, and Global instruction files. Library contains reusable Profiles and Sections.\n\nHOW MDMANAGER WORKS\nContext explains existing Markdown. Managed views compare composed Markdown with files on disk.\n\n{workflow}"
+                "WHAT THIS PAGE SHOWS\nThe overview separates what a runtime loads from Project, Local, and Global instruction files. Hooks shows whether each hook runs here, in every runtime. Library contains reusable Profiles and Sections.\n\nHOW MDMANAGER WORKS\nContext explains existing Markdown. Managed views compare composed Markdown with files on disk.\n\n{workflow}"
             ),
         ),
         View::Context => (
@@ -2256,6 +2479,12 @@ fn render_help(frame: &mut Frame<'_>, app: &App, screen: Rect) -> Rect {
             format!(
                 "WHAT THIS PAGE SHOWS\nContext predicts the persistent Markdown {} loads from this directory.\n\nHOW TO READ IT\nNumbered sources load at startup. Conditional sources load only for matching paths. Excluded or skipped candidates remain visible with their reason.\n\n{workflow}",
                 app.inspection.context.runtime.label()
+            ),
+        ),
+        View::Hooks => (
+            "Hooks".into(),
+            format!(
+                "WHAT THIS PAGE SHOWS\nWhether each hook runs in this folder, in every runtime whose hooks mdmanager models: one row per hook, one column per runtime.\n\nHOW TO READ IT\nEach cell shows the worst status of the hook's copies in that runtime. A dash means the runtime does not have that hook; none means it has no hooks at all. Each problem below the grid names the hook, the runtime, the reason and the fix; p lists every problem. Enter opens the selected cell: its problems, each copy, and the files that register it.\n\nOWNERSHIP\nmdmanager only reads hooks. Ask your coding agent to make the fix; this page reloads from disk.\n\n{workflow}"
             ),
         ),
         View::Source => (
@@ -2738,10 +2967,13 @@ mod tests {
             KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
         );
         assert!(app.picker.is_some());
-        handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
-        );
+        // `p` alone also matches Grok Build desktop.
+        for character in ['p', 'i'] {
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+            );
+        }
         let picker = draw(&mut app);
         assert!(picker.contains("mdmanager · Context Runtime"));
         assert!(picker.contains("Pi"));
@@ -3034,7 +3266,7 @@ mod tests {
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         fs::write(&target, "# Before deployment\n").unwrap();
         let report = deploy::apply(global, "default", None, true, true).unwrap();
-        assert!(report.iter().any(|item| item.backup.is_some()));
+        assert!(report.targets.iter().any(|item| item.backup.is_some()));
         app.reload_from_disk();
 
         // Include all files, including absent-to-created paths, ownership, exclusions,

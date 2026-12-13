@@ -9,7 +9,6 @@ use walkdir::{DirEntry, WalkDir};
 
 use crate::config::{GlobalConfig, Paths};
 use crate::deploy;
-use crate::git_worktree;
 use duplicate_instructions::{
     FileIdentity, LoadedInstructions, file_identity, rule_without_frontmatter,
 };
@@ -18,9 +17,20 @@ pub(crate) mod antigravity;
 mod antigravity_duplicates;
 pub(crate) mod antigravity_hooks;
 pub(crate) mod antigravity_plugins;
+mod claude_hook_format;
+pub(crate) mod claude_hooks;
+mod claude_matcher_regex;
+mod claude_plugin_hooks;
+mod claude_settings_schema;
+pub(crate) mod codex_hooks;
+pub(crate) mod codex_plugins;
 mod duplicate_instructions;
 pub(crate) mod grok;
+mod grok_cursor_rules;
+pub(crate) mod grok_desktop;
+mod grok_desktop_mdc;
 pub(crate) mod grok_hooks;
+pub(crate) mod hook_report;
 
 /// Pi candidate order: the first existing file wins, even an empty override.
 pub(crate) const PI_INSTRUCTION_CANDIDATES: [&str; 5] = [
@@ -37,16 +47,20 @@ pub(crate) const PI_INSTRUCTION_CANDIDATES: [&str; 5] = [
 pub(crate) enum ContextRuntime {
     Claude,
     Codex,
+    /// The Grok Build terminal app (`grok`).
     Grok,
+    /// The Grok Build desktop app, formerly Cursor ([grok_desktop]).
+    GrokDesktop,
     Pi,
     Antigravity,
 }
 
 impl ContextRuntime {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Claude,
         Self::Codex,
         Self::Grok,
+        Self::GrokDesktop,
         Self::Pi,
         Self::Antigravity,
     ];
@@ -55,7 +69,8 @@ impl ContextRuntime {
         match self {
             Self::Claude => "Claude",
             Self::Codex => "Codex",
-            Self::Grok => "Grok",
+            Self::Grok => "Grok Build",
+            Self::GrokDesktop => "Grok Build desktop",
             Self::Pi => "Pi",
             Self::Antigravity => "Antigravity",
         }
@@ -66,10 +81,11 @@ impl ContextRuntime {
             "claude" => Ok(Self::Claude),
             "codex" => Ok(Self::Codex),
             "grok" => Ok(Self::Grok),
+            "grok-desktop" => Ok(Self::GrokDesktop),
             "pi" => Ok(Self::Pi),
             "antigravity" => Ok(Self::Antigravity),
             _ => Err(format!(
-                "unknown runtime {raw}; expected claude, codex, grok, pi, or antigravity"
+                "unknown runtime {raw}; expected claude, codex, grok, grok-desktop, pi, or antigravity"
             )),
         }
     }
@@ -79,6 +95,7 @@ impl ContextRuntime {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Grok => "grok",
+            Self::GrokDesktop => "grok-desktop",
             Self::Pi => "pi",
             Self::Antigravity => "antigravity",
         }
@@ -190,14 +207,11 @@ pub(crate) struct Audit {
     pub(crate) summary: String,
     // Warnings are data; summary formatting belongs to the public CLI boundary.
     pub(crate) warnings: Vec<String>,
-    /// The hook files Grok runs, in its order, once `add_grok_hooks` observed them. `None`
-    /// for other runtimes and for the TUI's empty placeholder while a runtime switch resolves
-    /// on its reload worker.
-    pub(crate) grok_hooks: Option<Vec<grok_hooks::GrokHookSource>>,
-    /// The hook files Antigravity reads or lists, once `add_antigravity_hooks_and_plugins`
-    /// observed them; `None` for other runtimes and while a runtime switch resolves.
-    pub(crate) antigravity_hooks: Option<Vec<antigravity_hooks::AntigravityHookSource>>,
-    /// The Antigravity plugin inventory, set with `antigravity_hooks`.
+    /// This runtime's column of the hook report, once `add_report_hooks` took it, so a hook
+    /// carries its grid row label here too. `None` for runtimes whose hooks the hook report does
+    /// not model, and in the TUI until its reload worker has resolved the report.
+    pub(crate) hooks: Option<hook_report::RuntimeHooks>,
+    /// The Antigravity plugin inventory, once `add_antigravity_plugins` read it.
     pub(crate) antigravity_plugins: Option<Vec<antigravity_plugins::AntigravityPluginReport>>,
     /// Every file the duplicate-instruction check compared, Claude's `@` imports at any depth
     /// and Antigravity's includes included. The TUI watches them so that editing one refreshes the warnings.
@@ -205,6 +219,9 @@ pub(crate) struct Audit {
     /// Files besides the sources whose change can change this audit, present or not, such as
     /// the settings and manifests Antigravity consulted. The TUI watches them.
     pub(crate) watched_files: Vec<PathBuf>,
+    /// Folders whose existence, not content, can change this audit, such as the install folders
+    /// of Claude's plugin records. The TUI watches whether each exists.
+    pub(crate) watched_folders: Vec<PathBuf>,
 }
 
 impl Audit {
@@ -217,7 +234,8 @@ impl Audit {
     }
 
     /// Resolves `runtime`'s load chain for a launch in `directory`, with its warnings, including
-    /// duplicate instructions.
+    /// duplicate instructions and, for Grok, each catalog Grok Build rule its Cursor rules cell
+    /// hides.
     pub(crate) fn resolve(
         runtime: ContextRuntime,
         directory: &Path,
@@ -228,6 +246,15 @@ impl Audit {
         let loaded = audit.loaded_instructions(paths, global);
         let warnings = audit.duplicate_warnings(&loaded, paths, global);
         audit.warnings.extend(warnings);
+        if runtime == ContextRuntime::Grok
+            && let Some(global) = global
+        {
+            audit
+                .warnings
+                .extend(global.target_names().filter_map(|id| {
+                    grok::grok_hidden_target_warning(id, &global.target_path(id).ok()?, paths)
+                }));
+        }
         audit.compared_files = loaded
             .into_iter()
             .flat_map(|file| {
@@ -251,6 +278,7 @@ impl Audit {
             ContextRuntime::Claude => resolve_claude(&directory, paths),
             ContextRuntime::Codex => resolve_codex(&directory, paths),
             ContextRuntime::Grok => grok::resolve_grok(&directory, paths),
+            ContextRuntime::GrokDesktop => grok_desktop::resolve_grok_desktop(&directory, paths),
             ContextRuntime::Pi => resolve_pi(&directory, paths),
             ContextRuntime::Antigravity => antigravity::resolve_antigravity(&directory, paths),
         };
@@ -275,7 +303,11 @@ impl Audit {
             ContextRuntime::Antigravity => {
                 antigravity_duplicates::antigravity_loaded_instructions(self, paths, global)
             }
-            _ => startup_instructions(&self.sources),
+            ContextRuntime::Grok => grok::grok_loaded_instructions(&self.sources, paths, global),
+            ContextRuntime::GrokDesktop => {
+                grok_desktop::grok_desktop_loaded_instructions(&self.sources)
+            }
+            ContextRuntime::Codex | ContextRuntime::Pi => startup_instructions(&self.sources),
         }
     }
 
@@ -301,32 +333,24 @@ impl Audit {
         warnings
     }
 
-    /// Reads the hook files Grok runs for this Grok audit and adds their warnings. The TUI
-    /// calls it on its reload worker, since it reads and parses every hook file.
-    pub(crate) fn add_grok_hooks(&mut self, paths: &Paths) {
-        let (hooks, warnings) = grok_hooks::resolve_grok_hooks(&self.directory, paths);
-        self.grok_hooks = Some(hooks);
-        self.warnings.extend(warnings);
+    /// Takes this runtime's hooks from `report`, grouped as the grid groups them, so the
+    /// Context views name each hook by its grid row label. Leaves `hooks` unset for a runtime the
+    /// report does not model. The report's own watch lists cover the files these hooks depend
+    /// on; the TUI resolves the report only on its reload worker.
+    pub(crate) fn add_report_hooks(&mut self, report: &hook_report::HookReport) {
+        self.hooks = report.runtime(self.runtime).cloned();
     }
 
-    /// Reads the hook files and plugins Antigravity uses for this Antigravity audit, adds their
-    /// warnings, and watches every hook path considered. The TUI calls it on its reload worker,
-    /// since it reads and parses every hook file and plugin.
-    pub(crate) fn add_antigravity_hooks_and_plugins(&mut self, paths: &Paths) {
+    /// Reads the Antigravity plugin inventory for this Antigravity audit and watches the
+    /// settings and manifests it consulted. Its hooks come from the hook report
+    /// (`add_report_hooks`). The TUI calls it on its reload worker, since it reads every plugin.
+    pub(crate) fn add_antigravity_plugins(&mut self, paths: &Paths) {
         let scan = antigravity::antigravity_plugin_scan(&self.directory, paths);
-        let (hooks, warnings, hook_paths) =
-            antigravity_hooks::resolve_antigravity_hooks(&self.directory, paths, &scan);
         let (plugins, plugin_paths) =
             antigravity_plugins::resolve_antigravity_plugins(&self.directory, paths, &scan);
-        self.antigravity_hooks = Some(hooks);
         self.antigravity_plugins = Some(plugins);
-        self.warnings.extend(warnings);
-        self.watched_files.extend(
-            scan.consulted
-                .into_iter()
-                .chain(hook_paths)
-                .chain(plugin_paths),
-        );
+        self.watched_files
+            .extend(scan.consulted.into_iter().chain(plugin_paths));
         self.watched_files.sort();
         self.watched_files.dedup();
     }
@@ -371,7 +395,7 @@ fn resolve_claude(directory: &Path, paths: &Paths) -> Audit {
     push_loaded(
         &mut sources,
         &mut seen,
-        &claude_managed_dir().join("CLAUDE.md"),
+        &paths.claude_managed.join("CLAUDE.md"),
         "managed policy",
         paths,
         directory,
@@ -493,7 +517,7 @@ fn resolve_claude(directory: &Path, paths: &Paths) -> Audit {
 
     let warnings = claude_settings_files(directory, paths)
         .into_iter()
-        .filter(|path| path.starts_with(claude_managed_dir()))
+        .filter(|path| path.starts_with(&paths.claude_managed))
         .filter_map(|path| {
             let value =
                 serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&path).ok()?).ok()?;
@@ -514,11 +538,11 @@ fn resolve_claude(directory: &Path, paths: &Paths) -> Audit {
         .filter(|source| matches!(source.state, SourceState::Startup))
         .count();
     Audit {
-        grok_hooks: None,
-        antigravity_hooks: None,
+        hooks: None,
         antigravity_plugins: None,
         compared_files: Vec::new(),
         watched_files: Vec::new(),
+        watched_folders: Vec::new(),
         runtime: ContextRuntime::Claude,
         directory: directory.to_owned(),
         sources,
@@ -528,7 +552,8 @@ fn resolve_claude(directory: &Path, paths: &Paths) -> Audit {
 }
 
 /// The duplicate-instruction warnings `mdmanager status` prints for a launch in `directory`:
-/// those of each runtime that loads a Global target, from any Profile, at startup there.
+/// those of each runtime that loads a Global target, from any Profile, at startup there. Run it
+/// inside a `Topology` scope, which `status` shares with the hook report.
 pub(crate) fn status_duplicate_warnings(
     directory: &Path,
     paths: &Paths,
@@ -538,25 +563,23 @@ pub(crate) fn status_duplicate_warnings(
         .target_names()
         .filter_map(|id| global.target_path(id).ok())
         .collect::<HashSet<_>>();
-    git_worktree::Topology::default().scope(|| {
-        ContextRuntime::ALL
-            .into_iter()
-            .map(|runtime| Audit::resolve_sources(runtime, directory, paths, None))
-            .filter(|audit| {
-                // A target the runtime cuts still loads, such as an oversized Antigravity rule.
-                audit.sources.iter().any(|source| {
-                    matches!(
-                        source.state,
-                        SourceState::Startup | SourceState::Truncated { .. }
-                    ) && targets.contains(&source.path)
-                })
+    ContextRuntime::ALL
+        .into_iter()
+        .map(|runtime| Audit::resolve_sources(runtime, directory, paths, None))
+        .filter(|audit| {
+            // A target the runtime cuts still loads, such as an oversized Antigravity rule.
+            audit.sources.iter().any(|source| {
+                matches!(
+                    source.state,
+                    SourceState::Startup | SourceState::Truncated { .. }
+                ) && targets.contains(&source.path)
             })
-            .flat_map(|audit| {
-                let loaded = audit.loaded_instructions(paths, Some(global));
-                audit.duplicate_warnings(&loaded, paths, Some(global))
-            })
-            .collect()
-    })
+        })
+        .flat_map(|audit| {
+            let loaded = audit.loaded_instructions(paths, Some(global));
+            audit.duplicate_warnings(&loaded, paths, Some(global))
+        })
+        .collect()
 }
 
 /// Which subfolder `AGENTS.md` files Claude's descendant scan reports, decided by the Project
@@ -907,6 +930,7 @@ fn startup_instructions(sources: &[ContextSource]) -> Vec<LoadedInstructions> {
                 identity: file_identity(&source.path),
                 text: text.to_owned(),
                 fix: None,
+                setting_fix: None,
                 parts: Vec::new(),
             })
         })
@@ -934,6 +958,7 @@ fn claude_loaded_instructions(
                 identity: file_identity(&import),
                 path: import,
                 fix: None,
+                setting_fix: None,
                 parts: Vec::new(),
             })
             .filter(|import| import.identity != file.identity)
@@ -1111,7 +1136,7 @@ fn claude_instruction_files(directory: &Path, paths: &Paths) -> ClaudeInstructio
     let user = claude_config_dir(paths).join("settings.json");
     let configured = settings
         .iter()
-        .filter(|(path, _)| path.starts_with(claude_managed_dir()) || *path == user)
+        .filter(|(path, _)| path.starts_with(&paths.claude_managed) || *path == user)
         .find_map(|(_, value)| {
             value
                 .pointer("/pluginConfigs/cc-plugin-agents-md@builtin/options/instructionFiles")
@@ -1134,7 +1159,18 @@ fn claude_instruction_files(directory: &Path, paths: &Paths) -> ClaudeInstructio
 /// and wins over one an older Claude left in the launch directory; outside Git, or when the
 /// repository root is the home directory, it stays beside the project settings.
 pub(crate) fn claude_settings_files(directory: &Path, paths: &Paths) -> Vec<PathBuf> {
-    let managed = claude_managed_dir();
+    let mut files = claude_managed_settings_files(&paths.claude_managed);
+    files.extend(claude_local_settings_files(directory, paths));
+    files.push(directory.join(".claude/settings.json"));
+    files.push(claude_config_dir(paths).join("settings.json"));
+    files.dedup();
+    files
+}
+
+/// Claude's managed settings files in `managed`, highest precedence first: the
+/// `managed-settings.d/*.json` drop-ins in reverse alphabetical order (Claude merges them
+/// alphabetically, so later files win), then `managed-settings.json`. Hidden drop-ins are skipped.
+pub(crate) fn claude_managed_settings_files(managed: &Path) -> Vec<PathBuf> {
     let mut files = fs::read_dir(managed.join("managed-settings.d"))
         .into_iter()
         .flatten()
@@ -1148,10 +1184,18 @@ pub(crate) fn claude_settings_files(directory: &Path, paths: &Paths) -> Vec<Path
                     .is_some_and(|name| name.to_string_lossy().starts_with('.'))
         })
         .collect::<Vec<_>>();
-    // Claude merges drop-ins alphabetically, so later files win.
     files.sort();
     files.reverse();
     files.push(managed.join("managed-settings.json"));
+    files
+}
+
+/// Claude's local settings files for a launch in `directory`, highest precedence first: in a
+/// Git repository whose root is not the home folder, the main checkout root's
+/// `.claude/settings.local.json`, then the launch directory's, which an older Claude left there.
+/// The two are one entry when they are the same path.
+pub(crate) fn claude_local_settings_files(directory: &Path, paths: &Paths) -> Vec<PathBuf> {
+    let mut files = Vec::new();
     if let Ok(root) = crate::git_worktree::worktree_root(directory)
         && fs::canonicalize(&root).ok() != fs::canonicalize(&paths.home).ok()
         && let Ok(main_checkout) = crate::git_worktree::main_worktree(&root)
@@ -1159,8 +1203,6 @@ pub(crate) fn claude_settings_files(directory: &Path, paths: &Paths) -> Vec<Path
         files.push(main_checkout.join(".claude/settings.local.json"));
     }
     files.push(directory.join(".claude/settings.local.json"));
-    files.push(directory.join(".claude/settings.json"));
-    files.push(claude_config_dir(paths).join("settings.json"));
     files.dedup();
     files
 }
@@ -1238,33 +1280,17 @@ pub(crate) fn agents_md_displaced_by_claude(
     displaced
 }
 
-/// Claude's system directory for organization-managed instructions and settings.
-pub(crate) fn claude_managed_dir() -> &'static Path {
-    #[cfg(target_os = "macos")]
-    let directory = Path::new("/Library/Application Support/ClaudeCode");
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    let directory = Path::new("/etc/claude-code");
-    #[cfg(target_os = "windows")]
-    let directory = Path::new(r"C:\Program Files\ClaudeCode");
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "linux",
-        target_os = "android",
-        target_os = "windows"
-    )))]
-    let directory = Path::new("/etc/claude-code");
-    directory
-}
-
-/// `CODEX_HOME` applies only when `paths` describes the process's own home.
+/// The Codex home folder as Codex resolves it: an explicit `CODEX_HOME` canonicalized (a
+/// symlink resolved), else `~/.codex` as spelled. Hook approval keys and plugin paths use this
+/// spelling. `CODEX_HOME` applies only when `paths` describes the process's own home.
 pub(crate) fn codex_home(paths: &Paths) -> PathBuf {
     let process_home = env::var_os("HOME").map(PathBuf::from);
-    if process_home.as_ref() == Some(&paths.home) {
-        env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| paths.home.join(".codex"))
-    } else {
-        paths.home.join(".codex")
+    match env::var_os("CODEX_HOME").filter(|_| process_home.as_ref() == Some(&paths.home)) {
+        Some(explicit) => {
+            let explicit = PathBuf::from(explicit);
+            fs::canonicalize(&explicit).unwrap_or(explicit)
+        }
+        None => paths.home.join(".codex"),
     }
 }
 
@@ -1334,11 +1360,11 @@ fn resolve_codex(directory: &Path, paths: &Paths) -> Audit {
         .count();
     let used = settings.max_bytes.saturating_sub(remaining);
     Audit {
-        grok_hooks: None,
-        antigravity_hooks: None,
+        hooks: None,
         antigravity_plugins: None,
         compared_files: Vec::new(),
         watched_files: Vec::new(),
+        watched_folders: Vec::new(),
         runtime: ContextRuntime::Codex,
         directory: directory.to_owned(),
         sources,
@@ -1448,11 +1474,11 @@ fn resolve_pi(directory: &Path, paths: &Paths) -> Audit {
         .filter(|source| matches!(source.state, SourceState::Startup))
         .count();
     Audit {
-        grok_hooks: None,
-        antigravity_hooks: None,
+        hooks: None,
         antigravity_plugins: None,
         compared_files: Vec::new(),
         watched_files: Vec::new(),
+        watched_folders: Vec::new(),
         runtime: ContextRuntime::Pi,
         directory: directory.to_owned(),
         sources,
@@ -1579,13 +1605,20 @@ fn codex_untrusted_project(settings: &CodexSettings, directory: &Path) -> Option
 
 // Codex checks the launch directory first, then a verified main-checkout trust key.
 fn codex_trust_root(directory: &Path) -> Option<PathBuf> {
+    codex_checkout_roots(directory).map(|(_, repository)| repository)
+}
+
+/// The Git checkout holding `directory` and its repository root, as Codex verifies them: the
+/// same folder twice for a regular checkout, or a linked worktree and its main checkout. Codex
+/// reads a linked worktree's project hooks from the main checkout.
+pub(crate) fn codex_checkout_roots(directory: &Path) -> Option<(PathBuf, PathBuf)> {
     let root = directory.ancestors().find(|ancestor| {
         let git = ancestor.join(".git");
         git.exists() && (!git.is_dir() || git.join("HEAD").exists())
     })?;
     let dot_git = root.join(".git");
     if dot_git.is_dir() {
-        return Some(root.to_owned());
+        return Some((root.to_owned(), root.to_owned()));
     }
     let git_dir = codex_gitdir_target(&dot_git)?;
     let metadata = fs::symlink_metadata(&git_dir).ok()?;
@@ -1616,7 +1649,7 @@ fn codex_trust_root(directory: &Path) -> Option<PathBuf> {
     } else {
         codex_gitdir_target(&main_dot_git)?
     };
-    (fs::canonicalize(main_git_dir).ok()? == common).then(|| main.to_owned())
+    (fs::canonicalize(main_git_dir).ok()? == common).then(|| (root.to_owned(), main.to_owned()))
 }
 
 fn codex_git_metadata(path: &Path) -> Option<String> {
@@ -1821,19 +1854,30 @@ pub(crate) fn pi_agent_dir(paths: &Paths) -> PathBuf {
     runtime_config_dir(paths, "PI_CODING_AGENT_DIR", ".pi/agent")
 }
 
+/// Claude's global config file, which holds folder trust: `$CLAUDE_CONFIG_DIR/.claude.json`
+/// whenever the variable is set, even to `~/.claude`, else `~/.claude.json`.
+pub(crate) fn claude_global_config_file(paths: &Paths) -> PathBuf {
+    runtime_config_override(paths, "CLAUDE_CONFIG_DIR")
+        .unwrap_or_else(|| paths.home.clone())
+        .join(".claude.json")
+}
+
 fn runtime_config_dir(paths: &Paths, variable: &str, default: &str) -> PathBuf {
+    runtime_config_override(paths, variable).unwrap_or_else(|| paths.home.join(default))
+}
+
+/// The directory a non-empty `variable` names, read only when `paths` is this process's home.
+fn runtime_config_override(paths: &Paths, variable: &str) -> Option<PathBuf> {
     let process_home = env::var_os("HOME").map(PathBuf::from);
-    let configured = (process_home.as_ref() == Some(&paths.home))
+    (process_home.as_ref() == Some(&paths.home))
         .then(|| env::var_os(variable))
         .flatten()
         .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
-    match configured {
-        Some(path) => path
-            .strip_prefix("~")
-            .map_or(path.clone(), |relative| paths.home.join(relative)),
-        None => paths.home.join(default),
-    }
+        .map(PathBuf::from)
+        .map(|path| {
+            path.strip_prefix("~")
+                .map_or(path.clone(), |relative| paths.home.join(relative))
+        })
 }
 
 fn rule_paths(content: &str) -> Result<Vec<String>, &'static str> {

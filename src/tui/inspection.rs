@@ -3,9 +3,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::config::Paths;
 use crate::config::{GlobalConfig, target_display_name};
+use crate::context::grok::grok_hidden_target_warning;
+use crate::context::hook_report::HookReport;
 use crate::context::{Audit, ContextRuntime, ContextSource, SourceGroup, SourceState};
-use crate::deploy::{self, GlobalTargetStatus};
+use crate::deploy::{self, GlobalTargetStatus, RetiredTargetStatus};
 use crate::local::LocalRepository;
 use crate::project::Workspace;
 use crate::{local, project};
@@ -17,6 +20,7 @@ pub(super) struct InspectionInput<'a> {
     pub(super) global_active_profile: &'a Option<String>,
     pub(super) global_error: &'a Option<String>,
     pub(super) global_sources: &'a [(ContextRuntime, ContextSource)],
+    pub(super) global_owned_files: &'a [OwnedGlobalFile],
     pub(super) local_repository: &'a Option<LocalRepository>,
     pub(super) project: &'a Option<Workspace>,
     pub(super) project_error: &'a Option<String>,
@@ -61,17 +65,191 @@ pub(super) struct FileObservation {
 /// Accepted instruction snapshot for rendering and navigation; only refresh observes disk.
 pub(super) struct InstructionInspection {
     pub(super) context: Audit,
+    /// Every runtime's hooks for the launch directory, which the reload worker resolves after
+    /// startup; `None` until it has.
+    pub(super) hook_report: Option<Arc<HookReport>>,
     pub(super) home_items: Vec<HomeItem>,
+    /// Global files deployment state says mdmanager wrote that no target row on Home shows.
+    pub(super) global_owned_files: Vec<OwnedGlobalFile>,
     pub(super) managed: Vec<(ManagedRef, Result<ManagedWorkspace, String>)>,
     pub(super) files: HashMap<PathBuf, FileObservation>,
     pub(super) personal_section_targets: HashMap<String, Vec<&'static str>>,
+}
+
+/// An owned Global file: one deployment state records mdmanager wrote, that no target of the
+/// active Profile writes now. Home labels it by this record, never as a file mdmanager does not
+/// manage.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct OwnedGlobalFile {
+    /// The target ID that recorded the file.
+    pub(super) id: String,
+    /// The name Home shows for the file: the recorded target's display name
+    /// (`recorded_target_display_name`), never the name of a runtime that loads it.
+    pub(super) name: String,
+    /// The path deployment state recorded, which `mdmanager release PATH` takes.
+    pub(super) path: PathBuf,
+    /// Runtime source paths that reach this same file through a symlinked folder (see
+    /// `same_file_through_folders`): Home labels their rows by this record.
+    pub(super) aliases: Vec<PathBuf>,
+    /// How the file compares with the hash mdmanager recorded when it wrote it.
+    pub(super) status: RetiredTargetStatus,
+    pub(super) ownership: GlobalFileOwnership,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum GlobalFileOwnership {
+    /// The manifest loaded and no target of the active Profile writes the file:
+    /// `mdmanager release PATH` settles the record. Holds the retired reason phrase.
+    Retired(String),
+    /// The Global manifest is refused or absent, so no Profile says whether a target still
+    /// writes the file; the deployment state record is the only ownership evidence.
+    Recorded,
+}
+
+impl OwnedGlobalFile {
+    /// Whether `path` reaches this owned file: its recorded path or one of its aliases.
+    pub(super) fn is_at(&self, path: &Path) -> bool {
+        self.path == path || self.aliases.iter().any(|alias| alias == path)
+    }
+
+    /// The owned file's Home status, which replaces `existing · not managed by mdmanager`. A
+    /// retired file's details hold the `mdmanager release PATH` fix.
+    pub(super) fn home_status(&self) -> String {
+        match self.ownership {
+            GlobalFileOwnership::Retired(_) => {
+                format!("{} · Enter details", self.ownership_label())
+            }
+            GlobalFileOwnership::Recorded => self.ownership_label(),
+        }
+    }
+
+    fn ownership_label(&self) -> String {
+        match self.ownership {
+            GlobalFileOwnership::Retired(_) => format!("retired · {}", self.status.label()),
+            GlobalFileOwnership::Recorded => {
+                format!("managed by mdmanager · {}", self.status.label())
+            }
+        }
+    }
+
+    /// The owned file's details: what records it, how it compares, and how to settle a
+    /// retired record.
+    fn about(&self, kind: &str) -> String {
+        let path = self.path.display();
+        let release = format!("mdmanager release {}", shell_quoted_path(&self.path));
+        let compared = match self.status {
+            RetiredTargetStatus::Unchanged => "It still holds the bytes mdmanager wrote.",
+            RetiredTargetStatus::Changed => "It changed after mdmanager wrote it.",
+            RetiredTargetStatus::Missing => "The file is gone.",
+            RetiredTargetStatus::Unreadable => "mdmanager cannot read it to compare.",
+        };
+        match &self.ownership {
+            GlobalFileOwnership::Retired(reason) => {
+                let action = if self.status == RetiredTargetStatus::Missing {
+                    format!("the next `mdmanager apply` clears this record, or run `{release}`.")
+                } else {
+                    format!(
+                        "delete the file yourself if no runtime should load it, or keep it as your own; then run `{release}` to remove its record. mdmanager never deletes it."
+                    )
+                };
+                format!(
+                    "{kind} · {}\nPath: {path}\nmdmanager wrote this file for target {} ({reason}); no target writes it now. {compared}\n\nAction: {action}",
+                    self.ownership_label(),
+                    self.id
+                )
+            }
+            GlobalFileOwnership::Recorded => format!(
+                "{kind} · {}\nPath: {path}\nDeployment state records that mdmanager wrote this file for target {}. {compared} The Global manifest is unavailable, so no Profile says whether a target still writes it.",
+                self.ownership_label(),
+                self.id
+            ),
+        }
+    }
+}
+
+// A path as one POSIX shell word, so a copied command keeps a path with spaces or quotes whole.
+fn shell_quoted_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    if !text.is_empty()
+        && text
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "/._-+,:@%".contains(character))
+    {
+        return text;
+    }
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// The owned Global files to show: with a manifest, the retired records relative to the active
+/// Profile; without one (refused or absent), every deployment state record. `sources` are the
+/// runtime source rows Home lists; one that reaches an owned file by another path becomes its
+/// alias. A state file that cannot be read yields none; its problem is reported where state is
+/// loaded.
+pub(super) fn observe_global_owned_files(
+    paths: &Paths,
+    global: Option<&GlobalConfig>,
+    active_profile: Option<&str>,
+    sources: &[(ContextRuntime, ContextSource)],
+) -> Vec<OwnedGlobalFile> {
+    let mut owned: Vec<OwnedGlobalFile> = match global {
+        Some(global) => deploy::inspect_retired(global, active_profile)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|retired| OwnedGlobalFile {
+                ownership: GlobalFileOwnership::Retired(retired.reason.phrase(active_profile)),
+                id: retired.id,
+                name: retired.name,
+                path: retired.path,
+                aliases: Vec::new(),
+                status: retired.status,
+            })
+            .collect(),
+        None => deploy::inspect_recorded_files(paths)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|recorded| OwnedGlobalFile {
+                id: recorded.id,
+                name: recorded.name,
+                path: recorded.path,
+                aliases: Vec::new(),
+                status: recorded.status,
+                ownership: GlobalFileOwnership::Recorded,
+            })
+            .collect(),
+    };
+    for file in &mut owned {
+        file.aliases = sources
+            .iter()
+            .map(|(_, source)| &source.path)
+            .filter(|path| same_file_through_folders(&file.path, path))
+            .cloned()
+            .collect();
+    }
+    owned
+}
+
+/// Whether two different paths name one file through a symlinked folder, such as
+/// `~/.codex/AGENTS.md` and the canonical path a runtime reports when `~/.codex` is a symlink:
+/// their canonical paths match and neither path is itself a symlink. A symlinked file is a
+/// separate row, shown as a symlink to its destination.
+pub(super) fn same_file_through_folders(first: &Path, second: &Path) -> bool {
+    let is_symlink = |path: &Path| {
+        fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+    };
+    first != second
+        && !is_symlink(first)
+        && !is_symlink(second)
+        && fs::canonicalize(first)
+            .is_ok_and(|canonical| fs::canonicalize(second).is_ok_and(|other| other == canonical))
 }
 
 impl InstructionInspection {
     pub(super) fn new(context: Audit) -> Self {
         Self {
             context,
+            hook_report: None,
             home_items: Vec::new(),
+            global_owned_files: Vec::new(),
             managed: Vec::new(),
             files: HashMap::new(),
             personal_section_targets: HashMap::new(),
@@ -82,6 +260,7 @@ impl InstructionInspection {
     pub(super) fn observe(input: &InspectionInput<'_>) -> Self {
         let mut snapshot = Self {
             home_items: input.observe_home_items(),
+            global_owned_files: input.global_owned_files.to_vec(),
             ..Self::new(input.context.clone())
         };
         let mut references = Vec::new();
@@ -104,6 +283,13 @@ impl InstructionInspection {
         for (_, filename) in project::PROJECT_TARGETS {
             paths.push(input.project_root.join(filename));
         }
+        // Observed so an edit to an owned file reloads its status and its preview opens.
+        paths.extend(
+            input
+                .global_owned_files
+                .iter()
+                .map(|file| file.path.clone()),
+        );
         if let Some(global) = &input.global {
             for profile in global.profile_names() {
                 if let Ok(targets) = global.profile_target_names(profile) {
@@ -184,18 +370,34 @@ impl InstructionInspection {
         if self.files.contains_key(path) {
             return;
         }
+        // Opening a named pipe or device would block the reload worker until a writer appears,
+        // so only regular files and folders (whose read reports the error) are read.
+        let readable =
+            fs::metadata(path).map_or(true, |metadata| metadata.is_file() || metadata.is_dir());
         self.files.insert(
             path.to_owned(),
             FileObservation {
-                content: fs::read_to_string(path)
-                    .map(Arc::from)
-                    .map_err(|error| format!("Cannot read {}: {error}", path.display())),
+                content: if readable {
+                    fs::read_to_string(path)
+                        .map(Arc::from)
+                        .map_err(|error| format!("Cannot read {}: {error}", path.display()))
+                } else {
+                    Err(format!(
+                        "Cannot read {}: not a regular file",
+                        path.display()
+                    ))
+                },
                 symlink: observe_symlink(path),
                 canonical: fs::canonicalize(path).ok(),
                 regular: fs::symlink_metadata(path)
                     .is_ok_and(|metadata| metadata.file_type().is_file()),
             },
         );
+    }
+
+    /// The owned Global file recorded at `path`, if deployment state records one there.
+    pub(super) fn owned_global_file(&self, path: &Path) -> Option<&OwnedGlobalFile> {
+        self.global_owned_files.iter().find(|file| file.is_at(path))
     }
 
     pub(super) fn document(&self, path: &Path) -> Result<Arc<str>, String> {
@@ -212,7 +414,7 @@ impl InstructionInspection {
 
 impl InspectionInput<'_> {
     fn observe_home_items(&self) -> Vec<HomeItem> {
-        let mut items = vec![HomeItem::Context];
+        let mut items = vec![HomeItem::Context, HomeItem::Hooks];
         if self.project_error.is_some() {
             items.push(HomeItem::ProjectInvalid);
         } else if self.local_repository.is_some() {
@@ -271,14 +473,30 @@ impl InspectionInput<'_> {
                 None => global.target_names().map(str::to_owned).collect(),
             };
             items.extend(ids.into_iter().map(HomeItem::GlobalTarget));
-            items.extend((0..self.global_sources.len()).map(HomeItem::GlobalExternal));
-        } else {
-            items.extend((0..self.global_sources.len()).map(HomeItem::GlobalExternal));
-            if self.global_error.is_none() && self.global_sources.is_empty() {
-                items.push(HomeItem::GlobalSetup);
-            }
         }
-        if self.global.is_some() || self.project.is_some() {
+        items.extend((0..self.global_sources.len()).map(HomeItem::GlobalExternal));
+        // An owned file a runtime loads is already a GlobalExternal row, labeled by its record.
+        items.extend(
+            self.global_owned_files
+                .iter()
+                .enumerate()
+                .filter(|(_, file)| {
+                    !self
+                        .global_sources
+                        .iter()
+                        .any(|(_, source)| file.is_at(&source.path))
+                })
+                .map(|(index, _)| HomeItem::GlobalOwned(index)),
+        );
+        if self.global.is_none()
+            && self.global_error.is_none()
+            && self.global_sources.is_empty()
+            && self.global_owned_files.is_empty()
+        {
+            items.push(HomeItem::GlobalSetup);
+        }
+        // A refused manifest keeps the row, which says the Personal library is unavailable.
+        if self.global.is_some() || self.global_error.is_some() || self.project.is_some() {
             items.push(HomeItem::Library);
         }
         items
@@ -411,7 +629,10 @@ fn observe_managed_workspace(
                 })
                 .collect();
             Ok(ManagedWorkspace {
-                problem: None,
+                // The active Profile's file is the one on disk; the cell hides whatever it holds.
+                problem: active
+                    .then(|| grok_hidden_target_warning(target, &inspected.path, &global.paths))
+                    .flatten(),
                 title: format!(
                     "Global Profile {profile}{} · {}",
                     if active { "" } else { " (not active)" },
@@ -451,8 +672,9 @@ pub(super) struct SymlinkInfo {
 pub(super) struct ManagedWorkspace {
     pub(super) title: String,
     pub(super) status: String,
-    /// A composition problem the target's status cannot show, such as a Project `claude`
-    /// target listing `agents` Sections; the full diagnosis with its fix.
+    /// A problem the target's status cannot show, such as a Project `claude` target listing
+    /// `agents` Sections, or a Grok Build rule the terminal app skips; the full diagnosis with
+    /// its fix.
     pub(super) problem: Option<String>,
     pub(super) target: PathBuf,
     pub(super) rendered: Arc<str>,
@@ -628,6 +850,9 @@ pub(super) fn external_file_about(
     kind: &str,
     path: &Path,
 ) -> String {
+    if let Some(owned) = inspection.owned_global_file(path) {
+        return owned.about(kind);
+    }
     if let Err(error) = inspection.document(path) {
         return format!(
             "{kind}
@@ -667,21 +892,34 @@ pub(super) fn managed_workspace(
         .unwrap_or_else(|| Err("Managed target is unavailable".into()))
 }
 
-pub(super) fn global_diagnostic_text(error: &str) -> String {
-    if error.contains("mdmanager doctor") {
-        error.to_owned()
-    } else {
-        format!("{error}\n\nAction: run `mdmanager doctor` for diagnosis and safe recovery.")
+/// The Global diagnostic's text. `refused_manifest` is the manifest's displayed path when the
+/// manifest itself was refused: its problem names what to change there, so the action points
+/// at the file instead of `mdmanager doctor`, which can only repeat the problem. Deployment
+/// state problems go to doctor, which owns state repair.
+pub(super) fn global_diagnostic_text(error: &str, refused_manifest: Option<&str>) -> String {
+    match refused_manifest {
+        Some(manifest) => format!(
+            "Problem: {error}\n\nAction: edit {manifest} as the problem says; the TUI reloads when you save it."
+        ),
+        None if error.contains("mdmanager doctor") => error.to_owned(),
+        None => {
+            format!("{error}\n\nAction: run `mdmanager doctor` for diagnosis and safe recovery.")
+        }
     }
 }
 
 #[derive(Clone)]
 pub(super) enum HomeItem {
     Context,
+    /// The one HOOKS row, which opens the Hooks page.
+    Hooks,
     ProjectInvalid,
     ProjectMissing(String),
     ProjectTarget(String),
-    ProjectExternal { id: String, path: PathBuf },
+    ProjectExternal {
+        id: String,
+        path: PathBuf,
+    },
     LocalDisable(local::DisableRuntime, local::DisableStatus),
     LocalInvalid(String),
     LocalMissing(local::ManagedTarget),
@@ -690,6 +928,9 @@ pub(super) enum HomeItem {
     GlobalInvalid,
     GlobalSetup,
     GlobalExternal(usize),
+    /// An index into `InstructionInspection::global_owned_files`: an owned file no runtime
+    /// source row shows, such as a rule whose target left the catalog.
+    GlobalOwned(usize),
     GlobalTarget(String),
     Library,
 }
@@ -815,6 +1056,64 @@ mod tests {
         .unwrap();
         app.reload_from_disk();
         assert!(matches!(app.view, View::Managed(_)));
+    }
+
+    #[test]
+    fn owned_global_file_aliases_a_source_reached_through_a_symlinked_folder() {
+        use std::os::unix::fs::symlink;
+
+        let (home, _repository, paths, app) = global_fixture();
+        let codex_files = home.path().join("codex-files");
+        fs::create_dir_all(&codex_files).unwrap();
+        symlink(&codex_files, home.path().join(".codex")).unwrap();
+        fs::create_dir_all(home.path().join(".claude")).unwrap();
+        deploy::apply(app.global.as_ref().unwrap(), "default", None, false, true).unwrap();
+        let recorded = home.path().join(".codex/AGENTS.md");
+        // Codex reports its canonical home when CODEX_HOME names the symlinked folder.
+        let canonical = fs::canonicalize(&recorded).unwrap();
+        let source = |path: &Path| ContextSource {
+            path: path.to_owned(),
+            display: path.display().to_string(),
+            scope: "user".into(),
+            group: SourceGroup::Startup,
+            state: SourceState::Startup,
+            content: Arc::from(""),
+            imports: Vec::new(),
+            managed: None,
+        };
+        let owned = observe_global_owned_files(
+            &paths,
+            None,
+            None,
+            &[(ContextRuntime::Codex, source(&canonical))],
+        );
+        let codex = owned.iter().find(|file| file.id == "agents").unwrap();
+        assert!(codex.is_at(&canonical));
+        // Release takes the path state recorded, not the alias.
+        assert_eq!(codex.path, recorded);
+
+        // A symlinked file stays its own row, shown as a symlink to its destination.
+        let link = home.path().join(".claude/linked.md");
+        symlink(&recorded, &link).unwrap();
+        let owned = observe_global_owned_files(
+            &paths,
+            None,
+            None,
+            &[(ContextRuntime::Claude, source(&link))],
+        );
+        assert!(!owned.iter().any(|file| file.is_at(&link)));
+    }
+
+    #[test]
+    fn release_command_keeps_a_path_with_spaces_one_shell_word() {
+        assert_eq!(
+            shell_quoted_path(Path::new("/home/me/.codex/AGENTS.md")),
+            "/home/me/.codex/AGENTS.md"
+        );
+        assert_eq!(
+            shell_quoted_path(Path::new("/home/me/codex files/it's.md")),
+            "'/home/me/codex files/it'\\''s.md'"
+        );
     }
 
     #[test]

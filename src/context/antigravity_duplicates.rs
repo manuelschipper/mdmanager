@@ -60,6 +60,7 @@ pub(super) fn antigravity_loaded_instructions(
                 identity: FileIdentity::Separate(0),
                 text: description,
                 fix: Some(format!("change the description of {}", source.display)),
+                setting_fix: None,
                 parts: Vec::new(),
             });
             continue;
@@ -126,6 +127,7 @@ pub(super) fn antigravity_loaded_instructions(
             identity: FileIdentity::Separate(loaded.len()),
             text,
             fix,
+            setting_fix: None,
             parts,
         });
     }

@@ -56,7 +56,7 @@ directory: `.cursorrules` at the root, named files, `.claude/CLAUDE*.md`, and to
 skip files the repository's root `.gitignore` ignores. Compatibility cells remove Claude or Cursor sources. Frontmatter, `@`
 imports, and size caps do not apply. The prompt carries project files first as workspace rules and
 home files last as user rules; Context lists them in that order and warns when the same
-instructions load twice. Context also reports the hook files Grok runs, read-only.
+instructions load twice. Context also reports the hooks Grok runs, read-only.
 
 ## Antigravity
 

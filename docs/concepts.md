@@ -13,7 +13,7 @@ which files load at startup, which may load when relevant, which candidates are 
 which sources a runtime excludes and why. It describes files on disk, not a running conversation.
 
 Configured Global rule targets for Grok and Antigravity are managed like any Global target. Every
-other rule, `@` imports, and Grok and Antigravity hook files are visible but read-only; see
+other rule, `@` imports, and Claude, Codex, Grok and Antigravity hook files are visible but read-only; see
 [managed versus observed](context.md#managed-versus-observed). Runtime settings are read only when
 needed to explain why Markdown is selected or excluded.
 

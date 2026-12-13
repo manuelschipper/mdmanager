@@ -175,8 +175,8 @@ topics = dict(
     for label, slug in re.findall(r"^- \[([^]]+)\]\(([a-z-]+)\.md\)", docs_index, re.M)
 )
 groups = [
-    ("Getting started", ["start", "context", "concepts", "migrate"]),
-    ("Runtimes", ["claude", "codex", "grok", "pi", "antigravity"]),
+    ("Getting started", ["start", "context", "hooks", "concepts", "migrate"]),
+    ("Runtimes", ["claude", "codex", "grok", "grok-desktop", "pi", "antigravity"]),
     ("Reference", ["configuration", "tui", "cli"]),
 ]
 # A topic left out of every group would be built but missing from the desktop sidebar.

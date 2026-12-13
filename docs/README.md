@@ -8,9 +8,11 @@ those instructions without taking ownership of it.
 
 - [Start](start.md) — agent-assisted setup and safe workflow.
 - [Context](context.md) — managed versus observed Markdown.
+- [Hooks](hooks.md) — whether each hook runs here, in every runtime, and the fix when it does not.
 - [Claude](claude-code.md) — `CLAUDE.md`, rules, imports, and exclusions.
 - [Codex](codex.md) — `AGENTS.md` discovery and overrides.
 - [Grok](grok.md) — Grok Build instruction files, folder trust, compatibility cells, and hooks.
+- [Grok Build desktop](grok-desktop.md) — what the desktop app loads and the duplicates it drops.
 - [Pi](pi.md) — instruction-file selection.
 - [Antigravity](antigravity.md) — `agy`, IDE and App Global rule, rules, plugins, hooks, and folder trust.
 - [Concepts](concepts.md) — scopes, rendering, and status.

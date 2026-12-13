@@ -23,11 +23,15 @@ use crate::local::{self, LocalRepository};
 use crate::project::{self, Workspace};
 
 const HOME_MIN_WIDTH: u16 = 80;
+/// The Hooks group: its one row is its own heading, `HOOKS · 3 hooks · 2 problems`.
+const HOOKS_GROUP: &str = "HOOKS";
 
 /// Borrowed overview inputs from the session's accepted observations.
 pub(super) struct OverviewInput<'a> {
     pub(super) global: &'a Option<GlobalConfig>,
     pub(super) global_active_profile: &'a Option<String>,
+    /// Why the Global manifest or its deployment state was refused, when it was.
+    pub(super) global_error: &'a Option<String>,
     pub(super) global_sources: &'a Vec<(ContextRuntime, ContextSource)>,
     pub(super) inspection: &'a InstructionInspection,
     pub(super) is_home: bool,
@@ -54,6 +58,7 @@ enum HomeSignal {
 pub(super) fn home_item_key(item: &HomeItem) -> String {
     match item {
         HomeItem::Context => "context".into(),
+        HomeItem::Hooks => "hooks".into(),
         HomeItem::ProjectInvalid => "project-invalid".into(),
         HomeItem::ProjectMissing(id) => format!("project-missing:{id}"),
         HomeItem::ProjectTarget(id) => format!("project:{id}"),
@@ -66,6 +71,7 @@ pub(super) fn home_item_key(item: &HomeItem) -> String {
         HomeItem::GlobalInvalid => "global-invalid".into(),
         HomeItem::GlobalSetup => "global-setup".into(),
         HomeItem::GlobalExternal(index) => format!("global-external:{index}"),
+        HomeItem::GlobalOwned(index) => format!("global-owned:{index}"),
         HomeItem::GlobalTarget(id) => format!("global:{id}"),
         HomeItem::Library => "library".into(),
     }
@@ -121,15 +127,17 @@ pub(super) fn home_canvas_width(input: &OverviewInput<'_>, available: u16) -> u1
 pub(super) fn home_canvas_height(input: &OverviewInput<'_>) -> u16 {
     let items = input.inspection.home_items.clone();
     let mut groups = 0usize;
+    let mut titles = 0usize;
     let mut previous = "";
     for item in &items {
         let group = home_group(item);
         if group != previous {
             groups += 1;
+            titles += usize::from(group != HOOKS_GROUP);
             previous = group;
         }
     }
-    let rows = items.len() + groups + groups.saturating_sub(1);
+    let rows = items.len() + titles + groups.saturating_sub(1);
     u16::try_from(rows)
         .unwrap_or(u16::MAX)
         .saturating_add(8)
@@ -139,6 +147,7 @@ pub(super) fn home_canvas_height(input: &OverviewInput<'_>) -> u16 {
 pub(super) fn home_group(item: &HomeItem) -> &'static str {
     match item {
         HomeItem::Context => "CONTEXT",
+        HomeItem::Hooks => HOOKS_GROUP,
         HomeItem::ProjectInvalid
         | HomeItem::ProjectMissing(_)
         | HomeItem::ProjectTarget(_)
@@ -151,6 +160,7 @@ pub(super) fn home_group(item: &HomeItem) -> &'static str {
         HomeItem::GlobalInvalid
         | HomeItem::GlobalSetup
         | HomeItem::GlobalExternal(_)
+        | HomeItem::GlobalOwned(_)
         | HomeItem::GlobalTarget(_) => "GLOBAL",
         HomeItem::Library => "LIBRARY",
     }
@@ -180,6 +190,8 @@ fn home_group_title(input: &OverviewInput<'_>, group: &str) -> String {
     }
 }
 
+/// The Home header's second row: a message, the getting-started prompt when no Global
+/// manifest exists, or a blank row. `None` off Home.
 pub(super) fn home_header_line(input: &OverviewInput<'_>) -> Option<Line<'static>> {
     if !input.is_home {
         return None;
@@ -197,6 +209,12 @@ pub(super) fn home_header_line(input: &OverviewInput<'_>) -> Option<Line<'static
                 active_theme().error
             }),
         ));
+    }
+    // Only a home without a Global manifest is told how to get started. A configured
+    // home, or one whose manifest was refused (its GLOBAL row reports why), keeps the row
+    // blank so the header, and a message shown in it, stay where they are.
+    if input.global.is_some() || input.global_error.is_some() {
+        return Some(Line::default());
     }
     Some(Line::from(vec![
         Span::styled(
@@ -237,13 +255,15 @@ pub(super) fn render_home(
             if !rows.is_empty() {
                 rows.push(ListItem::new(""));
             }
-            let title = home_group_title(input, group);
-            rows.push(ListItem::new(Line::styled(
-                title,
-                Style::new()
-                    .fg(active_theme().secondary)
-                    .add_modifier(Modifier::BOLD),
-            )));
+            if group != HOOKS_GROUP {
+                let title = home_group_title(input, group);
+                rows.push(ListItem::new(Line::styled(
+                    title,
+                    Style::new()
+                        .fg(active_theme().secondary)
+                        .add_modifier(Modifier::BOLD),
+                )));
+            }
             previous_group = group;
         }
         if index == (*home_index) {
@@ -320,6 +340,7 @@ fn home_line(input: &OverviewInput<'_>, item: &HomeItem, width: usize) -> Line<'
             }
             Line::from(spans)
         }
+        HomeItem::Hooks => hooks_home_line(input),
         HomeItem::ProjectInvalid => Line::styled(
             "  project.toml is invalid · Enter details",
             Style::new().fg(active_theme().error),
@@ -435,30 +456,29 @@ fn home_line(input: &OverviewInput<'_>, item: &HomeItem, width: usize) -> Line<'
         HomeItem::GlobalExternal(index) => input.global_sources.get(*index).map_or_else(
             || Line::raw("  unknown global source"),
             |(runtime, source)| {
-                // Paths align on the longest one shown, within what the widest status
-                // leaves of the row; a longer path loses its start.
-                let (longest_path, longest_status) =
-                    input
-                        .global_sources
-                        .iter()
-                        .fold((0, 0), |(path, status), (_, source)| {
-                            (
-                                path.max(UnicodeWidthStr::width(source.display.as_str())),
-                                status.max(UnicodeWidthStr::width(
-                                    global_source_status(input, source).as_str(),
-                                )),
-                            )
-                        });
-                // The indent, the runtime column and two separators take 12 columns.
-                let path_width = longest_path.min(width.saturating_sub(longest_status + 12));
-                Line::raw(format!(
-                    "  {} {} {}",
-                    pad_right(runtime.label(), 8),
-                    pad_right(&truncate_start(&source.display, path_width), path_width),
-                    global_source_status(input, source)
-                ))
+                global_file_line(
+                    input,
+                    &global_source_name(input, *runtime, source),
+                    &source.display,
+                    &global_source_status(input, source),
+                    width,
+                )
             },
         ),
+        HomeItem::GlobalOwned(index) => {
+            input.inspection.global_owned_files.get(*index).map_or_else(
+                || Line::raw("  unknown owned global file"),
+                |file| {
+                    global_file_line(
+                        input,
+                        &file.name,
+                        &owned_file_display(input, &file.path),
+                        &file.home_status(),
+                        width,
+                    )
+                },
+            )
+        }
         HomeItem::GlobalTarget(id) => {
             let status = input
                 .global
@@ -483,6 +503,13 @@ fn home_line(input: &OverviewInput<'_>, item: &HomeItem, width: usize) -> Line<'
                                 == InstructionStatus::Global(GlobalTargetStatus::Unmanaged)
                             {
                                 view.instruction_status.label().into()
+                            } else if view.problem.is_some() {
+                                // The only Global problem: the Grok Build terminal app skips
+                                // the rule; the details name the setting and the fix.
+                                format!(
+                                    "managed by mdmanager · {} · terminal app skips it · Enter details",
+                                    view.instruction_status.label()
+                                )
                             } else {
                                 format!(
                                     "managed by mdmanager · {}",
@@ -520,6 +547,26 @@ fn home_line(input: &OverviewInput<'_>, item: &HomeItem, width: usize) -> Line<'
                 },
             )
         }
+        HomeItem::Library if input.global.is_none() && input.global_error.is_some() => {
+            // The Global manifest was refused: only Project Sections can be browsed.
+            let project = input
+                .project
+                .as_ref()
+                .map_or(0, |project| project.manifest.sections.len());
+            let mut detail = "  · Personal library unavailable".to_owned();
+            if input.project.is_some() {
+                detail.push_str(&format!(
+                    " · {project} Project Section{}",
+                    if project == 1 { "" } else { "s" }
+                ));
+            } else {
+                detail.push_str(" · Enter details");
+            }
+            Line::from(vec![
+                Span::raw("  Browse Profiles & Sections"),
+                Span::styled(detail, Style::new().fg(active_theme().warning)),
+            ])
+        }
         HomeItem::Library => {
             let profiles = input
                 .global
@@ -550,11 +597,124 @@ fn home_line(input: &OverviewInput<'_>, item: &HomeItem, width: usize) -> Line<'
 }
 
 /// What Home says about a Global source mdmanager does not manage.
+/// The Home HOOKS row: how many hooks any runtime has here and how many problems they have,
+/// or `all run`; `checking hooks…` until the reload worker's first hook report arrives.
+fn hooks_home_line(input: &OverviewInput<'_>) -> Line<'static> {
+    let heading = Span::styled(
+        format!("{HOOKS_GROUP} · "),
+        Style::new()
+            .fg(active_theme().secondary)
+            .add_modifier(Modifier::BOLD),
+    );
+    let Some(report) = &input.inspection.hook_report else {
+        return Line::from(vec![
+            heading,
+            Span::styled("checking hooks…", Style::new().fg(active_theme().muted)),
+        ]);
+    };
+    let hooks = report.rows().len();
+    if hooks == 0 {
+        return Line::from(vec![
+            heading,
+            Span::styled("no hooks", Style::new().fg(active_theme().muted)),
+        ]);
+    }
+    let problems = report.problems().len();
+    Line::from(vec![
+        heading,
+        Span::raw(format!(
+            "{hooks} hook{} · ",
+            if hooks == 1 { "" } else { "s" }
+        )),
+        match problems {
+            0 => Span::styled("all run", Style::new().fg(active_theme().success)),
+            count => Span::styled(
+                format!("{count} problem{}", if count == 1 { "" } else { "s" }),
+                Style::new().fg(active_theme().warning),
+            ),
+        },
+    ])
+}
+
+/// A Global source's Home name: the recorded target's name when deployment state owns the file,
+/// so a file both Grok Build apps load carries the name `mdmanager status` gives its target,
+/// else the first runtime that loads it.
+fn global_source_name(
+    input: &OverviewInput<'_>,
+    runtime: ContextRuntime,
+    source: &ContextSource,
+) -> String {
+    input
+        .inspection
+        .owned_global_file(&source.path)
+        .map_or_else(|| runtime.label().to_owned(), |owned| owned.name.clone())
+}
+
+/// A Global source's Home status: its ownership record when deployment state has one, else
+/// its symlink status or `existing · not managed by mdmanager`.
 fn global_source_status(input: &OverviewInput<'_>, source: &ContextSource) -> String {
+    if let Some(owned) = input.inspection.owned_global_file(&source.path) {
+        return owned.home_status();
+    }
     symlink_info(input.inspection, &source.path).map_or_else(
         || "existing · not managed by mdmanager".into(),
         |info| symlink_home_status(input, &info),
     )
+}
+
+fn owned_file_display(input: &OverviewInput<'_>, path: &Path) -> String {
+    display_path(path, input.paths, &input.inspection.context.directory)
+}
+
+/// One Global file row: a name column, the path, and its status. Names align on the longest
+/// one any Global file row shows, such as `Grok Build`; paths align on the longest one, within
+/// what the widest name and status leave of the row, and a longer path loses its start.
+fn global_file_line(
+    input: &OverviewInput<'_>,
+    name: &str,
+    display: &str,
+    status: &str,
+    width: usize,
+) -> Line<'static> {
+    let sources = input.global_sources.iter().map(|(runtime, source)| {
+        (
+            UnicodeWidthStr::width(global_source_name(input, *runtime, source).as_str()),
+            UnicodeWidthStr::width(source.display.as_str()),
+            UnicodeWidthStr::width(global_source_status(input, source).as_str()),
+        )
+    });
+    let owned = input
+        .inspection
+        .home_items
+        .iter()
+        .filter_map(|item| match item {
+            HomeItem::GlobalOwned(index) => input.inspection.global_owned_files.get(*index),
+            _ => None,
+        })
+        .map(|file| {
+            (
+                UnicodeWidthStr::width(file.name.as_str()),
+                UnicodeWidthStr::width(owned_file_display(input, &file.path).as_str()),
+                UnicodeWidthStr::width(file.home_status().as_str()),
+            )
+        });
+    let (longest_name, longest_path, longest_status) = sources.chain(owned).fold(
+        (0, 0, 0),
+        |(name, path, status), (row_name, row_path, row_status)| {
+            (
+                name.max(row_name),
+                path.max(row_path),
+                status.max(row_status),
+            )
+        },
+    );
+    // The indent and two separators take 4 columns beside the name column.
+    let path_width = longest_path.min(width.saturating_sub(longest_status + longest_name + 4));
+    Line::raw(format!(
+        "  {} {} {status}",
+        pad_right(name, longest_name),
+        pad_right(&truncate_start(display, path_width), path_width),
+    ))
 }
 
 fn managed_home_signal(input: &OverviewInput<'_>, reference: &ManagedRef) -> HomeSignal {
@@ -712,7 +872,7 @@ mod tests {
     use crate::deploy;
     use std::fs;
 
-    use super::super::inspection::symlink_info;
+    use super::super::inspection::{external_file_about, symlink_info};
 
     #[test]
     fn home_keeps_the_existing_groups() {
@@ -757,6 +917,237 @@ mod tests {
         app.message = Some((true, "Updated from disk".into()));
         let screen = draw(&mut app);
         assert!(screen.contains("Updated from disk"));
+    }
+
+    #[test]
+    fn home_getting_started_prompt_needs_a_missing_global_manifest() {
+        let (_home, _repository, paths, mut app) = global_fixture();
+        let configured = draw(&mut app);
+        assert!(configured.contains("GLOBAL INSTRUCTIONS"));
+        assert!(!configured.contains("mdmanager docs start"));
+
+        fs::write(&paths.config, "not = [valid").unwrap();
+        app.reload_from_disk();
+        assert!(app.global.is_none() && app.global_error.is_some());
+        app.view = View::Home;
+        app.message = None;
+        let refused = draw(&mut app);
+        assert!(refused.contains("Global Instructions unavailable"));
+        assert!(!refused.contains("mdmanager docs start"));
+    }
+
+    // Records `path` with `contents` in deployment state under target `id`, as an earlier
+    // version or a removed target left it.
+    fn record_owned_file(paths: &Paths, id: &str, path: &Path, contents: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+        let state = deploy::state_path(paths);
+        let mut source = fs::read_to_string(&state).unwrap();
+        source.push_str(&format!(
+            "\n[targets.{id}]\npath = \"{}\"\nhash = \"{}\"\n",
+            path.display(),
+            crate::config::sha256_hex(contents.as_bytes())
+        ));
+        fs::write(&state, source).unwrap();
+    }
+
+    // Applies Profile default, then records a Cursor rule as 0.5.x left it: an ownership record
+    // for a target the catalog no longer has. Returns the rule's path.
+    fn record_cursor_rule(home: &Path, paths: &Paths, app: &App) -> PathBuf {
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        deploy::apply(app.global.as_ref().unwrap(), "default", None, false, true).unwrap();
+        let rule = home.join(".cursor/rules/mdmanager.mdc");
+        record_owned_file(
+            paths,
+            "cursor",
+            &rule,
+            "---\nalwaysApply: true\n---\n\n# Global Cursor\n",
+        );
+        rule
+    }
+
+    fn home_row<'a>(screen: &'a str, path: &str) -> &'a str {
+        screen
+            .lines()
+            .find(|line| line.contains(path))
+            .unwrap_or_else(|| panic!("no Home row for {path}:\n{screen}"))
+    }
+
+    #[test]
+    fn refused_global_manifest_labels_files_by_their_ownership_records() {
+        let (home, _repository, paths, mut app) = global_fixture();
+        record_cursor_rule(home.path(), &paths, &app);
+        fs::write(&paths.config, "not = [valid").unwrap();
+        app.reload_from_disk();
+        assert!(app.global.is_none() && app.global_error.is_some());
+
+        // The problem names its own fix, so the modal points at the manifest, not doctor.
+        let View::Info { kind, text, .. } = &app.view else {
+            panic!("expected the refused manifest diagnostic");
+        };
+        assert!(*kind == DiagnosticKind::Global);
+        assert!(text.contains(app.global_error.as_deref().unwrap()));
+        assert!(text.contains(&display_path(
+            &paths.config,
+            &paths,
+            &app.inspection.context.directory
+        )));
+        assert!(!text.contains("mdmanager doctor"));
+
+        assert!(app.back() == SessionAction::Continue);
+        let screen = draw(&mut app);
+        for path in ["~/.claude/CLAUDE.md", "~/.codex/AGENTS.md", "mdmanager.mdc"] {
+            let row = home_row(&screen, path);
+            assert!(row.contains("managed by mdmanager · unchanged"), "{row}");
+            assert!(!row.contains("not managed"), "{row}");
+        }
+        // 0.5.x recorded the Grok Build rule as target `cursor`; the row carries the name
+        // `mdmanager status` gives the renamed target, never a runtime's, also when Grok's Cursor
+        // rules cell is off and the terminal app no longer loads it.
+        fs::create_dir_all(home.path().join(".grok")).unwrap();
+        fs::write(
+            home.path().join(".grok/config.toml"),
+            "[compat.cursor]\nrules = false\n",
+        )
+        .unwrap();
+        app.reload_from_disk();
+        let rule = home_row(&draw(&mut app), "mdmanager.mdc").to_owned();
+        let words: Vec<&str> = rule
+            .split_whitespace()
+            .filter(|word| word.chars().any(char::is_alphanumeric))
+            .take(3)
+            .collect();
+        assert_eq!(
+            words,
+            ["Grok", "Build", "~/.cursor/rules/mdmanager.mdc"],
+            "{rule}"
+        );
+        let library = home_row(&screen, "Browse Profiles & Sections");
+        assert!(
+            library.contains("Personal library unavailable"),
+            "{library}"
+        );
+        assert!(!library.contains("0 Profiles"), "{library}");
+
+        fs::write(home.path().join(".codex/AGENTS.md"), "# Edited by hand\n").unwrap();
+        app.reload_from_disk();
+        let screen = draw(&mut app);
+        assert!(home_row(&screen, "~/.codex/AGENTS.md").contains("managed by mdmanager · changed"));
+
+        // Without a Project there is nothing to browse, so Enter explains why.
+        app.home_index = app
+            .home_items()
+            .iter()
+            .position(|item| matches!(item, HomeItem::Library))
+            .unwrap();
+        enter_home(&mut app);
+        assert!(matches!(
+            &app.view,
+            View::Info {
+                kind: DiagnosticKind::Global,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn home_lists_retired_global_files_with_their_release_fix() {
+        let (home, repository, paths, mut app) = global_fixture();
+        // Grok Build loads the old rule, so its runtime row carries the record.
+        record_cursor_rule(home.path(), &paths, &app);
+        // No runtime loads this one, so it gets a row of its own.
+        let legacy = home.path().join(".config/legacy/AGENTS.md");
+        record_owned_file(&paths, "legacy", &legacy, "# Legacy\n");
+        app.reload_from_disk();
+        assert!(app.global_error.is_none());
+
+        let screen = draw(&mut app);
+        assert!(home_row(&screen, "mdmanager.mdc").contains("retired · unchanged"));
+        assert!(home_row(&screen, "legacy/AGENTS.md").contains("retired · unchanged"));
+        app.home_index = app
+            .home_items()
+            .iter()
+            .position(|item| {
+                matches!(item, HomeItem::GlobalOwned(index)
+                    if app.inspection.global_owned_files[*index].path == legacy)
+            })
+            .unwrap();
+        enter_home(&mut app);
+        let View::File { path, about, .. } = app.view.clone() else {
+            panic!("expected the retired file's details");
+        };
+        assert_eq!(path, legacy);
+        let about = external_file_about(
+            None,
+            &app.inspection,
+            &app.local_repository,
+            &app.project,
+            repository.path(),
+            &about,
+            &path,
+        );
+        assert!(
+            about.contains(&format!("mdmanager release {}", legacy.display())),
+            "{about}"
+        );
+
+        // A named pipe at the path is reported as changed; reading it would block the reload.
+        fs::remove_file(&legacy).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&legacy)
+                .status()
+                .unwrap()
+                .success()
+        );
+        app.reload_from_disk();
+        app.view = View::Home;
+        assert!(home_row(&draw(&mut app), "legacy/AGENTS.md").contains("retired · changed"));
+
+        fs::remove_file(&legacy).unwrap();
+        app.reload_from_disk();
+        assert!(home_row(&draw(&mut app), "legacy/AGENTS.md").contains("retired · missing"));
+    }
+
+    #[test]
+    fn home_flags_a_grok_build_rule_the_terminal_app_skips() {
+        let (home, _repository, paths, mut app) = global_fixture();
+        let manifest = fs::read_to_string(&paths.config).unwrap().replace(
+            "[profiles.default]\n",
+            "[targets.grok]\npath = \"~/.cursor/rules/mdmanager.mdc\"\ntitle = \"Global Grok Build\"\n\n[profiles.default]\ngrok = [\"common\"]\n",
+        );
+        fs::write(&paths.config, manifest).unwrap();
+        app.reload_from_disk();
+        deploy::apply(app.global.as_ref().unwrap(), "default", None, false, true).unwrap();
+        app.reload_from_disk();
+        assert!(!home_row(&draw(&mut app), "Grok Build").contains("skips"));
+
+        let config = home.path().join(".grok/config.toml");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(&config, "[compat.cursor]\nrules = false\n").unwrap();
+        app.reload_from_disk();
+        let row = home_row(&draw(&mut app), "Grok Build").to_owned();
+        assert!(row.contains("◐ managed by mdmanager · current"), "{row}");
+        assert!(row.contains("terminal app skips it"), "{row}");
+
+        // The details name the setting and its fix.
+        app.home_index = app
+            .home_items()
+            .iter()
+            .position(|item| matches!(item, HomeItem::GlobalTarget(id) if id == "grok"))
+            .unwrap();
+        enter_home(&mut app);
+        let View::Managed(reference) = app.view.clone() else {
+            panic!("expected the Grok Build target's details");
+        };
+        let problem = managed_workspace(&app.inspection.managed, &reference)
+            .unwrap()
+            .problem
+            .clone()
+            .unwrap();
+        assert!(problem.contains("[compat.cursor]"), "{problem}");
+        assert!(problem.contains("~/.grok/config.toml"), "{problem}");
     }
 
     #[test]
@@ -866,6 +1257,7 @@ mod tests {
             &OverviewInput {
                 global: &app.global,
                 global_active_profile: &app.global_active_profile,
+                global_error: &app.global_error,
                 global_sources: &app.global_sources,
                 inspection: &app.inspection,
                 is_home: matches!(app.view, View::Home),

@@ -20,6 +20,9 @@ pub(crate) struct Paths {
     pub(crate) config: PathBuf,
     pub(crate) data_dir: PathBuf,
     pub(crate) state_dir: PathBuf,
+    /// Claude Code's system directory for organization-managed instructions and settings
+    /// (`claude_managed_system_dir`); tests point it into their fixture home.
+    pub(crate) claude_managed: PathBuf,
 }
 
 impl Paths {
@@ -36,6 +39,7 @@ impl Paths {
             state_dir: data_dir.join("state"),
             data_dir,
             home,
+            claude_managed: claude_managed_system_dir(),
         })
     }
 
@@ -47,8 +51,21 @@ impl Paths {
             state_dir: data_dir.join("state"),
             data_dir,
             home: home.to_owned(),
+            claude_managed: home.join("claude-managed"),
         }
     }
+}
+
+/// Claude Code's system directory for organization-managed instructions and settings on this
+/// operating system.
+fn claude_managed_system_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    let directory = "/Library/Application Support/ClaudeCode";
+    #[cfg(target_os = "windows")]
+    let directory = r"C:\Program Files\ClaudeCode";
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let directory = "/etc/claude-code";
+    PathBuf::from(directory)
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -58,15 +75,29 @@ pub(crate) struct Target {
     pub(crate) title: String,
 }
 
-/// Display name of a managed target id, such as `claude` -> `Claude`, shared by the Global,
-/// Project, and Local CLI and TUI surfaces. A Global target's `title` is the rendered document
-/// heading, not this label.
+/// Display name of a managed target id, such as `claude` -> `Claude` and `grok` -> `Grok Build`
+/// (the product name; code spells it `grok`), shared by the Global, Project, and Local CLI and
+/// TUI surfaces. A Global target's `title` is the rendered document heading, not this label.
 pub(crate) fn target_display_name(id: &str) -> String {
+    if id == "grok" {
+        return "Grok Build".into();
+    }
     let mut chars = id.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
         None => String::new(),
     }
+}
+
+/// Display name of the target an ownership record belongs to. A record keeps the target ID that
+/// wrote the file, and mdmanager 0.5 and earlier wrote the Grok Build rule as the target `cursor`,
+/// so a `cursor` record at a Grok Build rule path (`is_grok_mdc_rule`) is named `Grok Build`, as
+/// the renamed target that takes it over is. Every other record is named by its target ID.
+pub(crate) fn recorded_target_display_name(id: &str, path: &Path, paths: &Paths) -> String {
+    if id == "cursor" && is_grok_mdc_rule(path, paths) {
+        return target_display_name("grok");
+    }
+    target_display_name(id)
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -123,6 +154,7 @@ impl GlobalConfig {
     pub(crate) fn load(paths: &Paths) -> Result<Self, String> {
         let (source, manifest) = Self::load_manifest(paths)?;
         let contents = read_sections(&manifest, paths)?;
+        grok_build_duplicate_refusal(&manifest, &contents, paths)?;
 
         Ok(Self {
             paths: paths.clone(),
@@ -261,13 +293,17 @@ impl GlobalConfig {
                 self.target_names().collect::<Vec<_>>().join(", ")
             )
         })?;
-        let mut output = if is_antigravity_rule(
-            &expand_target_path(&target_config.path, &self.paths.home)?,
-            &self.paths,
-        ) {
+        let output_path = expand_target_path(&target_config.path, &self.paths.home)?;
+        let mut output = if is_antigravity_rule(&output_path, &self.paths) {
             // Antigravity silently drops a rule whose frontmatter sets no trigger.
             format!(
                 "{ANTIGRAVITY_RULE_FRONTMATTER}\n# {}\n",
+                target_config.title.trim()
+            )
+        } else if is_grok_mdc_rule(&output_path, &self.paths) {
+            // Both Grok Build apps apply a `.mdc` rule in every session only with this header.
+            format!(
+                "{GROK_MDC_RULE_FRONTMATTER}\n# {}\n",
                 target_config.title.trim()
             )
         } else {
@@ -308,6 +344,48 @@ pub(crate) fn is_grok_rule(path: &Path, paths: &Paths) -> bool {
                 || parent == crate::context::grok::grok_home(paths).join("rules")
         })
 }
+
+/// A Grok Build rule Target: a Cursor `.mdc` rule directly inside `~/.cursor/rules`, the one home
+/// rule both Grok Build apps load. The terminal app (`grok`, 2.0.13 and later) reads `.mdc` rules
+/// only directly in that folder, in every folder it runs in, trusted or not; the desktop app
+/// (formerly Cursor, still `Cursor.app`) documents that folder as its local user rule folder and
+/// never reads `~/.grok/rules`. No environment variable moves `~/.cursor` for either app.
+pub(crate) fn is_grok_mdc_rule(path: &Path, paths: &Paths) -> bool {
+    path.extension().is_some_and(|extension| extension == "mdc")
+        && path.parent() == Some(paths.home.join(".cursor/rules").as_path())
+}
+
+/// Whether `path` lies below a `.cursor/rules` folder, where Cursor and the Grok Build apps look
+/// for rules; `is_grok_mdc_rule` names the only place below one that a Global target may use.
+fn is_below_cursor_rules(path: &Path) -> bool {
+    path.components()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .any(|pair| pair[0].as_os_str() == ".cursor" && pair[1].as_os_str() == "rules")
+}
+
+/// The heading of the `mdmanager docs grok` section that walks a 0.5.x Cursor target, or a 0.6.0
+/// `~/.grok/rules` target, over to the Grok Build rule; the Cursor target refusal names it.
+const CURSOR_MOVE_GUIDE_SECTION: &str = "Moving from Cursor to Grok Build";
+
+/// How the Cursor target refusal names the Cursor move guide: the `mdmanager docs grok` section
+/// [`CURSOR_MOVE_GUIDE_SECTION`].
+fn cursor_move_guide() -> String {
+    format!("`mdmanager docs grok`, section {CURSOR_MOVE_GUIDE_SECTION}")
+}
+
+/// The guide a refused Global manifest's error names, so `mdmanager doctor` can send the user to
+/// the same place as the refusal. Only the Cursor target refusal names one.
+pub(crate) fn refused_manifest_guide(error: &str) -> Option<String> {
+    let guide = cursor_move_guide();
+    error.contains(&guide).then_some(guide)
+}
+
+/// The frontmatter every Grok Build rule Target renders first. Both Grok Build apps apply a `.mdc`
+/// rule in every session only with the bare `alwaysApply: true`, and the terminal app strips the
+/// frontmatter from the prompt. mdmanager 0.5 and earlier rendered the same bytes for its Cursor
+/// target at this path, so that file still matches while its title and Sections are unchanged.
+const GROK_MDC_RULE_FRONTMATTER: &str = "---\nalwaysApply: true\n---\n";
 
 /// An Antigravity rule Target: a `.md` file directly inside `~/.gemini/config/rules`. Antigravity
 /// (agy, the IDE and the App) loads an always-on rule there in every folder, and no other supported
@@ -411,7 +489,7 @@ fn validate_manifest(manifest: &Manifest, paths: &Paths) -> Result<(), String> {
         // the Grok-specific path to use rather than the generic AGENTS.md/CLAUDE.md advice.
         if is_grok_home_named_file(&output, paths) {
             return Err(format!(
-                "target {id} path {} is not a supported Grok Global file: Grok loads named files directly in ~/.grok or $GROK_HOME but does not document them, and only ~/.grok/rules/*.md is a documented Grok Global path; use ~/.grok/rules/mdmanager.md",
+                "target {id} path {} is not a supported Grok Build Global file: the Grok Build terminal app loads named files directly in ~/.grok or $GROK_HOME but does not document them, and only ~/.cursor/rules/*.mdc and ~/.grok/rules/*.md are documented Grok Build Global paths; use ~/.cursor/rules/mdmanager.mdc, which both Grok Build apps load",
                 target.path
             ));
         }
@@ -423,31 +501,41 @@ fn validate_manifest(manifest: &Manifest, paths: &Paths) -> Result<(), String> {
                 target.path
             ));
         }
-        // Unsupported: Cursor. The Cursor editor runtime was removed; a `.mdc` rule target that
-        // earlier mdmanager versions deployed under `.cursor/rules` is refused, not migrated, and
-        // its deployed file is left in place.
         if output
             .extension()
             .is_some_and(|extension| extension == "mdc")
-            && output
-                .components()
-                .collect::<Vec<_>>()
-                .windows(2)
-                .any(|pair| pair[0].as_os_str() == ".cursor" && pair[1].as_os_str() == "rules")
+            && is_below_cursor_rules(&output)
+            && !is_grok_mdc_rule(&output, paths)
         {
+            let reason = if output.starts_with(paths.home.join(".cursor/rules")) {
+                "the Grok Build terminal app never loads a .mdc rule in a subfolder of ~/.cursor/rules"
+            } else {
+                "a project's .cursor/rules loads only in that project, not in every folder"
+            };
             return Err(format!(
-                "target {id} path {} is a Cursor rule, and mdmanager no longer supports Cursor; remove [targets.{id}] and the {id} entry of every Profile from mdmanager.toml",
+                "target {id} path {} is not a Grok Build Global rule: {reason}; use ~/.cursor/rules/mdmanager.mdc",
                 target.path
+            ));
+        }
+        // mdmanager 0.5 and earlier named this target `cursor`, for the Cursor editor, which is
+        // now the Grok Build desktop app. Renaming the target keeps the deployed file owned: its
+        // ownership record follows the path (see `deploy::ownership_record`).
+        if id == "cursor" && is_grok_mdc_rule(&output, paths) {
+            return Err(format!(
+                "target cursor path {} is the Grok Build rule, which both Grok Build apps load (the desktop app was Cursor); rename [targets.cursor] to [targets.grok] and the cursor entry of every Profile to grok in mdmanager.toml; see {}, before you apply",
+                target.path,
+                cursor_move_guide()
             ));
         }
         if !matches!(
             output.file_name().and_then(|name| name.to_str()),
             Some("AGENTS.md" | "CLAUDE.md")
-        ) && !is_grok_rule(&output, paths)
+        ) && !is_grok_mdc_rule(&output, paths)
+            && !is_grok_rule(&output, paths)
             && !is_antigravity_rule(&output, paths)
         {
             return Err(format!(
-                "target {id} path must end with AGENTS.md or CLAUDE.md, or be a .md file directly in ~/.grok/rules, or a .md file directly in ~/.gemini/config/rules"
+                "target {id} path must end with AGENTS.md or CLAUDE.md, or be a .mdc file directly in ~/.cursor/rules, a .md file directly in ~/.grok/rules, or a .md file directly in ~/.gemini/config/rules"
             ));
         }
         if output == paths.home.join(".claude/AGENTS.md") {
@@ -488,6 +576,64 @@ fn validate_manifest(manifest: &Manifest, paths: &Paths) -> Result<(), String> {
                 if !seen.insert(id) {
                     return Err(format!(
                         "profile {profile_id}/{target_id} contains section {id} more than once"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a Profile whose Grok Build rule target (`~/.cursor/rules/*.mdc`) and Grok rule target
+/// (`~/.grok/rules/*.md`) carry the same Section text: the Grok Build terminal app loads both
+/// files in every folder, so it would get that text twice. Sections compare by their text, so two
+/// Section IDs reading one file, or holding a copy, count as the same. Sections with different
+/// text may go to each, such as terminal-only instructions in `~/.grok/rules`.
+///
+/// Unsupported: deploying the same Sections to both apps through both files while
+/// `[compat.cursor] rules = false` keeps the terminal app off `.mdc` rules. Validation does not
+/// read Grok's configuration, and the default configuration loads both.
+fn grok_build_duplicate_refusal(
+    manifest: &Manifest,
+    contents: &IndexMap<String, String>,
+    paths: &Paths,
+) -> Result<(), String> {
+    let output = |target_id: &str| {
+        manifest
+            .targets
+            .get(target_id)
+            .and_then(|target| expand_target_path(&target.path, &paths.home).ok())
+    };
+    let text = |section: &str| contents.get(section).map(|content| content.trim());
+    for (profile_id, targets) in &manifest.profiles {
+        for (mdc_id, mdc_sections) in targets
+            .iter()
+            .filter(|(id, _)| output(id).is_some_and(|path| is_grok_mdc_rule(&path, paths)))
+        {
+            for (rule_id, rule_sections) in targets
+                .iter()
+                .filter(|(id, _)| output(id).is_some_and(|path| is_grok_rule(&path, paths)))
+            {
+                let repeated = rule_sections
+                    .iter()
+                    .filter(|section| {
+                        mdc_sections
+                            .iter()
+                            .any(|other| text(other).is_some() && text(other) == text(section))
+                    })
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                if !repeated.is_empty() {
+                    let (noun, pronoun) = if repeated.len() == 1 {
+                        ("section", "it")
+                    } else {
+                        ("sections", "them")
+                    };
+                    return Err(format!(
+                        "profile {profile_id} gives {rule_id} ({}) {noun} {} with the same text as a section of {mdc_id} ({}); the Grok Build terminal app loads both files, so it would get that text twice. Remove {pronoun} from {rule_id}: {mdc_id} reaches both Grok Build apps",
+                        manifest.targets[rule_id].path,
+                        repeated.join(", "),
+                        manifest.targets[mdc_id].path,
                     ));
                 }
             }
@@ -1032,6 +1178,7 @@ path = "sections/local.md"
     fn rejects_targets_outside_the_supported_file_families() {
         for path in [
             "~/.claude/rules/shared.md",
+            "~/.cursor/rules/shared.md",
             "~/.cursor/shared.mdc",
             "~/.grok/rules/nested/shared.md",
             "~/.grok/shared.md",
@@ -1048,13 +1195,48 @@ path = "sections/local.md"
                 "{path}"
             );
         }
-        // A Cursor rule target from an earlier version is refused by name, not as a bad path.
-        let source = VALID.replace("~/.claude/CLAUDE.md", "~/.cursor/rules/mdmanager.mdc");
+        // The Grok Build terminal app reads `.mdc` rules only directly in a `.cursor/rules`
+        // folder, and a project's folder is not a Global location.
+        for path in [
+            "~/.cursor/rules/nested/shared.mdc",
+            "~/work/.cursor/rules/shared.mdc",
+        ] {
+            let source = VALID.replace("~/.claude/CLAUDE.md", path);
+            let (_temp, global) = global(&source, &[("sections/common.md", "text")]);
+            assert!(
+                global
+                    .unwrap_err()
+                    .contains("use ~/.cursor/rules/mdmanager.mdc"),
+                "{path}"
+            );
+        }
+        // mdmanager 0.5's `cursor` target at the Grok Build rule is refused with the rename that
+        // keeps its file owned.
+        let source = VALID
+            .replace("[targets.claude]", "[targets.cursor]")
+            .replace("claude = [", "cursor = [")
+            .replace("~/.claude/CLAUDE.md", "~/.cursor/rules/mdmanager.mdc");
         let (_temp, cursor) = global(&source, &[("sections/common.md", "text")]);
         let error = cursor.unwrap_err();
         assert!(
-            error.contains("Cursor") && error.contains("[targets.claude]"),
+            error.contains("rename [targets.cursor] to [targets.grok]"),
             "{error}"
+        );
+        // The refusal sends the user to the guide by its heading, so renaming that heading must
+        // not leave the refusal pointing nowhere.
+        assert!(
+            error.contains("`mdmanager docs grok`") && error.contains(CURSOR_MOVE_GUIDE_SECTION),
+            "{error}"
+        );
+        // `mdmanager doctor` sends the user to the same guide, and only for this refusal.
+        assert_eq!(refused_manifest_guide(&error), Some(cursor_move_guide()));
+        assert_eq!(refused_manifest_guide("duplicate section id common"), None);
+        assert!(
+            crate::docs::render(Some("grok"))
+                .unwrap()
+                .lines()
+                .any(|line| line == format!("## {CURSOR_MOVE_GUIDE_SECTION}")),
+            "docs/grok.md has no section {CURSOR_MOVE_GUIDE_SECTION}"
         );
         // Claude has no user-level AGENTS.md; it would load as a project file beside CLAUDE.md.
         let source = VALID.replace("~/.claude/CLAUDE.md", "~/.claude/AGENTS.md");
@@ -1072,7 +1254,7 @@ path = "sections/local.md"
             assert!(
                 global
                     .unwrap_err()
-                    .contains("use ~/.grok/rules/mdmanager.md"),
+                    .contains("use ~/.cursor/rules/mdmanager.mdc"),
                 "{path}"
             );
         }
@@ -1126,6 +1308,61 @@ path = "sections/local.md"
         assert_eq!(
             global.unwrap().render("default", "claude").unwrap(),
             "# Global Claude\n\nText\n"
+        );
+    }
+
+    #[test]
+    fn grok_mdc_rule_target_renders_always_apply_frontmatter() {
+        let source = VALID.replace("~/.claude/CLAUDE.md", "~/.cursor/rules/mdmanager.mdc");
+        let (_temp, global) = global(&source, &[("sections/common.md", "Text\n")]);
+        // Both Grok Build apps apply the rule in every session only with the bare `true`.
+        assert_eq!(
+            global.unwrap().render("default", "claude").unwrap(),
+            "---\nalwaysApply: true\n---\n\n# Global Claude\n\nText\n"
+        );
+    }
+
+    #[test]
+    fn refuses_a_profile_sending_a_section_to_both_grok_build_rule_files() {
+        let source = VALID
+            .replace("~/.claude/CLAUDE.md", "~/.cursor/rules/mdmanager.mdc")
+            .replace(
+                "[profiles.default]",
+                "[[sections]]\nid = \"terminal\"\nname = \"Terminal\"\npath = \"sections/terminal.md\"\n\n[targets.grok]\npath = \"~/.grok/rules/mdmanager.md\"\ntitle = \"Global Grok\"\n\n[profiles.default]",
+            );
+        let sections = [
+            ("sections/common.md", "text"),
+            ("sections/terminal.md", "terminal text"),
+        ];
+        // Distinct Sections may go to each file, such as terminal-only instructions.
+        let distinct = source.replace(
+            "claude = [\"common\"]",
+            "claude = [\"common\"]\ngrok = [\"terminal\"]",
+        );
+        let (_temp, loaded) = global(&distinct, &sections);
+        assert!(loaded.is_ok(), "{:?}", loaded.err());
+        let shared = source.replace(
+            "claude = [\"common\"]",
+            "claude = [\"common\"]\ngrok = [\"terminal\", \"common\"]",
+        );
+        let (_temp, refused) = global(&shared, &sections);
+        let error = refused.unwrap_err();
+        assert!(
+            error.contains("profile default") && error.contains("section common with the same"),
+            "{error}"
+        );
+        // A second Section ID reading the same file carries the same text.
+        let alias = distinct
+            .replace(
+                "[targets.grok]",
+                "[[sections]]\nid = \"common-again\"\nname = \"Common again\"\npath = \"sections/common.md\"\n\n[targets.grok]",
+            )
+            .replace("grok = [\"terminal\"]", "grok = [\"terminal\", \"common-again\"]");
+        let (_temp, refused) = global(&alias, &sections);
+        let error = refused.unwrap_err();
+        assert!(
+            error.contains("section common-again with the same"),
+            "{error}"
         );
     }
 

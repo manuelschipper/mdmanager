@@ -4,7 +4,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::config::{GlobalConfig, Paths, atomic_create};
-use crate::context::grok::grok_home;
 use crate::context::{claude_config_dir, pi_agent_dir};
 use crate::section::validate_relative_path;
 
@@ -34,12 +33,13 @@ pub(crate) fn manifest(paths: &Paths, targets: &[String]) -> Result<String, Stri
                 "AGENTS.md",
                 "Global Pi",
             ),
-            // Grok loads every top-level rule in `$GROK_HOME/rules` in every folder.
+            // Both Grok Build apps load an always-applied Cursor rule in `~/.cursor/rules`; the
+            // desktop app never reads `$GROK_HOME/rules` (see `is_grok_mdc_rule`).
             "grok" => (
-                grok_home(paths).join("rules"),
-                "GROK_HOME",
-                "mdmanager.md",
-                "Global Grok",
+                paths.home.join(".cursor/rules"),
+                "HOME",
+                "mdmanager.mdc",
+                "Global Grok Build",
             ),
             // Antigravity (agy, the IDE and the App) loads every always-on rule in
             // `~/.gemini/config/rules` in every folder; no environment variable moves `~/.gemini`.

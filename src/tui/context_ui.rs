@@ -67,11 +67,11 @@ impl ContextUi {
             sources: Vec::new(),
             summary: String::new(),
             warnings: Vec::new(),
-            grok_hooks: None,
-            antigravity_hooks: None,
+            hooks: None,
             antigravity_plugins: None,
             compared_files: Vec::new(),
             watched_files: Vec::new(),
+            watched_folders: Vec::new(),
         });
         self.resolving = true;
         // A descendant scan waits for the resolved audit, whose sources it skips.

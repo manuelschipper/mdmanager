@@ -8,6 +8,11 @@ use std::time::{Duration, Instant};
 use nix::poll::{PollFd, PollFlags, poll};
 use nix::pty::openpty;
 
+/// How long one wait for the CLI may take before the test fails. Each wait ends as soon as the
+/// expected output or exit arrives, so this only bounds a broken run; it is generous because a
+/// loaded machine can stall the child's Git calls for seconds.
+const PTY_WAIT_LIMIT: Duration = Duration::from_secs(60);
+
 pub struct Pty {
     child: Child,
     terminal: File,
@@ -27,6 +32,8 @@ impl Pty {
             .args(arguments)
             .env("HOME", home)
             .env_remove("CODEX_HOME")
+            .env_remove("GROK_HOME")
+            .env_remove("GROK_CLAUDE_AGENTS_ENABLED")
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("PI_CODING_AGENT_DIR")
             .env("PATH", runtime_path.path())
@@ -45,14 +52,16 @@ impl Pty {
     }
 
     pub fn wait_for_prompt(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + PTY_WAIT_LIMIT;
         while !self.output.contains("[y/N] ") {
             self.read_output(deadline);
-            assert!(
-                self.child.try_wait().unwrap().is_none(),
-                "exited before confirmation: {}",
-                self.output
-            );
+            if let Some(status) = self.child.try_wait().unwrap() {
+                // Report everything the child wrote and how it ended, not only the bytes read
+                // so far: an error message, a signal, or a prompt answered by stray input each
+                // point to a different cause.
+                self.drain_exited_output(deadline);
+                panic!("exited before confirmation ({status}): {}", self.output);
+            }
         }
     }
 
@@ -61,22 +70,26 @@ impl Pty {
     }
 
     pub fn finish(&mut self) -> (ExitStatus, String) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + PTY_WAIT_LIMIT;
         loop {
             self.read_output(deadline);
             if let Some(status) = self.child.try_wait().unwrap() {
-                // Drain output already queued before the slave closed.
-                loop {
-                    let mut fds = [PollFd::new(self.terminal.as_fd(), PollFlags::POLLIN)];
-                    poll(&mut fds, 0u16).unwrap();
-                    if !fds[0].revents().unwrap().contains(PollFlags::POLLIN) {
-                        break;
-                    }
-                    if !self.read_output(deadline) {
-                        break;
-                    }
-                }
+                self.drain_exited_output(deadline);
                 return (status, self.output.clone());
+            }
+        }
+    }
+
+    /// Reads the output an exited child queued before its terminal closed.
+    fn drain_exited_output(&mut self, deadline: Instant) {
+        loop {
+            let mut fds = [PollFd::new(self.terminal.as_fd(), PollFlags::POLLIN)];
+            poll(&mut fds, 0u16).unwrap();
+            if !fds[0].revents().unwrap().contains(PollFlags::POLLIN) {
+                break;
+            }
+            if !self.read_output(deadline) {
+                break;
             }
         }
     }

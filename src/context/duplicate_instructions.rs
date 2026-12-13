@@ -31,6 +31,11 @@ pub(super) struct LoadedInstructions {
     /// How to stop this copy loading when deleting the file is not the fix, such as disabling the
     /// Antigravity plugin that loads it.
     pub(super) fix: Option<String>,
+    /// A runtime setting that stops this copy together with every other file it gates, such as
+    /// Grok's `[compat.cursor] rules` cell. It fixes a duplicate only when exactly one copy stays
+    /// outside it and each copy it stops holds nothing but the repeated text, and it never
+    /// replaces editing the files.
+    pub(super) setting_fix: Option<String>,
     /// Parts of `text` that other files supplied, in text order. An empty part names a file the
     /// runtime would have included but could not read, which Context still watches.
     pub(super) parts: Vec<IncludedText>,
@@ -79,6 +84,21 @@ pub(super) fn file_identity(path: &Path) -> FileIdentity {
         }
     }
     FileIdentity::Path(fs::canonicalize(path).unwrap_or_else(|_| path.to_owned()))
+}
+
+/// Whether `text` holds nothing beyond the `repeated` texts but Markdown headings and blank
+/// lines, so that no longer loading it loses no other instruction.
+pub(super) fn holds_only_repeated_text(text: &str, repeated: &[&str]) -> bool {
+    let mut rest = text.to_owned();
+    for repeated in repeated.iter().map(|text| text.trim()) {
+        if !repeated.is_empty() {
+            rest = rest.replace(repeated, "");
+        }
+    }
+    rest.lines().all(|line| {
+        let line = line.trim();
+        line.is_empty() || line.starts_with('#')
+    })
 }
 
 /// A Claude or Grok rule's text without its leading `---` frontmatter, which both runtimes drop.
@@ -147,13 +167,15 @@ enum Repeated {
 
 /// The fix that fits a duplicate group: editing the files, then each file's own `fix` and the
 /// fixes of the `parts` the repeated text came through, without the edit when each file has one
-/// of those. Claude can also exclude a file or import a same-folder AGENTS.md from CLAUDE.md
-/// instead of copying it; other runtimes drop the copy.
+/// of those, then each `setting_fix` that leaves exactly one copy loading and drops only copies
+/// that hold nothing but `repeated_text`. Claude can also exclude a file or import a same-folder
+/// AGENTS.md from CLAUDE.md instead of copying it; other runtimes drop the copy.
 fn duplicate_fix(
     runtime: ContextRuntime,
     files: &[&LoadedInstructions],
     parts: &[Vec<&IncludedText>],
     repeated: Repeated,
+    repeated_text: &[&str],
 ) -> String {
     let edit = match repeated {
         Repeated::IdenticalText => "remove the extra file",
@@ -173,6 +195,18 @@ fn duplicate_fix(
     for fix in own.chain(included) {
         if !fixes.contains(&fix) {
             fixes.push(fix);
+        }
+    }
+    for setting in files.iter().filter_map(|file| file.setting_fix.as_deref()) {
+        let (stopped, kept): (Vec<&LoadedInstructions>, Vec<_>) = files
+            .iter()
+            .partition(|file| file.setting_fix.as_deref() == Some(setting));
+        let fixes_the_duplicate = kept.len() == 1
+            && stopped
+                .iter()
+                .all(|file| holds_only_repeated_text(&file.text, repeated_text));
+        if fixes_the_duplicate && !fixes.contains(&setting) {
+            fixes.push(setting);
         }
     }
     let remove = fixes.join(", or ");
@@ -255,6 +289,7 @@ fn included_segments(file: &LoadedInstructions) -> Vec<LoadedInstructions> {
         identity: FileIdentity::Separate(0),
         text: own,
         fix: file.fix.clone(),
+        setting_fix: file.setting_fix.clone(),
         parts: Vec::new(),
     }];
     for part in &file.parts {
@@ -267,6 +302,7 @@ fn included_segments(file: &LoadedInstructions) -> Vec<LoadedInstructions> {
             identity: FileIdentity::Separate(segments.len()),
             text: file.text[part.range.clone()].to_owned(),
             fix: Some(part.fix.clone()),
+            setting_fix: None,
             parts: Vec::new(),
         });
     }
@@ -311,7 +347,10 @@ fn compare_loaded_instructions(
             Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
             _ => names.concat(),
         };
-        (names, duplicate_fix(runtime, &group, &parts, kind))
+        (
+            names,
+            duplicate_fix(runtime, &group, &parts, kind, repeated),
+        )
     };
 
     let mut identical: BTreeMap<&str, Vec<usize>> = BTreeMap::new();

@@ -3,7 +3,7 @@
 # Project, "harbor", whose CLAUDE.md imports AGENTS.md and adds one Claude-only Section.
 set -euo pipefail
 
-mkdir -p "$HOME/.mdmanager/sections" "$HOME/.claude" "$HOME/.codex" "$HOME/.grok/rules" "$HOME/.pi/agent"
+mkdir -p "$HOME/.mdmanager/sections" "$HOME/.claude" "$HOME/.codex" "$HOME/.cursor/rules" "$HOME/.pi/agent"
 cat > "$HOME/.mdmanager/mdmanager.toml" <<TOML
 [ui]
 theme = "${MDMANAGER_THEME:-gruvbox-dark}"
@@ -47,8 +47,8 @@ path = "~/.codex/AGENTS.md"
 title = "Global Codex"
 
 [targets.grok]
-path = "~/.grok/rules/mdmanager.md"
-title = "Global Grok"
+path = "~/.cursor/rules/mdmanager.mdc"
+title = "Global Grok Build"
 
 [targets.pi]
 path = "~/.pi/agent/AGENTS.md"

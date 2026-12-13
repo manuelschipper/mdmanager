@@ -3,25 +3,33 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use walkdir::WalkDir;
 
-use super::inspection::{InspectionInput, InstructionInspection};
+use super::inspection::{
+    InspectionInput, InstructionInspection, observe_global_owned_files, same_file_through_folders,
+};
 use crate::config::{GlobalConfig, Paths};
 use crate::context::antigravity::antigravity_watch_paths;
+use crate::context::codex_hooks::CODEX_HOOK_FILES;
+use crate::context::codex_plugins::{codex_plugin_cache, codex_plugin_manifest_candidates};
 use crate::context::grok::{
     GROK_DOT_CLAUDE_CANDIDATES, GROK_INSTRUCTION_CANDIDATES, grok_extra_rule_dirs, grok_home,
 };
+use crate::context::grok_desktop::{GROK_DESKTOP_WALK_IGNORE_FILES, grok_desktop_home_rules};
 use crate::context::grok_hooks::{
-    GROK_HOOK_FILES, GROK_PLUGIN_DIRECTORIES, GROK_PROJECT_HOOK_DIRECTORY, grok_plugin_path_hooks,
+    GROK_HOOK_FILES, GROK_PLUGIN_DIRECTORIES, GROK_PLUGIN_MANIFESTS, GROK_PROJECT_HOOK_DIRECTORY,
+    grok_plugin_watch_paths,
 };
+use crate::context::hook_report::{HookReport, resolve_hook_report};
 use crate::context::{
     Audit, ContextRuntime, ContextSource, NestedAgentsMd, SourceGroup, SourceState,
-    claude_config_dir, claude_filename_matches, claude_managed_dir, claude_settings_files,
-    codex_home, codex_settings, is_rule_path, pi_agent_dir,
+    claude_config_dir, claude_filename_matches, claude_settings_files, codex_home, codex_settings,
+    is_rule_path, pi_agent_dir,
 };
 use crate::deploy;
 use crate::git_worktree::Topology;
@@ -35,7 +43,14 @@ const AUTO_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
 pub(super) struct WatchInput {
     paths: Paths,
     directory: PathBuf,
-    known: Vec<PathBuf>,
+    known: Vec<WatchedPath>,
+}
+
+/// One path the accepted generation depends on: a file's content, or a folder's existence.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum WatchedPath {
+    File(PathBuf),
+    Folder(PathBuf),
 }
 
 impl WatchInput {
@@ -57,10 +72,11 @@ impl WatchInput {
 }
 
 /// Every path the accepted generation read or looked for: Context sources and their imports,
-/// the files the duplicate-instruction check compared, such as Claude's nested `@` imports, and
-/// each file its inspection observed, such as Project, Local and Global targets, Sections, and
-/// open documents.
-fn known_paths(inspection: &InstructionInspection) -> Vec<PathBuf> {
+/// the files the duplicate-instruction check compared, such as Claude's nested `@` imports, the
+/// files the hook report read or looked for, and each file its inspection observed, such as
+/// Project, Local and Global targets, Sections, and open documents; and the folders whose
+/// existence the audit or the hook report depends on.
+fn known_paths(inspection: &InstructionInspection) -> Vec<WatchedPath> {
     let mut known = inspection
         .context
         .sources
@@ -71,13 +87,34 @@ fn known_paths(inspection: &InstructionInspection) -> Vec<PathBuf> {
         .chain(
             inspection
                 .context
-                .grok_hooks
+                .hooks
                 .iter()
-                .flatten()
-                .map(|hooks| &hooks.path),
+                .flat_map(|hooks| &hooks.files)
+                .map(|file| &file.path),
+        )
+        .chain(
+            inspection
+                .hook_report
+                .iter()
+                .flat_map(|report| &report.watched_files),
         )
         .chain(inspection.files.keys())
         .cloned()
+        .map(WatchedPath::File)
+        .chain(
+            inspection
+                .context
+                .watched_folders
+                .iter()
+                .chain(
+                    inspection
+                        .hook_report
+                        .iter()
+                        .flat_map(|report| &report.watched_folders),
+                )
+                .cloned()
+                .map(WatchedPath::Folder),
+        )
         .collect::<Vec<_>>();
     known.sort();
     known.dedup();
@@ -116,9 +153,12 @@ fn hash_file_metadata(path: &Path, metadata: &fs::Metadata, hasher: &mut Default
         .hash(hasher);
 }
 
-fn hash_known(path: &Path) -> u64 {
+fn hash_known(path: &WatchedPath) -> u64 {
     let mut hasher = DefaultHasher::new();
-    hash_file(path, &mut hasher);
+    match path {
+        WatchedPath::File(path) => hash_file(path, &mut hasher),
+        WatchedPath::Folder(path) => path.is_dir().hash(&mut hasher),
+    }
     hasher.finish()
 }
 
@@ -133,14 +173,24 @@ fn hash_all(root: &Path, hasher: &mut DefaultHasher) {
 enum WatchTree {
     ClaudeDescendants,
     ClaudeRules,
-    /// Grok's rule directories: top-level `*.md` files in any letter case, no subdirectories.
+    /// Grok's rule directories: top-level `*.md` files in any letter case, no subdirectories,
+    /// and in a `.cursor/rules` folder also Cursor's `*.mdc`.
     GrokRules,
+    /// The Grok Build desktop app's `.cursor/rules` folders: `*.mdc` files in any letter case,
+    /// and the ignore files its ripgrep walk honours, at any depth.
+    GrokDesktopRules,
     /// Grok's `hooks/` directories: top-level `*.json` files, no subdirectories.
     GrokHooks,
-    /// Folders of Grok plugins: each subfolder's `plugin.json` and `hooks/hooks.json`.
+    /// Folders of Grok plugins: each subfolder's manifests (`GROK_PLUGIN_MANIFESTS`) and
+    /// `hooks/hooks.json`.
     GrokPlugins,
     /// Antigravity's `rules/` folders: the names of top-level `*.md` files, no subdirectories.
     AntigravityRules,
+    /// Claude's `skills/` folders: each subfolder's `SKILL.md`, and a skills-dir plugin's
+    /// `.claude-plugin/plugin.json` and `hooks/hooks.json`.
+    ClaudeSkills,
+    /// Claude's `agents/` folders: top-level `*.md` files, no subdirectories.
+    ClaudeAgents,
 }
 
 impl WatchTree {
@@ -198,7 +248,12 @@ impl DirectoryListing {
         };
         let rule_extension = match tree {
             WatchTree::ClaudeRules | WatchTree::AntigravityRules => Some("md"),
-            WatchTree::GrokRules | WatchTree::GrokHooks | WatchTree::GrokPlugins => None,
+            WatchTree::ClaudeAgents => Some("md"),
+            WatchTree::GrokRules
+            | WatchTree::GrokDesktopRules
+            | WatchTree::GrokHooks
+            | WatchTree::GrokPlugins
+            | WatchTree::ClaudeSkills => None,
             WatchTree::ClaudeDescendants => is_rule_path(directory).then_some("md"),
         };
         for entry in fs::read_dir(directory).ok()? {
@@ -218,7 +273,21 @@ impl DirectoryListing {
                 // A plugin's files are rechecked every time, so edits inside a plugin count
                 // without relisting the folder.
                 if kind.is_dir() || kind.is_symlink() {
-                    listing.candidates.push(path.join("plugin.json"));
+                    for manifest in GROK_PLUGIN_MANIFESTS {
+                        listing.candidates.push(path.join(manifest));
+                    }
+                    listing.candidates.push(path.join("hooks/hooks.json"));
+                }
+                continue;
+            }
+            if tree == WatchTree::ClaudeSkills {
+                // Like plugins: a skill's frontmatter and a skills-dir plugin's hook files are
+                // rechecked every time.
+                if kind.is_dir() || kind.is_symlink() {
+                    listing.candidates.push(path.join("SKILL.md"));
+                    listing
+                        .candidates
+                        .push(path.join(".claude-plugin/plugin.json"));
                     listing.candidates.push(path.join("hooks/hooks.json"));
                 }
                 continue;
@@ -226,14 +295,26 @@ impl DirectoryListing {
             // A linked rule directory can appear even while this listing stays unchanged.
             if !matches!(
                 tree,
-                WatchTree::GrokRules | WatchTree::GrokHooks | WatchTree::AntigravityRules
+                WatchTree::GrokRules
+                    | WatchTree::GrokHooks
+                    | WatchTree::AntigravityRules
+                    | WatchTree::ClaudeAgents
             ) && (kind.is_dir() || kind.is_symlink() && tree.follows_directory_link(&path))
             {
                 listing.directories.push(path.clone());
             }
             let candidate = if tree == WatchTree::GrokRules {
+                path.extension().is_some_and(|extension| {
+                    extension.eq_ignore_ascii_case("md")
+                        || extension.eq_ignore_ascii_case("mdc")
+                            && directory.ends_with(".cursor/rules")
+                })
+            } else if tree == WatchTree::GrokDesktopRules {
                 path.extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("mdc"))
+                    || GROK_DESKTOP_WALK_IGNORE_FILES
+                        .iter()
+                        .any(|ignore| name == *ignore)
             } else if tree == WatchTree::GrokHooks {
                 path.extension()
                     .is_some_and(|extension| extension == "json")
@@ -241,9 +322,14 @@ impl DirectoryListing {
                 path.extension().is_some_and(|value| value == extension)
             } else {
                 directory != root
-                    && ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md"]
+                    && (["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md"]
                         .iter()
                         .any(|candidate| name.eq_ignore_ascii_case(candidate))
+                        || is_grok_desktop_subfolder_rule(&path)
+                        || name == ".cursorignore"
+                        || GROK_DESKTOP_WALK_IGNORE_FILES
+                            .iter()
+                            .any(|ignore| name == *ignore))
             };
             if candidate && (kind.is_file() || kind.is_symlink()) {
                 listing.candidates.push(path);
@@ -335,7 +421,7 @@ impl DirectoryListings {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct WatchSignature {
     candidates: u64,
-    known: BTreeMap<PathBuf, u64>,
+    known: BTreeMap<WatchedPath, u64>,
 }
 
 impl WatchSignature {
@@ -364,7 +450,7 @@ impl WatchSignature {
 
     /// The signature for observations that know `known`: paths this signature hashed keep
     /// that hash, and only newly known paths are hashed now.
-    fn extended(&self, known: &[PathBuf]) -> Self {
+    fn extended(&self, known: &[WatchedPath]) -> Self {
         Self {
             candidates: self.candidates,
             known: known
@@ -384,6 +470,22 @@ impl WatchSignature {
     pub(super) fn observe_known(&mut self, inspection: &InstructionInspection) {
         *self = self.extended(&known_paths(inspection));
     }
+}
+
+/// Whether `path` is a `.mdc` rule below a `.cursor/rules` folder, which the Grok Build desktop
+/// app's subfolder walk reads.
+fn is_grok_desktop_subfolder_rule(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".mdc"))
+        && path
+            .components()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|pair| {
+                pair[0].as_os_str().eq_ignore_ascii_case(".cursor")
+                    && pair[1].as_os_str().eq_ignore_ascii_case("rules")
+            })
 }
 
 /// Names Claude, Codex, Grok or Pi look for in the launch directory and every ancestor.
@@ -422,7 +524,7 @@ fn hash_candidates(paths: &Paths, directory: &Path, listings: &mut DirectoryList
     let codex = codex_settings(&codex_home);
     let pi_agent = pi_agent_dir(paths);
     for path in [
-        claude_managed_dir().join("CLAUDE.md"),
+        paths.claude_managed.join("CLAUDE.md"),
         claude_config.join("CLAUDE.md"),
         codex_home.join("AGENTS.override.md"),
         codex_home.join("AGENTS.md"),
@@ -486,10 +588,26 @@ fn hash_candidates(paths: &Paths, directory: &Path, listings: &mut DirectoryList
         &grok_home.join("installed-plugins/registry.json"),
         &mut hasher,
     );
+    // Codex's plugin cache by folder name, and each version folder's manifests: a new version
+    // folder, or a manifest written into one, changes which hook files a plugin loads.
+    for entry in WalkDir::new(codex_plugin_cache(paths))
+        .min_depth(1)
+        .max_depth(3)
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry.file_type().is_dir())
+    {
+        entry.path().hash(&mut hasher);
+        if entry.depth() == 3 {
+            for manifest in codex_plugin_manifest_candidates(entry.path()) {
+                hash_file(&manifest, &mut hasher);
+            }
+        }
+    }
     for path in GROK_HOOK_FILES
         .iter()
         .map(|name| paths.home.join(name))
-        .chain(grok_plugin_path_hooks(paths))
+        .chain(grok_plugin_watch_paths(paths))
     {
         hash_file(&path, &mut hasher);
     }
@@ -507,9 +625,28 @@ fn hash_candidates(paths: &Paths, directory: &Path, listings: &mut DirectoryList
         hash_file(&path, &mut hasher);
     }
     hash_all(
-        &claude_managed_dir().join("managed-settings.d"),
+        &paths.claude_managed.join("managed-settings.d"),
         &mut hasher,
     );
+    // Claude's hooks also come from its plugin registry and from skills, skills-dir plugins and
+    // agents; a selected plugin's files are known paths once Claude's audit read them.
+    for registry in ["installed_plugins.json", "known_marketplaces.json"] {
+        hash_file(&claude_config.join("plugins").join(registry), &mut hasher);
+    }
+    for root in [claude_config.clone(), directory.join(".claude")] {
+        listings.hash_tree(
+            &root.join("skills"),
+            WatchTree::ClaudeSkills,
+            &mut hasher,
+            |_| true,
+        );
+        listings.hash_tree(
+            &root.join("agents"),
+            WatchTree::ClaudeAgents,
+            &mut hasher,
+            |_| true,
+        );
+    }
 
     for ancestor in directory.ancestors() {
         for name in ANCESTOR_CANDIDATES {
@@ -521,7 +658,8 @@ fn hash_candidates(paths: &Paths, directory: &Path, listings: &mut DirectoryList
             &mut hasher,
             |_| true,
         );
-        // Grok reads top-level Markdown rules from all three runtimes' rule directories.
+        // Grok reads top-level Markdown rules from all three runtimes' rule directories, and
+        // Cursor's `.mdc` rules from `.cursor/rules`.
         for rules in [".grok/rules", ".claude/rules", ".cursor/rules"] {
             listings.hash_tree(
                 &ancestor.join(rules),
@@ -530,6 +668,19 @@ fn hash_candidates(paths: &Paths, directory: &Path, listings: &mut DirectoryList
                 |_| true,
             );
         }
+        // The Grok Build desktop app reads `.mdc` rules at any depth of each `.cursor/rules`, in
+        // walks that honour the ignore files of every folder above them.
+        for folder in [ancestor.to_owned(), ancestor.join(".cursor")] {
+            for name in GROK_DESKTOP_WALK_IGNORE_FILES {
+                hash_file(&folder.join(name), &mut hasher);
+            }
+        }
+        listings.hash_tree(
+            &ancestor.join(".cursor/rules"),
+            WatchTree::GrokDesktopRules,
+            &mut hasher,
+            |_| true,
+        );
         // Grok's project hook files.
         for name in GROK_HOOK_FILES {
             hash_file(&ancestor.join(name), &mut hasher);
@@ -549,6 +700,13 @@ fn hash_candidates(paths: &Paths, directory: &Path, listings: &mut DirectoryList
     for ancestor in directory.ancestors() {
         for name in &codex.fallback_names {
             hash_file(&ancestor.join(name), &mut hasher);
+        }
+        // A new `.codex/` folder adds a Codex project layer and its hook files; files of
+        // existing layers are known once a Codex audit consulted them.
+        let dot_codex = ancestor.join(".codex");
+        dot_codex.is_dir().hash(&mut hasher);
+        for name in CODEX_HOOK_FILES {
+            hash_file(&dot_codex.join(name), &mut hasher);
         }
         if ancestor == codex_root {
             break;
@@ -609,6 +767,15 @@ fn hash_candidates(paths: &Paths, directory: &Path, listings: &mut DirectoryList
                     || claude_filename_matches(path, "CLAUDE.md")
                     || claude_filename_matches(path, "CLAUDE.local.md")
                     || agents_md.reports(directory, path)
+                    // The Grok Build desktop app reads every subfolder AGENTS.md and
+                    // `.cursor/rules` rule of a Git workspace, steered by the ignore files of its
+                    // subfolders; a subfolder's `.cursorignore` can hide the named files below it.
+                    || path.file_name().is_some_and(|name| {
+                        name == "AGENTS.md"
+                            || name == ".cursorignore"
+                            || GROK_DESKTOP_WALK_IGNORE_FILES.iter().any(|ignore| name == *ignore)
+                    })
+                    || is_grok_desktop_subfolder_rule(path)
             },
         );
     }
@@ -640,6 +807,13 @@ pub(super) struct Observations {
 }
 
 impl Observations {
+    /// Discovers one generation. `hook_report` is this generation's hook report, resolved by
+    /// the caller or carried from the accepted generation when no file changed; `None` leaves
+    /// it to a later check, as startup does so Home draws without waiting for hook scans.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one generation's inputs, each from a different owner"
+    )]
     pub(super) fn discover(
         paths: &Paths,
         directory: &Path,
@@ -648,6 +822,7 @@ impl Observations {
         global_error: Option<String>,
         document_paths: &[PathBuf],
         baseline: &WatchSignature,
+        hook_report: Option<Arc<HookReport>>,
     ) -> Self {
         let (project, project_error) = match Workspace::discover(directory) {
             Ok(project) => (project, None),
@@ -670,25 +845,36 @@ impl Observations {
             global.as_ref(),
             global_active_profile.as_deref(),
         );
+        let global_owned_files = observe_global_owned_files(
+            paths,
+            global.as_ref(),
+            global_active_profile.as_deref(),
+            &global_sources,
+        );
         let mut context = Audit::resolve(runtime, directory, paths, global.as_ref());
-        if runtime == ContextRuntime::Grok {
-            context.add_grok_hooks(paths);
+        // The runtime's hooks come from this generation's hook report, labeled as the Hooks grid
+        // labels them, and its watch lists cover the files and folders they depend on. Without
+        // a report (startup), App fills them in when it accepts the report.
+        if let Some(report) = &hook_report {
+            context.add_report_hooks(report);
         }
         if runtime == ContextRuntime::Antigravity {
-            context.add_antigravity_hooks_and_plugins(paths);
+            context.add_antigravity_plugins(paths);
         }
-        let inspection = InstructionInspection::observe(&InspectionInput {
+        let mut inspection = InstructionInspection::observe(&InspectionInput {
             context: &context,
             global: &global,
             global_active_profile: &global_active_profile,
             global_error: &global_error,
             global_sources: &global_sources,
+            global_owned_files: &global_owned_files,
             local_repository: &local_repository,
             project: &project,
             project_error: &project_error,
             project_root: &project_root,
             document_paths: document_paths.iter().map(PathBuf::as_path).collect(),
         });
+        inspection.hook_report = hook_report;
         let signature = baseline.extended(&known_paths(&inspection));
         Self {
             project,
@@ -721,7 +907,7 @@ fn discovered_global_sources(
         };
         ids.into_iter()
             .filter_map(|id| global.target_path(id).ok())
-            .collect()
+            .collect::<Vec<_>>()
     });
     let mut seen = HashSet::new();
     ContextRuntime::ALL
@@ -731,10 +917,17 @@ fn discovered_global_sources(
         // Antigravity home files.
         .filter(|runtime| *runtime != ContextRuntime::Antigravity)
         .flat_map(|runtime| {
-            // Grok loads every home source it finds, named files and rules alike.
-            let every_home_source = runtime == ContextRuntime::Grok;
-            Audit::resolve_sources(runtime, directory, paths, None)
-                .sources
+            // Both Grok Build apps load every home source they find, named files and rules alike.
+            let every_home_source =
+                matches!(runtime, ContextRuntime::Grok | ContextRuntime::GrokDesktop);
+            // The desktop model walks every folder of the workspace, its Git subfolders included;
+            // the rows need only its home rules.
+            let sources = if runtime == ContextRuntime::GrokDesktop {
+                grok_desktop_home_rules(directory, paths)
+            } else {
+                Audit::resolve_sources(runtime, directory, paths, None).sources
+            };
+            sources
                 .into_iter()
                 .filter(move |source| {
                     (source.scope == "user" || every_home_source && source.scope == "user rule")
@@ -749,8 +942,13 @@ fn discovered_global_sources(
                 .take(if every_home_source { usize::MAX } else { 1 })
                 .map(move |source| (runtime, source))
         })
+        // A configured target's row shows it, also when the runtime reaches the same file
+        // through a symlinked runtime folder.
         .filter(|(_, source)| {
-            !configured.contains(&source.path) && seen.insert(source.path.clone())
+            !configured
+                .iter()
+                .any(|path| *path == source.path || same_file_through_folders(path, &source.path))
+                && seen.insert(source.path.clone())
         })
         .collect()
 }
@@ -761,6 +959,9 @@ pub(super) struct RefreshRequest {
     pub(super) runtime: ContextRuntime,
     // Open and historical documents, observed again by a refresh.
     pub(super) document_paths: Vec<PathBuf>,
+    // The accepted hook report, which a refresh that finds no change carries forward; `None`
+    // until the first check resolves one.
+    pub(super) hook_report: Option<Arc<HookReport>>,
 }
 
 struct Finished {
@@ -769,10 +970,14 @@ struct Finished {
     // The watch signature differed from the compared one, or there was none to compare.
     changed: bool,
     observations: Option<Observations>,
+    // A hook report resolved by a check that found no change and refreshed nothing else, with
+    // the signature extended by the files it read.
+    hook_report: Option<(Arc<HookReport>, WatchSignature)>,
 }
 
 /// Compares the watch signature with `signature` and refreshes when it changed or `force`
-/// asks; without a signature it refreshes unconditionally.
+/// asks; without a signature it refreshes unconditionally. Every runtime's hooks are resolved
+/// again only when a file changed or none were resolved yet, so a runtime switch reuses them.
 fn check(
     request: RefreshRequest,
     signature: Option<WatchSignature>,
@@ -783,7 +988,34 @@ fn check(
     let kept = topology.revalidate(&request.watch.directory);
     let baseline = topology.scope(|| WatchSignature::observe(&request.watch, &mut listings));
     let changed = signature.is_none_or(|signature| baseline != signature);
-    let observations = (changed || force).then(|| {
+    let directory = &request.watch.directory;
+    let paths = &request.watch.paths;
+    if !changed && !force {
+        let hook_report = request.hook_report.is_none().then(|| {
+            let report = Arc::new(topology.scope(|| resolve_hook_report(directory, paths)));
+            let mut known = request.watch.known.clone();
+            known.extend(report.watched_files.iter().cloned().map(WatchedPath::File));
+            known.extend(
+                report
+                    .watched_folders
+                    .iter()
+                    .cloned()
+                    .map(WatchedPath::Folder),
+            );
+            known.sort();
+            known.dedup();
+            let signature = baseline.extended(&known);
+            (report, signature)
+        });
+        return Finished {
+            topology,
+            listings,
+            changed,
+            observations: None,
+            hook_report,
+        };
+    }
+    let observations = Some({
         // A refresh for a disk change asks Git once for its generation instead of trusting
         // answers kept between quiet checks; answers this check already asked for again are this
         // generation's. A forced refresh that found no change, such as a runtime switch, keeps
@@ -792,7 +1024,10 @@ fn check(
             topology.forget();
         }
         topology.scope(|| {
-            let paths = &request.watch.paths;
+            let hook_report = match &request.hook_report {
+                Some(report) if !changed => report.clone(),
+                _ => Arc::new(resolve_hook_report(directory, paths)),
+            };
             let (global, global_error) = if paths.config.exists() {
                 match GlobalConfig::load(paths) {
                     Ok(global) => (Some(global), None),
@@ -803,12 +1038,13 @@ fn check(
             };
             Observations::discover(
                 paths,
-                &request.watch.directory,
+                directory,
                 request.runtime,
                 global,
                 global_error,
                 &request.document_paths,
                 &baseline,
+                Some(hook_report),
             )
         })
     });
@@ -817,6 +1053,7 @@ fn check(
         listings,
         changed,
         observations,
+        hook_report: None,
     }
 }
 
@@ -839,10 +1076,15 @@ struct Pending {
     receiver: Receiver<Finished>,
 }
 
-/// A refresh the session accepted from the worker; `notify` announces a detected disk change.
-pub(super) struct Refreshed {
-    pub(super) observations: Observations,
-    pub(super) notify: bool,
+/// A worker result the session accepted.
+pub(super) enum Refreshed {
+    /// A new generation; `notify` announces a detected disk change.
+    Observations {
+        observations: Box<Observations>,
+        notify: bool,
+    },
+    /// The first hook report, from a check that found nothing else to refresh.
+    HookReport(Arc<HookReport>),
 }
 
 /// Runs watch checks and refreshes on a worker thread, at most one at a time, and hands the
@@ -922,7 +1164,9 @@ impl ReloadWatcher {
     }
 
     /// Returns a refresh that finishes within `wait` while it is current: the session still
-    /// shows `runtime` and requested no newer generation since the check started.
+    /// shows `runtime` and requested no newer generation since the check started. A hook report
+    /// from a check that found no change holds for every runtime and generation, so a runtime
+    /// switch during the first hook scan does not discard it.
     pub(super) fn poll(&mut self, runtime: ContextRuntime, wait: Duration) -> Option<Refreshed> {
         let finished = match self.pending.as_ref()?.receiver.recv_timeout(wait) {
             Ok(finished) => Some(finished),
@@ -932,6 +1176,12 @@ impl ReloadWatcher {
         let pending = self.pending.take()?;
         self.last_watch = Instant::now();
         let finished = finished?;
+        if let Some((report, signature)) = finished.hook_report {
+            self.topology = finished.topology;
+            self.listings = finished.listings;
+            self.signature = signature;
+            return Some(Refreshed::HookReport(report));
+        }
         if pending.generation != self.generation || pending.runtime != runtime {
             return None;
         }
@@ -940,10 +1190,15 @@ impl ReloadWatcher {
         let observations = finished.observations?;
         self.signature = observations.signature.clone();
         let notify = pending.requested != Some(RefreshNotice::Quiet) && finished.changed;
-        Some(Refreshed {
-            observations,
+        Some(Refreshed::Observations {
+            observations: Box::new(observations),
             notify,
         })
+    }
+
+    /// Whether a check should start now: one is due, or the session has no hook report yet.
+    pub(super) fn due_with(&self, hook_report_missing: bool) -> bool {
+        self.due() || (hook_report_missing && self.pending.is_none())
     }
 
     pub(super) fn is_pending(&self) -> bool {
@@ -996,8 +1251,6 @@ mod tests {
             // Grok reads only top-level rules.
             ".grok/rules/nested/deep.md",
             ".cursor/rules/notes.txt",
-            // No runtime reads Cursor's own `.mdc` rules.
-            ".cursor/rules/old.mdc",
             // Runtime-like names count only where a resolver looks for them.
             ".swarmr/reviews/.cursorrules",
             ".swarmr/reviews/.mdmanager/build.log",
@@ -1005,6 +1258,9 @@ mod tests {
             // Grok reads only top-level JSON hook files.
             ".grok/hooks/nested/guard.json",
             ".grok/hooks/notes.txt",
+            // Claude reads a skill's SKILL.md and top-level agent files only.
+            ".claude/skills/sk/notes.md",
+            ".claude/agents/nested/deep.md",
             // Antigravity reads only top-level `.md` rules, with a lowercase extension.
             ".agents/rules/nested/deep.md",
             "_agent/rules/upper.MD",
@@ -1033,12 +1289,24 @@ mod tests {
             "target/a/CLAUDE.md",
             ".grok/rules/grok.md",
             ".cursor/rules/grok.md",
+            ".cursor/rules/cursor.mdc",
+            // The Grok Build desktop app reads `.mdc` rules at any depth, also in subfolders.
+            ".cursor/rules/nested/old.mdc",
+            "app/.cursor/rules/team/ui.mdc",
+            // ...in walks that honour ignore files inside and above the rule folders.
+            ".cursor/rules/.gitignore",
+            ".cursor/.ignore",
+            "app/sub/.rgignore",
+            // A subfolder's `.cursorignore` hides the desktop app's named files below it.
+            "packages/a/.cursorignore",
             ".gitignore",
             // Grok's project hook files and plugins.
             ".grok/hooks/guard.json",
             ".cursor/hooks.json",
             ".grok/plugins/team/hooks/hooks.json",
             ".claude/plugins/team/plugin.json",
+            ".grok/plugins/team/.grok-plugin/plugin.json",
+            ".claude/plugins/team/.claude-plugin/plugin.json",
             // Antigravity's walk files, dot-directory rules and manifests.
             "GEMINI.md",
             "_agents/GEMINI.md",
@@ -1061,12 +1329,15 @@ mod tests {
         for global in [
             ".grok/rules/team.md",
             ".grok/rules/upper.MD",
+            ".cursor/rules/mdmanager.mdc",
             ".grok/trusted_folders.toml",
             ".grok/hooks/user.json",
             ".cursor/hooks.json",
             ".grok/installed-plugins/registry.json",
             ".grok/plugins/team/hooks/hooks.json",
             ".claude/plugins/team/hooks/hooks.json",
+            ".grok/plugins/team/.claude-plugin/plugin.json",
+            ".claude/plugins/team/.grok-plugin/plugin.json",
             ".gemini/GEMINI.md",
             ".gemini/config/rules/team.md",
             ".gemini/config/config.json",
@@ -1212,6 +1483,21 @@ mod tests {
         assert_ne!(signature(), with_marker);
         fs::remove_file(&marker).unwrap();
         assert_eq!(signature(), launch_only);
+        // A new project `.codex/` folder adds a Codex layer, and its hooks.json new hooks.
+        let dot_codex = launch.join(".codex");
+        fs::create_dir(&dot_codex).unwrap();
+        let with_layer = signature();
+        assert_ne!(with_layer, launch_only);
+        fs::write(dot_codex.join("hooks.json"), "{}").unwrap();
+        assert_ne!(signature(), with_layer);
+        // A plugin version folder installed before its manifest changes again once the
+        // manifest is written.
+        let version = codex.join("plugins/cache/mkt/demo/1.0.0");
+        fs::create_dir_all(&version).unwrap();
+        let without_manifest = signature();
+        fs::create_dir_all(version.join(".codex-plugin")).unwrap();
+        fs::write(version.join(".codex-plugin/plugin.json"), "{}").unwrap();
+        assert_ne!(signature(), without_manifest);
     }
 
     #[cfg(unix)]
@@ -1311,6 +1597,7 @@ mod tests {
             None,
             &[],
             &baseline,
+            None,
         );
         assert_eq!(observations.signature, baseline);
         let refreshed = WatchInput::new(&observations.inspection, &paths);
@@ -1549,13 +1836,15 @@ mod tests {
     }
 
     #[test]
-    fn watcher_follows_claude_selection_of_nested_agents_md() {
+    fn watcher_notices_subfolder_agents_md_even_when_claude_skips_it() {
         let (home, repository, _paths, app) = fixture();
         let before = current_watch_signature(&app.watch_input());
         fs::create_dir(repository.path().join("notes")).unwrap();
         fs::write(repository.path().join("notes/AGENTS.md"), "# Notes\n").unwrap();
         assert_ne!(current_watch_signature(&app.watch_input()), before);
 
+        // Claude without its AGENTS.md plugin skips a subfolder AGENTS.md, but the Grok Build
+        // desktop app reads every one in a Git workspace.
         fs::create_dir_all(home.path().join(".claude")).unwrap();
         fs::write(
             home.path().join(".claude/settings.json"),
@@ -1566,7 +1855,7 @@ mod tests {
         let draft = repository.path().join(".swarmr/reviews/AGENTS.md");
         fs::create_dir_all(draft.parent().unwrap()).unwrap();
         fs::write(&draft, "# Draft\n").unwrap();
-        assert_eq!(current_watch_signature(&app.watch_input()), before);
+        assert_ne!(current_watch_signature(&app.watch_input()), before);
     }
 
     #[test]
@@ -1821,14 +2110,14 @@ custom = ["common"]
         // The registered plugin's hook file lies outside every default folder, so only the
         // accepted audit's watched files cover it.
         let command = |app: &App| {
-            app.context
-                .audit
-                .antigravity_hooks
-                .as_ref()
-                .and_then(|sources| {
-                    let source = sources.iter().find(|source| source.path == hooks)?;
-                    Some(source.handlers[0].command.clone())
-                })
+            app.context.audit.hooks.as_ref().and_then(|runtime| {
+                runtime
+                    .hooks
+                    .iter()
+                    .flat_map(|hook| &hook.copies)
+                    .find(|copy| copy.path == hooks)
+                    .map(|copy| copy.command.clone())
+            })
         };
         assert_eq!(command(&app).as_deref(), Some("first"));
         let before = current_watch_signature(&app.watch_input());
@@ -1845,6 +2134,76 @@ custom = ["common"]
         assert_ne!(current_watch_signature(&app.watch_input()), before);
         app.reload_from_disk();
         assert!(matches!(state(&app), Some(SourceState::Excluded(_))));
+    }
+
+    #[test]
+    fn watcher_refreshes_claude_hooks_when_a_skill_or_plugin_registry_changes() {
+        let home = TempDir::new().unwrap();
+        let project = TempDir::new().unwrap();
+        let root = fs::canonicalize(project.path()).unwrap();
+        let mut app = App::new_at(Paths::for_home(home.path()), None, root).unwrap();
+        app.select_runtime_resolved(
+            ContextRuntime::ALL
+                .iter()
+                .position(|runtime| *runtime == ContextRuntime::Claude)
+                .unwrap(),
+        );
+        let labels = |app: &App| {
+            app.context.audit.hooks.as_ref().map(|runtime| {
+                runtime
+                    .hooks
+                    .iter()
+                    .map(|hook| hook.label())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(labels(&app), Some(Vec::new()));
+        // A new skill folder is a new hook source.
+        let before = current_watch_signature(&app.watch_input());
+        let skill = home.path().join(".claude/skills/guard/SKILL.md");
+        fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        fs::write(
+            &skill,
+            "---\nname: guard\ndescription: d\nhooks:\n  Stop:\n    - hooks:\n        - type: command\n          command: /fx/guard\n---\nBody\n",
+        )
+        .unwrap();
+        assert_ne!(current_watch_signature(&app.watch_input()), before);
+        app.reload_from_disk();
+        assert_eq!(labels(&app), Some(vec!["guard".to_owned()]));
+        // So is a plugin registry change.
+        let before = current_watch_signature(&app.watch_input());
+        let registry = home.path().join(".claude/plugins/installed_plugins.json");
+        fs::create_dir_all(registry.parent().unwrap()).unwrap();
+        fs::write(&registry, r#"{"version": 2, "plugins": {}}"#).unwrap();
+        assert_ne!(current_watch_signature(&app.watch_input()), before);
+        // An earlier install record whose folder appears becomes the one Claude loads, though
+        // the registry stays as it was.
+        let first = home.path().join("cache/first");
+        let later = home.path().join("cache/later");
+        fs::create_dir_all(later.join("hooks")).unwrap();
+        fs::write(
+            later.join("hooks/hooks.json"),
+            r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "/fx/later"}]}]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            &registry,
+            serde_json::json!({"version": 2, "plugins": {"p@m": [
+                {"scope": "user", "installPath": first},
+                {"scope": "user", "installPath": later}
+            ]}})
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            home.path().join(".claude/settings.json"),
+            r#"{"enabledPlugins": {"p@m": true}}"#,
+        )
+        .unwrap();
+        app.reload_from_disk();
+        let before = current_watch_signature(&app.watch_input());
+        fs::create_dir_all(&first).unwrap();
+        assert_ne!(current_watch_signature(&app.watch_input()), before);
     }
 
     #[test]

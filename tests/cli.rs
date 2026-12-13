@@ -62,17 +62,35 @@ fn setup() -> TempDir {
     temp
 }
 
+/// The `mdmanager hooks --json` row labeled `label`. Rows are found by label because this
+/// machine's `/etc/codex` may add managed Codex hooks.
+fn grid_row<'a>(grid: &'a serde_json::Value, label: &str) -> &'a serde_json::Value {
+    grid["hooks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["label"] == label)
+        .unwrap_or_else(|| panic!("no {label} row: {grid}"))
+}
+
 fn mdmanager(home: &Path, arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_mdmanager"))
+    mdmanager_command(home, arguments).output().unwrap()
+}
+
+/// `mdmanager ARGUMENTS` with only `home`'s configuration: runtime directory overrides from
+/// the test environment are removed.
+fn mdmanager_command(home: &Path, arguments: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mdmanager"));
+    command
         .args(arguments)
         .env("HOME", home)
         .env_remove("CODEX_HOME")
         .env_remove("GROK_HOME")
         .env_remove("GROK_CLAUDE_AGENTS_ENABLED")
+        .env_remove("GROK_CURSOR_RULES_ENABLED")
         .env_remove("CLAUDE_CONFIG_DIR")
-        .env_remove("PI_CODING_AGENT_DIR")
-        .output()
-        .unwrap()
+        .env_remove("PI_CODING_AGENT_DIR");
+    command
 }
 
 #[cfg(unix)]
@@ -98,6 +116,7 @@ fn mdmanager_in(home: &Path, directory: &Path, arguments: &[&str]) -> Output {
         .env_remove("CODEX_HOME")
         .env_remove("GROK_HOME")
         .env_remove("GROK_CLAUDE_AGENTS_ENABLED")
+        .env_remove("GROK_CURSOR_RULES_ENABLED")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("PI_CODING_AGENT_DIR")
         .current_dir(directory)
@@ -307,7 +326,103 @@ fn antigravity_global_rule_deploys_with_a_trigger_and_warns_past_the_size_limit(
 }
 
 #[test]
-fn grok_global_rule_deploys_and_names_the_claude_compat_fix() {
+fn grok_build_rule_hidden_by_the_cursor_rules_cell_warns_with_the_fix() {
+    let temp = TempDir::new().unwrap();
+    let home = fs::canonicalize(temp.path()).unwrap();
+    assert!(mdmanager(&home, &["init", "grok"]).status.success());
+    fs::write(
+        home.join(".mdmanager/sections/common.md"),
+        "### Common\n\nShared rule.\n",
+    )
+    .unwrap();
+    let config = home.join(".grok/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, "[compat.cursor]\nrules = false\n").unwrap();
+
+    // The first apply writes the rule the cell hides, so it warns once the file exists.
+    let first = mdmanager(&home, &["apply", "default", "--yes"]);
+    assert!(first.status.success());
+    assert!(
+        String::from_utf8(first.stdout)
+            .unwrap()
+            .lines()
+            .any(|line| line.starts_with("Warning:")
+                && line.contains("~/.cursor/rules/mdmanager.mdc")),
+    );
+    fs::remove_file(&config).unwrap();
+
+    // The hidden-target warning each command prints for the Grok Build rule, if any. Status and
+    // apply keep succeeding: the cell is Grok's setting, not drift mdmanager repairs.
+    let hidden = |cell_env: Option<&str>| {
+        let run = |arguments: &[&str]| {
+            let mut command = mdmanager_command(&home, arguments);
+            command.current_dir(&home);
+            if let Some(value) = cell_env {
+                command.env("GROK_CURSOR_RULES_ENABLED", value);
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{arguments:?}: {output:?}");
+            output
+        };
+        let warning = |text: &str| {
+            text.split("Warning: ")
+                .find(|warning| {
+                    warning.contains("~/.cursor/rules/mdmanager.mdc")
+                        && warning.contains("terminal app")
+                })
+                .map(|warning| warning.lines().next().unwrap().to_owned())
+        };
+        let status = warning(&String::from_utf8(run(&["status"]).stdout).unwrap());
+        let apply = warning(&String::from_utf8(run(&["apply", "--yes"]).stdout).unwrap());
+        let context: serde_json::Value =
+            serde_json::from_slice(&run(&["context", "--runtime", "grok", "--json"]).stdout)
+                .unwrap();
+        let in_context = warning(context["summary"].as_str().unwrap());
+        assert_eq!(status, apply);
+        assert_eq!(status.is_some(), in_context.is_some(), "{context:#}");
+        status
+    };
+
+    // The cell is on by default.
+    assert_eq!(hidden(None), None);
+
+    // Off in config.toml: the fix turns the key back on there.
+    fs::write(&config, "[compat.cursor]\nrules = false\n").unwrap();
+    let warning = hidden(None).expect("config.toml turns the cell off");
+    assert!(warning.contains("rules = true under [compat.cursor] in ~/.grok/config.toml"));
+    assert!(!warning.contains("GROK_CURSOR_RULES_ENABLED"), "{warning}");
+
+    // The variable beats the file both ways; unsetting it alone would leave the file's false.
+    assert_eq!(hidden(Some("1")), None);
+    let warning = hidden(Some("0")).expect("the variable turns the cell off");
+    assert!(warning.contains("unset GROK_CURSOR_RULES_ENABLED and set rules = true"));
+
+    // A config Grok cannot read turns every cell off, whatever it says; the fix is access,
+    // not its syntax.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(&config, "[compat.cursor]\nrules = true\n").unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o000)).unwrap();
+        let warning = hidden(None).expect("an unreadable config turns the cell off");
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(warning.contains("cannot be read"), "{warning}");
+        assert!(!warning.contains("valid TOML"), "{warning}");
+        assert_eq!(hidden(None), None);
+    }
+
+    // Off only through the variable: the fix is to unset it.
+    fs::remove_file(&config).unwrap();
+    let warning = hidden(Some("0")).expect("the variable turns the cell off");
+    assert!(
+        warning.contains("unset GROK_CURSOR_RULES_ENABLED"),
+        "{warning}"
+    );
+    assert!(!warning.contains("config.toml"), "{warning}");
+}
+
+#[test]
+fn grok_global_targets_deploy_and_name_the_claude_compat_fix() {
     let temp = TempDir::new().unwrap();
     let home = fs::canonicalize(temp.path()).unwrap();
     assert!(
@@ -320,6 +435,30 @@ fn grok_global_rule_deploys_and_names_the_claude_compat_fix() {
         "### Common\n\nShared rule.\n",
     )
     .unwrap();
+    assert!(
+        mdmanager(&home, &["apply", "default", "--yes"])
+            .status
+            .success()
+    );
+    // `init grok` writes the Grok Build rule, the one home rule both Grok Build apps load.
+    let mdc = home.join(".cursor/rules/mdmanager.mdc");
+    assert_eq!(
+        fs::read_to_string(&mdc).unwrap(),
+        "---\nalwaysApply: true\n---\n\n# Global Grok Build\n\n### Common\n\nShared rule.\n"
+    );
+    assert!(!home.join(".grok/rules").exists());
+
+    // A `~/.grok/rules` target, which only the terminal app loads, renders plain Markdown.
+    fs::remove_file(&mdc).unwrap();
+    let manifest = home.join(".mdmanager/mdmanager.toml");
+    let source = fs::read_to_string(&manifest)
+        .unwrap()
+        .replace(
+            "~/.cursor/rules/mdmanager.mdc",
+            "~/.grok/rules/mdmanager.md",
+        )
+        .replace("Global Grok Build", "Global Grok");
+    fs::write(&manifest, source).unwrap();
     assert!(
         mdmanager(&home, &["apply", "default", "--yes"])
             .status
@@ -359,6 +498,7 @@ fn grok_global_rule_deploys_and_names_the_claude_compat_fix() {
                 .env_remove("CODEX_HOME")
                 .env_remove("GROK_HOME")
                 .env_remove("GROK_CLAUDE_AGENTS_ENABLED")
+                .env_remove("GROK_CURSOR_RULES_ENABLED")
                 .env_remove("CLAUDE_CONFIG_DIR")
                 .env_remove("PI_CODING_AGENT_DIR")
                 .current_dir(directory);
@@ -385,7 +525,47 @@ fn grok_global_rule_deploys_and_names_the_claude_compat_fix() {
     };
     assert!(compat_fix_named(None));
 
-    let manifest = home.join(".mdmanager/mdmanager.toml");
+    // A Cursor rule no target names still loads in Grok after the Claude cell is off, so the
+    // warning names it and its own fix too.
+    let leftover = home.join(".cursor/rules/copy.mdc");
+    fs::create_dir_all(leftover.parent().unwrap()).unwrap();
+    fs::write(
+        &leftover,
+        "---\nalwaysApply: true\n---\n\n# Copy\n\n### Common\n\nShared rule.\n",
+    )
+    .unwrap();
+    let context = mdmanager_in(&home, &repository, &["context", "--runtime", "grok"]);
+    let names_leftover = String::from_utf8(context.stdout)
+        .unwrap()
+        .lines()
+        .any(|line| {
+            line.contains("GROK_CLAUDE_AGENTS_ENABLED=0")
+                && line.contains("~/.cursor/rules/copy.mdc")
+                && line.contains("GROK_CURSOR_RULES_ENABLED=0")
+        });
+    assert!(names_leftover);
+    // A Cursor rule that also holds its own instructions keeps them: the warning asks to remove
+    // only the repeated Sections, and neither deleting it nor the Cursor cell is offered.
+    fs::write(
+        &leftover,
+        "---\nalwaysApply: true\n---\n\n### Common\n\nShared rule.\n\nOnly Cursor says this.\n",
+    )
+    .unwrap();
+    let context = mdmanager_in(&home, &repository, &["context", "--runtime", "grok"]);
+    let compat_line = String::from_utf8(context.stdout)
+        .unwrap()
+        .lines()
+        .find(|line| line.contains("GROK_CLAUDE_AGENTS_ENABLED=0"))
+        .map(str::to_owned)
+        .unwrap();
+    assert!(
+        compat_line.contains("remove Sections common from ~/.cursor/rules/copy.mdc")
+            && !compat_line.contains("delete")
+            && !compat_line.contains("GROK_CURSOR_RULES_ENABLED"),
+        "{compat_line}"
+    );
+    fs::remove_file(&leftover).unwrap();
+
     let mut source = fs::read_to_string(&manifest).unwrap();
     source.push_str("\n[profiles.claude-only]\nclaude = [\"common\"]\n");
     fs::write(&manifest, source).unwrap();
@@ -411,6 +591,45 @@ fn grok_global_rule_deploys_and_names_the_claude_compat_fix() {
     )
     .unwrap();
     assert!(!compat_fix_named(None));
+    fs::remove_file(home.join(".grok/config.toml")).unwrap();
+
+    // The Grok Build rule is the managed target, never a copy: once the target moves back to it,
+    // the old `~/.grok/rules/mdmanager.md` is the copy to delete, and the Cursor rules cell, which
+    // would drop the target too, is offered nowhere.
+    let source = fs::read_to_string(&manifest)
+        .unwrap()
+        .replace(
+            "~/.grok/rules/mdmanager.md",
+            "~/.cursor/rules/mdmanager.mdc",
+        )
+        .replace("\"Global Grok\"", "\"Global Grok Build\"");
+    fs::write(&manifest, source).unwrap();
+    assert!(
+        mdmanager(&home, &["apply", "default", "--yes"])
+            .status
+            .success()
+    );
+    let context = mdmanager_in(&home, &repository, &["context", "--runtime", "grok"]);
+    let context = String::from_utf8(context.stdout).unwrap();
+    let compat_line = context
+        .lines()
+        .find(|line| line.contains("GROK_CLAUDE_AGENTS_ENABLED=0"))
+        .unwrap();
+    assert!(
+        compat_line.contains("(~/.cursor/rules/mdmanager.mdc)")
+            && compat_line.contains("delete ~/.grok/rules/mdmanager.md"),
+        "{compat_line}"
+    );
+    let status = String::from_utf8(mdmanager_in(&home, &repository, &["status"]).stdout).unwrap();
+    assert!(status.lines().any(|line| {
+        line.starts_with("Warning: Duplicate instructions:")
+            && line.contains("~/.grok/rules/mdmanager.md")
+            && line.contains("~/.cursor/rules/mdmanager.mdc")
+    }));
+    assert!(
+        !context.contains("GROK_CURSOR_RULES_ENABLED")
+            && !status.contains("GROK_CURSOR_RULES_ENABLED")
+    );
 }
 
 #[test]
@@ -461,21 +680,89 @@ fn grok_context_lists_project_files_before_home_files_hooks_last_and_refuses_cur
         .map(|source| source["display"].as_str().unwrap())
         .collect::<Vec<_>>();
     assert_eq!(loaded, ["./AGENTS.md", "~/.grok/rules/team.md"]);
+    // Hooks are grouped by hook; each copy names its file, and Grok runs Claude's as foreign.
     let hook = &json["hooks"][0];
-    assert_eq!(hook["display"], "~/.claude/settings.json");
-    assert_eq!(hook["vendor"], "claude");
-    assert_eq!(hook["status"], "runs");
-    assert_eq!(hook["handlers"][0]["event"], "SessionStart");
-    assert_eq!(hook["handlers"][0]["command"], "swarmr ping");
-    assert_eq!(hook["handlers"][0]["runs"], true);
-    // Hooks are modeled for Grok only, so other runtimes carry no `hooks` key.
+    assert_eq!(hook["name"], "swarmr");
+    assert_eq!(hook["status"], "runs_foreign");
+    let copy = &hook["copies"][0];
+    assert_eq!(copy["display"], "~/.claude/settings.json");
+    assert_eq!(copy["origin"], "Claude");
+    assert_eq!(copy["event"], "SessionStart");
+    assert_eq!(copy["command"], "swarmr ping");
+    // With GROK_HOME elsewhere, Grok reads trust from there, and so does the fix. A script
+    // installed for Claude and in that Grok home is one hook: Grok runs both copies in one cell.
+    fs::write(
+        home.join(".claude/settings.json"),
+        format!(
+            r#"{{"hooks":{{"SessionStart":[{{"hooks":[{{"type":"command","command":"swarmr ping"}},{{"type":"command","command":"bash '{}' session"}}]}}]}}}}"#,
+            home.join(".claude/hooks/unified.sh").display()
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(home.join("custom-grok/hooks")).unwrap();
+    fs::write(
+        home.join("custom-grok/hooks/unified.json"),
+        format!(
+            r#"{{"hooks":{{"SessionStart":[{{"hooks":[{{"type":"command","command":"sh '{}' session"}}]}}]}}}}"#,
+            home.join("custom-grok/hooks/unified.sh").display()
+        ),
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mdmanager"));
+    let custom_home = command
+        .args(["hooks", "--json"])
+        .env("HOME", &home)
+        .env("GROK_HOME", home.join("custom-grok"))
+        .env_remove("CODEX_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .current_dir(&repository)
+        .output()
+        .unwrap();
+    assert!(custom_home.status.success(), "{custom_home:?}");
+    let custom_home: serde_json::Value = serde_json::from_slice(&custom_home.stdout).unwrap();
+    let held_back = &grid_row(&custom_home, "swarmr")["runtimes"]["grok"];
+    assert_eq!(held_back["status"], "held_back");
+    assert!(
+        held_back["problems"][0]["fix"]
+            .as_str()
+            .unwrap()
+            .contains("~/custom-grok/trusted_folders.toml"),
+        "{held_back}"
+    );
+    let labels = custom_home["hooks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["label"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        labels
+            .iter()
+            .filter(|label| label.starts_with("unified"))
+            .copied()
+            .collect::<Vec<_>>(),
+        ["unified"]
+    );
+    let unified = &grid_row(&custom_home, "unified")["runtimes"];
+    assert_eq!(unified["grok"]["copies"].as_array().unwrap().len(), 2);
+    assert_eq!(unified["grok"]["status"], "held_back");
+    assert_eq!(unified["claude"]["status"], "held_back");
+    // Claude reports the same user settings hook as its own; until the folder is trusted, an
+    // interactive Claude holds it back.
     let claude = mdmanager_in(
         &home,
         &repository,
         &["context", "--runtime", "claude", "--json"],
     );
     let claude: serde_json::Value = serde_json::from_slice(&claude.stdout).unwrap();
-    assert!(claude.get("hooks").is_none());
+    let hook = grid_row(&claude, "swarmr");
+    assert_eq!(hook["status"], "held_back");
+    assert_eq!(hook["copies"][0]["origin"], "user");
+    assert_eq!(hook["problems"][0]["interactive_only"], true);
+    assert_eq!(
+        grid_row(&custom_home, "swarmr")["runtimes"]["claude"]["status"],
+        "held_back"
+    );
 
     // Neither the cursor-agent CLI nor the Cursor editor is a runtime any more.
     for runtime in ["cursor-agent", "cursor"] {
@@ -491,7 +778,98 @@ fn grok_context_lists_project_files_before_home_files_hooks_last_and_refuses_cur
 }
 
 #[test]
-fn antigravity_context_reports_hooks_in_run_order_and_plugins_without_writing() {
+fn codex_hooks_report_approval_in_context_the_grid_and_status_without_writing() {
+    let temp = TempDir::new().unwrap();
+    let home = fs::canonicalize(temp.path()).unwrap();
+    let repository = home.join("repo");
+    fs::create_dir_all(&repository).unwrap();
+    let hooks = home.join(".codex/hooks.json");
+    fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+    fs::write(
+        &hooks,
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"swarmr ping"}]}]}}"#,
+    )
+    .unwrap();
+    let before = files(&home.join(".codex"));
+
+    // Codex runs a hook only once `[hooks.state]` approves it.
+    let context = mdmanager_in(
+        &home,
+        &repository,
+        &["context", "--runtime", "codex", "--json"],
+    );
+    assert!(context.status.success(), "{context:?}");
+    let context: serde_json::Value = serde_json::from_slice(&context.stdout).unwrap();
+    let hook = context["hooks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hook| hook["name"] == "swarmr")
+        .unwrap();
+    assert_eq!(hook["status"], "not_approved");
+    assert_eq!(hook["copies"][0]["display"], "~/.codex/hooks.json");
+    let grid = mdmanager_in(&home, &repository, &["hooks", "--json"]);
+    let grid: serde_json::Value = serde_json::from_slice(&grid.stdout).unwrap();
+    let problem = &grid_row(&grid, "swarmr")["runtimes"]["codex"]["problems"][0];
+    let sentence = problem["sentence"].as_str().unwrap();
+    assert!(
+        sentence.starts_with("swarmr doesn't run in Codex here: "),
+        "{sentence}"
+    );
+    assert!(mdmanager(&home, &["init"]).status.success());
+    let status = mdmanager_in(&home, &repository, &["status"]);
+    assert!(
+        String::from_utf8(status.stdout)
+            .unwrap()
+            .contains(&format!("Hook problem: {sentence}"))
+    );
+    // Context, the grid and status read hooks and never approve or write beside them.
+    assert_eq!(files(&home.join(".codex")), before);
+
+    // Approved with the hash Codex stores (checked against Codex 0.172.0), it runs; an edit
+    // since makes it `changed`.
+    let approval = format!(
+        "[hooks.state.\"{}:session_start:0:0\"]\ntrusted_hash = \"sha256:8f8f3a7ed91819c0fc3b01bac6d1d2683f34bf5ff59eac537c05166db7ab4b87\"\n",
+        hooks.display()
+    );
+    fs::write(home.join(".codex/config.toml"), &approval).unwrap();
+    let grid = mdmanager_in(&home, &repository, &["hooks", "--json"]);
+    let grid: serde_json::Value = serde_json::from_slice(&grid.stdout).unwrap();
+    assert_eq!(
+        grid_row(&grid, "swarmr")["runtimes"]["codex"]["status"],
+        "runs"
+    );
+    // Codex canonicalizes an explicit CODEX_HOME, so approvals keyed by the real folder still
+    // apply through a symlink to it.
+    #[cfg(unix)]
+    {
+        let link = home.join("codex-link");
+        std::os::unix::fs::symlink(home.join(".codex"), &link).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_mdmanager"))
+            .args(["hooks", "--json"])
+            .env("HOME", &home)
+            .env("CODEX_HOME", &link)
+            .current_dir(&repository)
+            .output()
+            .unwrap();
+        let grid: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            grid_row(&grid, "swarmr")["runtimes"]["codex"]["status"],
+            "runs"
+        );
+    }
+    fs::write(
+        &hooks,
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"swarmr ping --quiet"}]}]}}"#,
+    )
+    .unwrap();
+    let text = mdmanager_in(&home, &repository, &["context", "--runtime", "codex"]);
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("changed"), "{text}");
+}
+
+#[test]
+fn antigravity_hooks_report_by_hook_in_context_the_grid_and_status_without_writing() {
     let temp = TempDir::new().unwrap();
     let home = fs::canonicalize(temp.path()).unwrap();
     let repository = home.join("repo");
@@ -522,6 +900,13 @@ fn antigravity_context_reports_hooks_in_run_order_and_plugins_without_writing() 
         r#"{"aa-team": {"PreInvocation": [{"command": "swarmr ping"}]}}"#,
     )
     .unwrap();
+    // A trusted folder, so managed Claude hooks on the test machine add no problem.
+    fs::write(
+        home.join(".claude.json"),
+        serde_json::json!({"projects": {repository.display().to_string(): {"hasTrustDialogAccepted": true}}})
+            .to_string(),
+    )
+    .unwrap();
     let before = files(&home);
 
     let output = mdmanager_in(
@@ -531,37 +916,212 @@ fn antigravity_context_reports_hooks_in_run_order_and_plugins_without_writing() 
     );
     assert!(output.status.success(), "{output:?}");
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let hook = &json["hooks"][0];
-    assert_eq!(hook["display"], "~/.gemini/config/hooks.json");
-    assert_eq!(hook["origin"], "user");
-    assert_eq!(hook["cwd"], config.to_str().unwrap());
-    assert_eq!(hook["handlers"][0]["name"], "zz-user");
-    assert_eq!(hook["handlers"][0]["runs"], true);
-    // Hooks run by name across files, and agy never merges copies of one command.
-    let order = json["hook_run_order"][0]["hooks"]
+    // Hooks are grouped by name, and agy never merges copies of one command, so each hook
+    // runs the command a second time.
+    let names = json["hooks"]
         .as_array()
         .unwrap()
         .iter()
         .map(|hook| hook["name"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(order, ["aa-team", "zz-user"]);
+    assert_eq!(names, ["aa-team", "zz-user"]);
+    let hook = &json["hooks"][1];
+    assert_eq!(hook["status"], "runs_times");
+    assert_eq!(hook["copies"][0]["display"], "~/.gemini/config/hooks.json");
+    assert_eq!(hook["copies"][0]["origin"], "user");
     assert!(
-        json["summary"]
+        hook["copies"][0]["note"]
             .as_str()
             .unwrap()
-            .contains("`swarmr ping` 2 times")
+            .starts_with("runs 2 of 2 on PreInvocation")
     );
+    assert_eq!(hook["problems"][0]["outcome"], "runs_times");
+    assert_eq!(hook["problems"][0]["hooks"], serde_json::json!(["zz-user"]));
+    // Hook problems stay with the hooks, out of the instruction warnings.
+    assert!(!json["summary"].as_str().unwrap().contains("swarmr ping"));
     let plugin = &json["plugins"][0];
     assert_eq!(plugin["name"], "team");
     assert_eq!(plugin["status"], "on");
-    assert_eq!(plugin["hooks"][0], "aa-team");
+    assert_eq!(
+        plugin["hooks"][0],
+        serde_json::json!({"label": "aa-team", "name": "aa-team"})
+    );
 
     let text = mdmanager_in(&home, &repository, &["context", "--runtime", "antigravity"]);
     let text = String::from_utf8(text.stdout).unwrap();
-    assert!(text.contains("HOOKS · 2 run"), "{text}");
+    assert!(text.contains("HOOKS · 2 hooks · 1 problem"), "{text}");
     assert!(text.contains("PLUGINS · 1 on"), "{text}");
-    // Context reads hooks and plugins and never writes beside them.
+
+    // The hook grid lines runtimes up by hook; a runtime without hooks says `none`. Claude's
+    // column depends on the test machine's managed settings, so rows skip it.
+    let grid = mdmanager_in(&home, &repository, &["hooks"]);
+    assert!(grid.status.success(), "{grid:?}");
+    let grid = String::from_utf8(grid.stdout).unwrap();
+    let row = |label: &str| {
+        grid.lines()
+            .find(|line| line.starts_with(&format!("{label} ")))
+            .unwrap_or_else(|| panic!("{label}\n{grid}"))
+            .split_whitespace()
+            .skip(2)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let header = grid
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split("  ")
+        .map(str::trim)
+        .filter(|heading| !heading.is_empty())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        header,
+        ["Claude", "Codex", "Grok Build", "Antigravity"],
+        "{grid}"
+    );
+    // The Codex cell depends on this machine's /etc/codex managed hooks: `none` or `—`.
+    assert!(row("zz-user").ends_with(" none runs 2×"), "{grid}");
+    assert!(grid.contains("⚠ 1 problem\n"), "{grid}");
+    let grid_json = mdmanager_in(&home, &repository, &["hooks", "--json"]);
+    let grid_json: serde_json::Value = serde_json::from_slice(&grid_json.stdout).unwrap();
+    assert_eq!(
+        grid_json["runtimes"],
+        serde_json::json!(["claude", "codex", "grok", "antigravity"])
+    );
+    let zz_user = grid_row(&grid_json, "zz-user");
+    assert_eq!(
+        zz_user["runtimes"]["antigravity"]["copies"][0]["command"],
+        "swarmr ping"
+    );
+    assert!(zz_user["runtimes"].get("grok").is_none());
+    let sentence = grid_json["problems"][0]["sentence"].as_str().unwrap();
+    assert!(
+        sentence.starts_with("aa-team and zz-user run 2 times per event in Antigravity here: "),
+        "{sentence}"
+    );
+
+    // Context and the hook grid read hooks and plugins and never write beside them.
     assert_eq!(files(&home), before);
+
+    // `status` prints each hook problem for a launch here and keeps its exit code.
+    assert!(mdmanager(&home, &["init"]).status.success());
+    let status = mdmanager_in(&home, &repository, &["status"]);
+    assert!(status.status.success(), "{status:?}");
+    assert!(
+        String::from_utf8(status.stdout)
+            .unwrap()
+            .contains(&format!("Hook problem: {sentence}"))
+    );
+}
+
+#[test]
+fn hook_labels_agree_between_the_grid_and_each_runtime_context() {
+    let temp = TempDir::new().unwrap();
+    let home = fs::canonicalize(temp.path()).unwrap();
+    let repository = home.join("repo");
+    fs::create_dir_all(&repository).unwrap();
+    // Codex runs two different `guard` programs, which splits the grid's `guard` rows by path
+    // for every runtime, Grok included, though Grok alone sees only one of them.
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    fs::write(
+        home.join(".codex/hooks.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/one/guard"},{"type":"command","command":"/two/guard"}]}]}}"#,
+    )
+    .unwrap();
+    // Grok runs Claude's settings as foreign hooks.
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::write(
+        home.join(".claude/settings.json"),
+        format!(
+            r#"{{"hooks":{{"SessionStart":[{{"hooks":[{{"type":"command","command":"/one/guard"}},{{"type":"command","command":"/opt/audit-shuttle"}},{{"type":"command","command":"bash '{}' session"}}]}}]}}}}"#,
+            home.join(".claude/hooks/herdr-agent-state.sh").display()
+        ),
+    )
+    .unwrap();
+    // Antigravity names its copy of the script `herdr`; it joins Claude's script's row. A
+    // plugin likewise declares `plugin-local` for the `audit-shuttle` Claude runs.
+    let config = home.join(".gemini/config");
+    fs::create_dir_all(config.join("plugins/checkteam")).unwrap();
+    fs::write(
+        config.join("plugins/checkteam/plugin.json"),
+        r#"{"name": "checkteam"}"#,
+    )
+    .unwrap();
+    fs::write(
+        config.join("plugins/checkteam/hooks.json"),
+        r#"{"plugin-local": {"Stop": [{"command": "/opt/audit-shuttle"}]}}"#,
+    )
+    .unwrap();
+    fs::write(config.join(".migrated"), "").unwrap();
+    fs::write(
+        config.join("hooks.json"),
+        serde_json::json!({"herdr": {"Stop": [{"command": format!(
+            "bash '{}' session",
+            home.join(".gemini/hooks/herdr-agent-state.sh").display()
+        )}]}})
+        .to_string(),
+    )
+    .unwrap();
+
+    let grid = mdmanager_in(&home, &repository, &["hooks", "--json"]);
+    assert!(grid.status.success(), "{grid:?}");
+    let grid: serde_json::Value = serde_json::from_slice(&grid.stdout).unwrap();
+    // Every runtime's Context names each of its hooks by the grid row it sits in. Managed
+    // hooks on the test machine appear on both sides alike.
+    for runtime in ["claude", "codex", "grok", "antigravity"] {
+        let grid_labels = grid["hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["runtimes"].get(runtime).is_some())
+            .map(|row| row["label"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        let context = mdmanager_in(
+            &home,
+            &repository,
+            &["context", "--runtime", runtime, "--json"],
+        );
+        assert!(context.status.success(), "{context:?}");
+        let context: serde_json::Value = serde_json::from_slice(&context.stdout).unwrap();
+        let context_labels = context["hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hook| hook["label"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(context_labels, grid_labels, "{runtime}");
+    }
+    assert!(
+        grid_row(&grid, "guard (/one/guard)")["runtimes"]
+            .get("grok")
+            .is_some()
+    );
+    let herdr = &grid_row(&grid, "herdr-agent-state")["runtimes"];
+    assert_eq!(herdr["antigravity"]["copies"][0]["name"], "herdr");
+    // The plugin inventory names its declared hook by the same grid row.
+    grid_row(&grid, "audit-shuttle");
+    let context = mdmanager_in(
+        &home,
+        &repository,
+        &["context", "--runtime", "antigravity", "--json"],
+    );
+    let context: serde_json::Value = serde_json::from_slice(&context.stdout).unwrap();
+    assert_eq!(
+        context["plugins"][0]["hooks"],
+        serde_json::json!([{"label": "audit-shuttle", "name": "plugin-local"}])
+    );
+    // The text list and the plugin inventory add the runtime's own name where it differs from
+    // the row's.
+    let text = mdmanager_in(&home, &repository, &["context", "--runtime", "antigravity"]);
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        text.contains(" herdr-agent-state (Antigravity: herdr)\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains(" audit-shuttle (Antigravity: plugin-local)\n"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -655,9 +1215,11 @@ fn bundled_docs_work_without_configuration() {
 
     for (topic, source) in [
         ("context", include_str!("../docs/context.md")),
+        ("hooks", include_str!("../docs/hooks.md")),
         ("claude", include_str!("../docs/claude-code.md")),
         ("codex", include_str!("../docs/codex.md")),
         ("grok", include_str!("../docs/grok.md")),
+        ("grok-desktop", include_str!("../docs/grok-desktop.md")),
         ("pi", include_str!("../docs/pi.md")),
         ("concepts", include_str!("../docs/concepts.md")),
         ("configuration", include_str!("../docs/configuration.md")),
@@ -802,6 +1364,32 @@ fn context_honors_claude_and_pi_user_directories() {
             source["path"].as_str() == Some(claude_dir.join("CLAUDE.md").to_str().unwrap())
         })
     }));
+
+    // Set explicitly, even to the default folder, CLAUDE_CONFIG_DIR also moves the trust file
+    // into that folder.
+    let default_dir = home.path().join(".claude");
+    let launch = fs::canonicalize(repository.path()).unwrap();
+    fs::create_dir_all(&default_dir).unwrap();
+    fs::write(
+        default_dir.join("settings.json"),
+        r#"{"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "/fx/trusted"}]}]}}"#,
+    )
+    .unwrap();
+    fs::write(
+        default_dir.join(".claude.json"),
+        serde_json::json!({"projects": {launch.to_str().unwrap(): {"hasTrustDialogAccepted": true}}})
+            .to_string(),
+    )
+    .unwrap();
+    let claude = Command::new(env!("CARGO_BIN_EXE_mdmanager"))
+        .args(["context", "--runtime", "claude", "--json"])
+        .env("HOME", home.path())
+        .env("CLAUDE_CONFIG_DIR", &default_dir)
+        .current_dir(&launch)
+        .output()
+        .unwrap();
+    let claude: serde_json::Value = serde_json::from_slice(&claude.stdout).unwrap();
+    assert_eq!(claude["hooks"][0]["status"], "runs", "{claude}");
 
     let pi = Command::new(env!("CARGO_BIN_EXE_mdmanager"))
         .args(["context", "--runtime", "pi", "--json"])
@@ -1021,6 +1609,33 @@ fn render_apply_status_and_modified_recovery() {
         "manual edit\n"
     );
     assert!(mdmanager(home.path(), &["status"]).status.success());
+}
+
+// `mdmanager status | awk '{exit}'`: a reader that stops early closes the pipe, and the
+// command must still finish with its own exit status instead of panicking.
+#[test]
+fn a_closed_stdout_pipe_is_successful() {
+    let home = setup();
+    assert!(
+        mdmanager(home.path(), &["apply", "default", "--yes"])
+            .status
+            .success()
+    );
+    for arguments in [&["render", "default", "claude"][..], &["status"]] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        // The reader is gone before mdmanager starts, so every write meets a closed pipe.
+        drop(reader);
+        let output = mdmanager_command(home.path(), arguments)
+            .stdout(writer)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty(), "{arguments:?}: {output:?}");
+    }
 }
 
 #[test]
@@ -2343,5 +2958,214 @@ fn terminal_apply_rejects_edits_after_review_but_accepts_edits_before_review() {
             );
             assert!(mdmanager(home.path(), &["status"]).status.success());
         }
+    }
+}
+
+// A Global file mdmanager wrote stays reported after its target leaves the catalog or the
+// active Profile, until the user deletes it or releases its record; mdmanager deletes nothing.
+#[test]
+fn retired_global_files_are_reported_until_released_or_deleted() {
+    let home = setup();
+    let codex = home.path().join(".codex/AGENTS.md");
+    let state = home.path().join(".mdmanager/state/state.toml");
+    let manifest_path = home.path().join(".mdmanager/mdmanager.toml");
+    let manifest = fs::read_to_string(&manifest_path).unwrap();
+    let stdout = |output: &Output| String::from_utf8_lossy(&output.stdout).into_owned();
+    let retired_line = |output: &str, status: &str| {
+        output.lines().any(|line| {
+            line.starts_with("Agents")
+                && line.contains(status)
+                && line.contains(&codex.display().to_string())
+        })
+    };
+    assert!(
+        mdmanager(home.path(), &["apply", "default", "--yes"])
+            .status
+            .success()
+    );
+    let written = fs::read(&codex).unwrap();
+
+    // The agents target leaves the catalog while a Section edit makes the apply write state.
+    let without_agents = manifest
+        .replace(
+            "[targets.agents]\npath = \"~/.codex/AGENTS.md\"\ntitle = \"Global Agents\"\n",
+            "",
+        )
+        .replace("agents = [\"common\"]\n", "")
+        .replace("agents = [\"common\", \"web\"]\n", "");
+    fs::write(&manifest_path, &without_agents).unwrap();
+    fs::write(
+        home.path().join(".mdmanager/sections/common.md"),
+        "### Common\n\nEdited\n",
+    )
+    .unwrap();
+    let applied = mdmanager(home.path(), &["apply", "--yes"]);
+    assert!(applied.status.success(), "{applied:?}");
+    assert!(retired_line(&stdout(&applied), "unchanged"));
+    assert_eq!(fs::read(&codex).unwrap(), written);
+
+    for command in ["status", "doctor"] {
+        let output = mdmanager(home.path(), &[command]);
+        assert!(!output.status.success(), "{command}");
+        assert!(retired_line(&stdout(&output), "unchanged"), "{command}");
+        assert!(
+            stdout(&output).contains("mdmanager release PATH"),
+            "{command}"
+        );
+    }
+
+    fs::write(&codex, "user edit\n").unwrap();
+    assert!(retired_line(
+        &stdout(&mdmanager(home.path(), &["status"])),
+        "changed"
+    ));
+    let codex_arg = codex.display().to_string();
+    let refused = mdmanager(home.path(), &["release", &codex_arg]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("requires --yes"));
+    let claude_arg = home.path().join(".claude/CLAUDE.md").display().to_string();
+    assert!(
+        !mdmanager(home.path(), &["release", &claude_arg, "--yes"])
+            .status
+            .success()
+    );
+    let released = mdmanager(home.path(), &["release", &codex_arg, "--yes"]);
+    assert!(released.status.success(), "{released:?}");
+    assert!(mdmanager(home.path(), &["status"]).status.success());
+    assert_eq!(fs::read_to_string(&codex).unwrap(), "user edit\n");
+
+    // Activating a Profile without the target keeps its record; a deleted file clears it.
+    fs::write(
+        &manifest_path,
+        format!("{manifest}\n[profiles.solo]\nclaude = [\"common\"]\n"),
+    )
+    .unwrap();
+    assert!(
+        mdmanager(home.path(), &["apply", "default", "--yes", "--force"])
+            .status
+            .success()
+    );
+    let switched = mdmanager(home.path(), &["apply", "solo", "--yes"]);
+    assert!(switched.status.success(), "{switched:?}");
+    assert!(retired_line(&stdout(&switched), "unchanged"));
+    assert!(
+        fs::read_to_string(&state)
+            .unwrap()
+            .contains("[targets.agents]")
+    );
+    fs::remove_file(&codex).unwrap();
+    assert!(retired_line(
+        &stdout(&mdmanager(home.path(), &["status"])),
+        "missing"
+    ));
+    let cleared = mdmanager(home.path(), &["apply"]);
+    assert!(cleared.status.success(), "{cleared:?}");
+    assert!(stdout(&cleared).contains("file is gone"));
+    assert!(
+        !fs::read_to_string(&state)
+            .unwrap()
+            .contains("[targets.agents]")
+    );
+    assert!(mdmanager(home.path(), &["status"]).status.success());
+}
+
+// Reusing a target ID for another path, removing the active Profile or removing every target
+// keeps each recorded file in view; doctor never replaces state it cannot read.
+#[test]
+fn retired_global_files_survive_target_reuse_and_removed_profiles() {
+    let home = setup();
+    let old_codex = home.path().join(".codex/AGENTS.md");
+    let new_codex = home.path().join(".config/codex/AGENTS.md");
+    let claude = home.path().join(".claude/CLAUDE.md");
+    let state = home.path().join(".mdmanager/state/state.toml");
+    let manifest_path = home.path().join(".mdmanager/mdmanager.toml");
+    let manifest = fs::read_to_string(&manifest_path).unwrap();
+    let sections = &manifest[..manifest.find("[targets.claude]").unwrap()];
+    let stdout = |output: &Output| String::from_utf8_lossy(&output.stdout).into_owned();
+    let lists = |output: &str, path: &Path, status: &str| {
+        output
+            .lines()
+            .any(|line| line.contains(&path.display().to_string()) && line.contains(status))
+    };
+    assert!(
+        mdmanager(home.path(), &["apply", "default", "--yes"])
+            .status
+            .success()
+    );
+
+    // agents leaves the catalog, then its ID returns for another path.
+    let claude_only = format!(
+        "{sections}[targets.claude]\npath = \"~/.claude/CLAUDE.md\"\ntitle = \"Global Claude\"\n\n[profiles.default]\nclaude = [\"common\"]\n\n[profiles.work]\nclaude = [\"common\"]\n"
+    );
+    fs::write(&manifest_path, &claude_only).unwrap();
+    assert!(mdmanager(home.path(), &["apply", "--yes"]).status.success());
+    fs::write(
+        &manifest_path,
+        manifest.replace("~/.codex/AGENTS.md", "~/.config/codex/AGENTS.md"),
+    )
+    .unwrap();
+    let reused = mdmanager(home.path(), &["apply", "--yes"]);
+    assert!(reused.status.success(), "{reused:?}");
+    let status = mdmanager(home.path(), &["status"]);
+    assert!(!status.status.success());
+    assert!(
+        lists(&stdout(&status), &old_codex, "unchanged"),
+        "{status:?}"
+    );
+
+    // The active Profile and the agents target are removed; work remains.
+    fs::write(
+        &manifest_path,
+        format!(
+            "{sections}[targets.claude]\npath = \"~/.claude/CLAUDE.md\"\ntitle = \"Global Claude\"\n\n[profiles.work]\nclaude = [\"common\"]\n"
+        ),
+    )
+    .unwrap();
+    for arguments in [&["status"][..], &["doctor"], &["apply"]] {
+        let output = mdmanager(home.path(), arguments);
+        assert!(!output.status.success(), "{arguments:?}");
+        let output = stdout(&output);
+        assert!(
+            lists(&output, &old_codex, "unchanged"),
+            "{arguments:?}: {output}"
+        );
+        assert!(
+            lists(&output, &new_codex, "unchanged"),
+            "{arguments:?}: {output}"
+        );
+    }
+    let old_arg = old_codex.display().to_string();
+    let released = mdmanager(home.path(), &["release", &old_arg, "--yes"]);
+    assert!(released.status.success(), "{released:?}");
+    assert!(old_codex.exists());
+
+    // Every target and Profile is removed: apply still settles the record of a deleted file.
+    fs::write(&manifest_path, sections).unwrap();
+    for command in ["status", "doctor"] {
+        let output = mdmanager(home.path(), &[command]);
+        assert!(!output.status.success(), "{command}");
+        assert!(
+            lists(&stdout(&output), &new_codex, "unchanged"),
+            "{command}"
+        );
+    }
+    fs::remove_file(&new_codex).unwrap();
+    let settled = mdmanager(home.path(), &["apply"]);
+    assert!(settled.status.success(), "{settled:?}");
+    assert!(stdout(&settled).contains("file is gone"));
+    let status = mdmanager(home.path(), &["status"]);
+    assert!(!lists(&stdout(&status), &new_codex, ""));
+    assert!(lists(&stdout(&status), &claude, "unchanged"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let before = fs::read(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o000)).unwrap();
+        let doctor = mdmanager(home.path(), &["doctor"]);
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!doctor.status.success());
+        assert!(stdout(&doctor).contains("unreadable"), "{doctor:?}");
+        assert_eq!(fs::read(&state).unwrap(), before);
     }
 }

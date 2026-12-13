@@ -3,6 +3,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::active_theme;
+use super::markdown_prefix::independent_markdown_source;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum RenderMode {
@@ -34,24 +35,33 @@ impl RenderMode {
         }
     }
 
-    pub(super) fn lines(self, source: &str) -> Vec<Line<'static>> {
+    /// Styles the first `count` source lines (fewer when the source is shorter), one
+    /// displayed line per source line. Previews style only the lines they show, so a
+    /// large file costs its visible part; each line comes out as a whole-file render
+    /// would style it.
+    pub(super) fn first_lines(self, source: &str, count: usize) -> Vec<Line<'static>> {
         if self == Self::Raw {
             return source
                 .lines()
+                .take(count)
                 .map(|line| Line::raw(line.to_owned()))
                 .collect();
         }
-        render(source)
+        render_first_lines(source, count)
     }
 }
 
 /// Keep one output line per source line, including empty slots for Markdown delimiters.
 /// Parser offsets place styled spans on their source lines before document.rs wraps them.
-fn render(source: &str) -> Vec<Line<'static>> {
+/// Only `independent_markdown_source` is parsed, and inline styling stops at the first
+/// event below line `count`.
+fn render_first_lines(source: &str, count: usize) -> Vec<Line<'static>> {
+    let source = independent_markdown_source(source, count);
+    let source = source.as_ref();
     let source_lines = source.lines().collect::<Vec<_>>();
     let mut lines = vec![Line::default(); source_lines.len()];
-    if lines.is_empty() {
-        return lines;
+    if lines.is_empty() || count == 0 {
+        return Vec::new();
     }
     let starts = std::iter::once(0)
         .chain(source.match_indices('\n').map(|(offset, _)| offset + 1))
@@ -64,6 +74,11 @@ fn render(source: &str) -> Vec<Line<'static>> {
     let mut code_block = false;
     for (event, range) in Parser::new(source).into_offset_iter() {
         let row = line_at(range.start).min(lines.len() - 1);
+        // Events arrive in source order, and an end event carries its element's start,
+        // above its contents. Once one starts at line `count`, the lines above are final.
+        if row >= count {
+            break;
+        }
         match event {
             Event::Start(tag) => {
                 styles.push(style);
@@ -152,5 +167,6 @@ fn render(source: &str) -> Vec<Line<'static>> {
             _ => {}
         }
     }
+    lines.truncate(count);
     lines
 }

@@ -28,6 +28,11 @@ const TOPICS: &[Topic] = &[
         "../docs/context.md"
     ),
     topic!(
+        "hooks",
+        "See whether each hook runs here, in every runtime, and what to change.",
+        "../docs/hooks.md"
+    ),
+    topic!(
         "claude",
         "Understand Claude files, rules, imports, and exclusions.",
         "../docs/claude-code.md"
@@ -41,6 +46,11 @@ const TOPICS: &[Topic] = &[
         "grok",
         "Understand Grok instructions, gating, compatibility cells, and hooks.",
         "../docs/grok.md"
+    ),
+    topic!(
+        "grok-desktop",
+        "Understand what the Grok Build desktop app loads and the duplicates it drops itself.",
+        "../docs/grok-desktop.md"
     ),
     topic!(
         "pi",

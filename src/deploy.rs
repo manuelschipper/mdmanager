@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use similar::TextDiff;
 
 use crate::config::{
-    GlobalConfig, Paths, atomic_write, persist_atomic_create, prepare_atomic_create, sha256_hex,
+    GlobalConfig, Paths, atomic_write, persist_atomic_create, prepare_atomic_create,
+    recorded_target_display_name, sha256_hex,
 };
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -16,6 +17,10 @@ struct State {
     active_profile: Option<String>,
     #[serde(default)]
     targets: IndexMap<String, AppliedTarget>,
+    /// Records a target's newer path displaced from `targets`: the target moved, or its ID was
+    /// reused for another path. One target ID may own several of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired: Vec<RetiredRecord>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -23,6 +28,68 @@ struct State {
 struct AppliedTarget {
     path: String,
     hash: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RetiredRecord {
+    target: String,
+    path: String,
+    hash: String,
+}
+
+impl State {
+    /// Every ownership record as (target ID, path, hash): each target's current record, then
+    /// the records displaced from `targets`.
+    fn records(&self) -> impl Iterator<Item = (&str, &str, &str)> {
+        self.targets
+            .iter()
+            .map(|(id, applied)| (id.as_str(), applied.path.as_str(), applied.hash.as_str()))
+            .chain(self.retired.iter().map(|record| {
+                (
+                    record.target.as_str(),
+                    record.path.as_str(),
+                    record.hash.as_str(),
+                )
+            }))
+    }
+
+    /// Removes every record of `path` except `keep`'s own target record, and returns the target
+    /// IDs that recorded it.
+    fn remove_records_at(&mut self, path: &str, keep: Option<&str>) -> Vec<String> {
+        let mut removed = Vec::new();
+        self.targets.retain(|id, applied| {
+            let drop = applied.path == path && Some(id.as_str()) != keep;
+            if drop {
+                removed.push(id.clone());
+            }
+            !drop
+        });
+        self.retired.retain(|record| {
+            let drop = record.path == path;
+            if drop {
+                removed.push(record.target.clone());
+            }
+            !drop
+        });
+        removed
+    }
+}
+
+/// Why Global deployment state could not be loaded. Doctor repairs only `Invalid` state: an
+/// unreadable file may still hold valid ownership records once its permissions are fixed.
+#[derive(Clone, Debug)]
+pub(crate) enum StateLoadError {
+    Unreadable(String),
+    Invalid(String),
+}
+
+impl std::fmt::Display for StateLoadError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreadable(message) | Self::Invalid(message) => formatter.write_str(message),
+        }
+    }
 }
 
 // Explicit unlock also releases the lock if a spawned process briefly inherited the
@@ -87,6 +154,116 @@ pub(crate) struct ApplyReport {
     pub(crate) id: String,
     pub(crate) previous: GlobalTargetStatus,
     pub(crate) backup: Option<PathBuf>,
+    /// Another target ID whose retired ownership record of this same path this target took over.
+    pub(crate) carried_from: Option<String>,
+}
+
+/// What one Global apply did: each selected target, then the retired ownership records it
+/// cleared because their files are gone.
+#[derive(Clone, Debug)]
+pub(crate) struct ApplyOutcome {
+    pub(crate) targets: Vec<ApplyReport>,
+    pub(crate) cleared: Vec<RetiredTarget>,
+}
+
+/// Retired target status: how a file mdmanager wrote, and that no target of the active
+/// Profile writes now, compares with the SHA-256 hash in its ownership record. A refused
+/// manifest has no active Profile, so `inspect_recorded_files` judges every record this way.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RetiredTargetStatus {
+    Unchanged,
+    Changed,
+    Missing,
+    /// The path exists but cannot be read (permissions); mdmanager cannot compare it.
+    Unreadable,
+}
+
+impl RetiredTargetStatus {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Unchanged => "unchanged",
+            Self::Changed => "changed",
+            Self::Missing => "missing",
+            Self::Unreadable => "unreadable",
+        }
+    }
+}
+
+/// Why no target of the Profile writes a recorded file any more.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum RetiredReason {
+    /// The record's target ID left the catalog.
+    RemovedFromCatalog,
+    /// The target is in the catalog, but the Profile does not deploy it, or no valid Profile
+    /// is active.
+    NotInProfile,
+    /// The Profile still deploys the target, at this new path.
+    PathChanged(PathBuf),
+}
+
+impl RetiredReason {
+    /// The retired reason as a short phrase, relative to `profile`, the Profile the record was
+    /// judged against (`None`: no valid active Profile).
+    pub(crate) fn phrase(&self, profile: Option<&str>) -> String {
+        match (self, profile) {
+            (Self::RemovedFromCatalog, _) => "not in the catalog".into(),
+            (Self::NotInProfile, Some(profile)) => format!("not in Profile {profile}"),
+            (Self::NotInProfile, None) => "no active Profile".into(),
+            (Self::PathChanged(path), _) => format!("target now writes {}", path.display()),
+        }
+    }
+}
+
+/// Retired ownership: a state record of a Global file mdmanager wrote, kept after its target
+/// left the catalog or the active Profile, or moved. The path identifies it. mdmanager never
+/// deletes the file; the record clears when an apply finds the file gone, when
+/// `mdmanager release PATH` removes it, or when a target writes the same path again and takes
+/// the record over.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RetiredTarget {
+    pub(crate) id: String,
+    /// The display name of the recorded target (`recorded_target_display_name`).
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
+    pub(crate) status: RetiredTargetStatus,
+    pub(crate) reason: RetiredReason,
+    hash: String,
+    // The bytes on disk when inspected, so a reviewed release refuses any later edit.
+    fingerprint: Option<String>,
+}
+
+/// A recorded file: a Global file deployment state says mdmanager wrote, read without the
+/// Global manifest. When the manifest is refused, no Profile says which records are current,
+/// so the record and its hash are the only ownership evidence left to show.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RecordedFile {
+    pub(crate) id: String,
+    /// The display name of the recorded target (`recorded_target_display_name`).
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
+    pub(crate) status: RetiredTargetStatus,
+}
+
+/// Every ownership record in Global deployment state, one per path in state order, with its
+/// file compared against the recorded hash. Reads no manifest, so it works while the manifest
+/// is refused or absent.
+pub(crate) fn inspect_recorded_files(paths: &Paths) -> Result<Vec<RecordedFile>, StateLoadError> {
+    let state = read_state(paths)?;
+    let mut seen = HashSet::new();
+    Ok(state
+        .records()
+        .filter(|(_, path, _)| seen.insert(*path))
+        .map(|(id, path, hash)| {
+            let path = PathBuf::from(path);
+            let (status, _) = recorded_file_status(&path, hash);
+            RecordedFile {
+                id: id.to_owned(),
+                name: recorded_target_display_name(id, &path, paths),
+                path,
+                status,
+            }
+        })
+        .collect())
 }
 
 pub(crate) fn active_profile(global: &GlobalConfig) -> Result<Option<String>, String> {
@@ -104,6 +281,11 @@ pub(crate) fn active_profile(global: &GlobalConfig) -> Result<Option<String>, St
 
 pub(crate) fn recorded_active_profile(global: &GlobalConfig) -> Result<Option<String>, String> {
     Ok(load_state(global)?.active_profile)
+}
+
+/// Why the deployment state file cannot be loaded, or `None` when it loads.
+pub(crate) fn state_load_error(global: &GlobalConfig) -> Option<StateLoadError> {
+    read_state(&global.paths).err()
 }
 
 pub(crate) fn matching_profiles_on_disk(global: &GlobalConfig) -> Result<Vec<String>, String> {
@@ -157,7 +339,7 @@ pub(crate) fn repair_state(global: &GlobalConfig, profile: &str) -> Result<(), S
         .collect::<HashSet<_>>();
     let mut state = State {
         active_profile: Some(profile.to_owned()),
-        targets: IndexMap::new(),
+        ..State::default()
     };
     for target in global
         .profile_target_names(profile)?
@@ -189,6 +371,159 @@ pub(crate) fn inspect(global: &GlobalConfig, profile: &str) -> Result<Vec<Target
         .profile_target_names(profile)?
         .map(|target| inspect_target(global, &state, profile, target))
         .collect()
+}
+
+/// The Profile retired records are judged against: the recorded active Profile while the
+/// manifest still defines it. Without one (none recorded, the Profile was removed, or the
+/// catalog has no targets) every record is retired.
+pub(crate) fn retirement_profile(global: &GlobalConfig) -> Result<Option<String>, String> {
+    Ok(recorded_active_profile(global)?
+        .filter(|profile| global.manifest.profiles.contains_key(profile)))
+}
+
+/// Retired ownership records relative to `profile` (no Profile: every record), in state order.
+pub(crate) fn inspect_retired(
+    global: &GlobalConfig,
+    profile: Option<&str>,
+) -> Result<Vec<RetiredTarget>, String> {
+    retired_targets(global, &load_state(global)?, profile)
+}
+
+// A record is retired when no target of the Profile writes its path. A record whose path a
+// Profile target writes is that target's ownership evidence (see `ownership_record`), whatever
+// target ID recorded it.
+fn retired_targets(
+    global: &GlobalConfig,
+    state: &State,
+    profile: Option<&str>,
+) -> Result<Vec<RetiredTarget>, String> {
+    let deployed = match profile {
+        Some(profile) => global.profile_target_names(profile)?.collect::<Vec<_>>(),
+        None => Vec::new(),
+    };
+    let written = deployed
+        .iter()
+        .map(|target| Ok(global.target_path(target)?.display().to_string()))
+        .collect::<Result<HashSet<_>, String>>()?;
+    let mut retired = Vec::new();
+    for (id, path, hash) in state.records() {
+        if written.contains(path) {
+            continue;
+        }
+        let reason = if !global.manifest.targets.contains_key(id) {
+            RetiredReason::RemovedFromCatalog
+        } else if deployed.contains(&id) {
+            RetiredReason::PathChanged(global.target_path(id)?)
+        } else {
+            RetiredReason::NotInProfile
+        };
+        let path = PathBuf::from(path);
+        let (status, fingerprint) = recorded_file_status(&path, hash);
+        retired.push(RetiredTarget {
+            id: id.to_owned(),
+            name: recorded_target_display_name(id, &path, &global.paths),
+            status,
+            path,
+            reason,
+            hash: hash.to_owned(),
+            fingerprint,
+        });
+    }
+    Ok(retired)
+}
+
+// mdmanager wrote a regular file; anything else at the path (a symlink, a directory, other
+// bytes) is a change since then. No file can exist below a missing folder or a regular file.
+// A retired file that cannot be read is reported, never an error, so it cannot block
+// commands about other files. Returns the status and a fingerprint of what is on disk.
+fn recorded_file_status(path: &Path, hash: &str) -> (RetiredTargetStatus, Option<String>) {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return (RetiredTargetStatus::Missing, None);
+        }
+        Err(_) => return (RetiredTargetStatus::Unreadable, None),
+    };
+    if metadata.file_type().is_symlink() {
+        let destination = fs::read_link(path).ok();
+        let fingerprint =
+            destination.map(|destination| format!("symlink:{}", destination.display()));
+        return (RetiredTargetStatus::Changed, fingerprint);
+    }
+    if !metadata.is_file() {
+        return (RetiredTargetStatus::Changed, Some("other".into()));
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return (RetiredTargetStatus::Unreadable, None);
+    };
+    let current = sha256_hex(&bytes);
+    let status = if current == hash {
+        RetiredTargetStatus::Unchanged
+    } else {
+        RetiredTargetStatus::Changed
+    };
+    (status, Some(format!("file:{current}")))
+}
+
+// Removes the records of retired files that are gone: they have nothing left to protect.
+fn clear_missing_records(
+    global: &GlobalConfig,
+    state: &mut State,
+    profile: Option<&str>,
+) -> Result<Vec<RetiredTarget>, String> {
+    let missing = retired_targets(global, state, profile)?
+        .into_iter()
+        .filter(|retired| retired.status == RetiredTargetStatus::Missing)
+        .collect::<Vec<_>>();
+    for retired in &missing {
+        state.remove_records_at(&retired.path.display().to_string(), None);
+    }
+    Ok(missing)
+}
+
+/// Settles state while the catalog has no targets, so no Profile can be applied: clears the
+/// records of retired files that are gone and the active Profile, and returns those records.
+pub(crate) fn settle_without_targets(global: &GlobalConfig) -> Result<Vec<RetiredTarget>, String> {
+    let _lock = lock_mutation(global)?;
+    global.ensure_unchanged()?;
+    if !global.manifest.targets.is_empty() {
+        return Err("the catalog has targets; run `mdmanager apply PROFILE`".into());
+    }
+    let mut state = load_state(global)?;
+    let cleared = clear_missing_records(global, &mut state, None)?;
+    if !cleared.is_empty() || state.active_profile.is_some() {
+        state.active_profile = None;
+        save_state(global, &state)?;
+    }
+    Ok(cleared)
+}
+
+/// Removes one retired ownership record and leaves its file in place. `reviewed` is the record
+/// the user confirmed; a record that changed since (another apply, an edited file) is refused.
+pub(crate) fn release_retired(
+    global: &GlobalConfig,
+    reviewed: &RetiredTarget,
+) -> Result<(), String> {
+    let _lock = lock_mutation(global)?;
+    global.ensure_unchanged()?;
+    let profile = retirement_profile(global)?;
+    let mut state = load_state(global)?;
+    let current = retired_targets(global, &state, profile.as_deref())?
+        .into_iter()
+        .find(|retired| retired.path == reviewed.path);
+    if current.as_ref() != Some(reviewed) {
+        return Err(format!(
+            "the retired record of {} changed after review; inspect and confirm again",
+            reviewed.path.display()
+        ));
+    }
+    state.remove_records_at(&reviewed.path.display().to_string(), None);
+    save_state(global, &state)
 }
 
 pub(crate) fn inspect_one(
@@ -253,10 +588,7 @@ fn inspect_target(
             format!("file:{target_hash}")
         };
         let old = String::from_utf8_lossy(&bytes).into_owned();
-        let applied = state
-            .targets
-            .get(target)
-            .filter(|applied| applied.path == path.display().to_string());
+        let applied = ownership_record(state, target, &path.display().to_string());
         let status = if let Some((_, dangling)) = &symlink {
             if *dangling {
                 GlobalTargetStatus::DanglingSymlink
@@ -267,7 +599,7 @@ fn inspect_target(
             match applied {
                 None => GlobalTargetStatus::Unmanaged,
                 Some(_) if bytes == expected.as_bytes() => GlobalTargetStatus::Current,
-                Some(previous) if previous.hash == target_hash => GlobalTargetStatus::Stale,
+                Some(recorded_hash) if recorded_hash == target_hash => GlobalTargetStatus::Stale,
                 Some(_) => GlobalTargetStatus::Modified,
             }
         };
@@ -322,13 +654,31 @@ fn inspect_target(
     })
 }
 
+// Ownership follows the file: the recorded hash of `target`'s own record when it records this
+// path, otherwise of any record of this path, such as a retired one. So a target that writes a
+// path a retired record holds owns that file while its bytes still match the recorded hash,
+// with no migration.
+fn ownership_record<'a>(state: &'a State, target: &str, path: &str) -> Option<&'a str> {
+    state
+        .targets
+        .get(target)
+        .filter(|applied| applied.path == path)
+        .map(|applied| applied.hash.as_str())
+        .or_else(|| {
+            state
+                .records()
+                .find(|(_, recorded, _)| *recorded == path)
+                .map(|(_, _, hash)| hash)
+        })
+}
+
 pub(crate) fn apply(
     global: &GlobalConfig,
     profile: &str,
     selected: Option<&[String]>,
     force: bool,
     activate: bool,
-) -> Result<Vec<ApplyReport>, String> {
+) -> Result<ApplyOutcome, String> {
     apply_inner(global, profile, selected, force, activate, None)
 }
 
@@ -337,7 +687,7 @@ pub(crate) fn apply_reviewed(
     profile: &str,
     reviewed: &[TargetView],
     activate: bool,
-) -> Result<Vec<ApplyReport>, String> {
+) -> Result<ApplyOutcome, String> {
     let selected = reviewed
         .iter()
         .map(|view| view.id.clone())
@@ -359,7 +709,7 @@ fn apply_inner(
     force: bool,
     activate: bool,
     reviewed: Option<&[TargetView]>,
-) -> Result<Vec<ApplyReport>, String> {
+) -> Result<ApplyOutcome, String> {
     // Inspection, the reviewed-plan check, target writes and state saves form one
     // transaction, so a concurrent writer cannot interleave or lose ownership entries.
     let _lock = lock_mutation(global)?;
@@ -416,10 +766,8 @@ fn apply_inner(
     }
 
     let mut reports = Vec::new();
+    // Records of targets that left the catalog stay: they are retired ownership.
     let mut state = load_state(global)?;
-    state
-        .targets
-        .retain(|target, _| global.manifest.targets.contains_key(target));
     for view in &views {
         let backup = if view.status.needs_force() {
             Some(backup_target(global, &view.id, &view.path)?)
@@ -429,27 +777,57 @@ fn apply_inner(
         if view.status != GlobalTargetStatus::Current {
             atomic_write(&view.path, view.expected.as_bytes())?;
         }
-        state.targets.insert(
+        let path = view.path.display().to_string();
+        // One file has one record: this target's record replaces any other record of the same
+        // path, which carries ownership over.
+        let carried_from = state
+            .remove_records_at(&path, Some(&view.id))
+            .into_iter()
+            .find(|id| *id != view.id);
+        let previous = state.targets.insert(
             view.id.clone(),
             AppliedTarget {
-                path: view.path.display().to_string(),
+                path: path.clone(),
                 hash: sha256_hex(view.expected.as_bytes()),
             },
         );
+        // The target moved or its ID was reused: its previous file stays recorded as retired,
+        // unless another target's record already owns that path.
+        if let Some(previous) = previous.filter(|previous| {
+            previous.path != path
+                && !state
+                    .targets
+                    .values()
+                    .any(|applied| applied.path == previous.path)
+        }) {
+            state.retired.retain(|record| record.path != previous.path);
+            state.retired.push(RetiredRecord {
+                target: view.id.clone(),
+                path: previous.path,
+                hash: previous.hash,
+            });
+        }
         save_state(global, &state)?;
         reports.push(ApplyReport {
             id: view.id.clone(),
             previous: view.status,
             backup,
+            carried_from,
         });
     }
 
+    let mut cleared = Vec::new();
     if activate {
-        state.targets.retain(|target, _| deployed.contains(target));
+        // Records of files this Profile no longer writes stay as retired ownership; only a
+        // record whose file is gone has nothing left to protect.
+        cleared = clear_missing_records(global, &mut state, Some(profile))?;
         state.active_profile = Some(profile.into());
         save_state(global, &state)?;
     }
-    Ok(reports)
+    Ok(ApplyOutcome {
+        targets: reports,
+        cleared,
+    })
 }
 
 pub(crate) fn state_path(paths: &Paths) -> PathBuf {
@@ -477,22 +855,32 @@ fn lock_mutation(global: &GlobalConfig) -> Result<GlobalMutationLock, String> {
 // Doctor chose a repair after reading invalid state; another writer may have
 // replaced it with valid state before the lock was acquired.
 fn ensure_state_still_invalid(global: &GlobalConfig) -> Result<(), String> {
-    if load_state(global).is_ok() {
-        return Err(
+    match read_state(&global.paths) {
+        Err(StateLoadError::Invalid(_)) => Ok(()),
+        Err(StateLoadError::Unreadable(error)) => Err(format!(
+            "{error}; doctor repairs only state it can read; fix the file's permissions, then run `mdmanager doctor` again"
+        )),
+        Ok(_) => Err(
             "Global deployment state changed during repair; run `mdmanager doctor` again".into(),
-        );
+        ),
     }
-    Ok(())
 }
 
 fn load_state(global: &GlobalConfig) -> Result<State, String> {
-    let path = state_path(&global.paths);
+    read_state(&global.paths).map_err(|error| error.to_string())
+}
+
+fn read_state(paths: &Paths) -> Result<State, StateLoadError> {
+    let path = state_path(paths);
     match fs::read_to_string(&path) {
-        Ok(source) => {
-            toml::from_str(&source).map_err(|error| format!("invalid {}: {error}", path.display()))
-        }
+        Ok(source) => toml::from_str(&source).map_err(|error| {
+            StateLoadError::Invalid(format!("invalid {}: {error}", path.display()))
+        }),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
-        Err(error) => Err(format!("cannot read {}: {error}", path.display())),
+        Err(error) => Err(StateLoadError::Unreadable(format!(
+            "cannot read {}: {error}",
+            path.display()
+        ))),
     }
 }
 
@@ -644,7 +1032,7 @@ claude = ["common"]
                 .contains("--force")
         );
         let report = apply(&global, "default", None, true, true).unwrap();
-        let backup = report[0].backup.as_ref().unwrap();
+        let backup = report.targets[0].backup.as_ref().unwrap();
         assert_eq!(fs::read_to_string(backup).unwrap(), "manual\n");
         assert_eq!(
             fs::read_to_string(target).unwrap(),
@@ -663,13 +1051,13 @@ claude = ["common"]
         fs::write(&target, "second manual edit\n").unwrap();
         let second = apply(&global, "default", None, true, true).unwrap();
 
-        assert_ne!(first[0].backup, second[0].backup);
+        assert_ne!(first.targets[0].backup, second.targets[0].backup);
         assert_eq!(
-            fs::read_to_string(first[0].backup.as_ref().unwrap()).unwrap(),
+            fs::read_to_string(first.targets[0].backup.as_ref().unwrap()).unwrap(),
             "first manual edit\n"
         );
         assert_eq!(
-            fs::read_to_string(second[0].backup.as_ref().unwrap()).unwrap(),
+            fs::read_to_string(second.targets[0].backup.as_ref().unwrap()).unwrap(),
             "second manual edit\n"
         );
         assert!(paths.data_dir.join("backups/claude.bak").exists());
@@ -782,7 +1170,7 @@ claude = ["common"]
         assert!(view.diff.contains("-> missing-wrapper.md (dangling)"));
 
         let report = apply(&global, "default", None, true, true).unwrap();
-        let backup = report[0].backup.as_ref().unwrap();
+        let backup = report.targets[0].backup.as_ref().unwrap();
         assert_eq!(
             fs::read_to_string(backup).unwrap(),
             "dangling symlink -> missing-wrapper.md\n"
@@ -806,7 +1194,7 @@ claude = ["common"]
         symlink("old-tree", &target).unwrap();
 
         let report = apply(&global, "default", None, true, true).unwrap();
-        let backup = report[0].backup.as_ref().unwrap();
+        let backup = report.targets[0].backup.as_ref().unwrap();
         assert_eq!(fs::read_to_string(backup).unwrap(), "symlink -> old-tree\n");
         assert!(fs::symlink_metadata(target).unwrap().file_type().is_file());
     }
@@ -890,9 +1278,12 @@ claude = ["common"]
     }
 
     #[test]
-    fn apply_prunes_state_for_removed_targets() {
+    fn removed_target_stays_as_retired_ownership_until_settled() {
         let (_temp, paths, global) = fixture();
         apply(&global, "default", None, false, true).unwrap();
+        let claude = global.target_path("claude").unwrap();
+        let written = fs::read(&claude).unwrap();
+        // The catalog swaps claude for codex, and the Section changes, so the apply writes.
         let source = global
             .source
             .replace("targets.claude", "targets.codex")
@@ -900,14 +1291,194 @@ claude = ["common"]
             .replace("Global Claude", "Global Codex")
             .replace("claude =", "codex =");
         fs::write(&paths.config, source).unwrap();
+        fs::write(
+            paths.data_dir.join("sections/common.md"),
+            "### Common\n\nSecond\n",
+        )
+        .unwrap();
         let changed = GlobalConfig::load(&paths).unwrap();
 
-        apply(&changed, "default", None, false, true).unwrap();
+        let outcome = apply(&changed, "default", None, false, true).unwrap();
+        assert!(outcome.cleared.is_empty());
+        assert_eq!(fs::read(&claude).unwrap(), written);
+        let retired = inspect_retired(&changed, Some("default")).unwrap();
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].id, "claude");
+        assert_eq!(retired[0].path, claude);
+        assert_eq!(retired[0].reason, RetiredReason::RemovedFromCatalog);
+        assert_eq!(retired[0].status, RetiredTargetStatus::Unchanged);
 
-        let state = load_state(&changed).unwrap();
+        fs::write(&claude, "user edit\n").unwrap();
+        let edited = inspect_retired(&changed, Some("default")).unwrap();
+        assert_eq!(edited[0].status, RetiredTargetStatus::Changed);
+        apply(&changed, "default", None, false, true).unwrap();
+        assert_eq!(fs::read(&claude).unwrap(), b"user edit\n");
+
+        // Release refuses a record that changed after review, including a second edit of an
+        // already changed file, then removes only the record.
+        assert!(
+            release_retired(&changed, &retired[0])
+                .unwrap_err()
+                .contains("changed after review")
+        );
+        fs::write(&claude, "second user edit\n").unwrap();
+        assert!(
+            release_retired(&changed, &edited[0])
+                .unwrap_err()
+                .contains("changed after review")
+        );
+        fs::write(&claude, "user edit\n").unwrap();
+        release_retired(&changed, &edited[0]).unwrap();
+        assert!(
+            inspect_retired(&changed, Some("default"))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(fs::read(&claude).unwrap(), b"user edit\n");
+    }
+
+    #[test]
+    fn apply_clears_a_retired_record_only_when_its_file_is_gone() {
+        let (_temp, _paths, global) = subset_fixture();
+        apply(&global, "default", None, false, true).unwrap();
+        let pi = global.target_path("pi").unwrap();
+        fs::remove_file(&pi).unwrap();
+        let retired = inspect_retired(&global, Some("work")).unwrap();
+        assert_eq!(retired[0].status, RetiredTargetStatus::Missing);
+        assert_eq!(retired[0].reason, RetiredReason::NotInProfile);
+
+        let outcome = apply(&global, "work", None, false, true).unwrap();
+        assert_eq!(outcome.cleared, retired);
+        assert!(inspect_retired(&global, Some("work")).unwrap().is_empty());
+        assert!(!pi.exists());
+    }
+
+    #[test]
+    fn a_target_writing_a_retired_path_carries_its_ownership() {
+        let (_temp, paths, global) = fixture();
+        apply(&global, "default", None, false, true).unwrap();
+        let claude = global.target_path("claude").unwrap();
+        // Renaming the target keeps its path: the old record still proves ownership.
+        fs::write(
+            &paths.config,
+            global
+                .source
+                .replace("targets.claude", "targets.main")
+                .replace("claude =", "main ="),
+        )
+        .unwrap();
+        let renamed = GlobalConfig::load(&paths).unwrap();
+        let path = claude.display().to_string();
+        assert!(
+            inspect_retired(&renamed, Some("default"))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            inspect(&renamed, "default").unwrap()[0].status,
+            GlobalTargetStatus::Current
+        );
+
+        let outcome = apply(&renamed, "default", None, false, true).unwrap();
+        assert_eq!(outcome.targets[0].carried_from.as_deref(), Some("claude"));
+        let state = load_state(&renamed).unwrap();
         assert_eq!(
             state.targets.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["codex"]
+            ["main"]
+        );
+        assert_eq!(state.targets["main"].path, path);
+
+        // A retired record whose file the user edited makes the new target `changed on disk`.
+        fs::write(
+            &paths.config,
+            renamed
+                .source
+                .replace("targets.main", "targets.other")
+                .replace("main =", "other ="),
+        )
+        .unwrap();
+        fs::write(&claude, "user edit\n").unwrap();
+        let edited = GlobalConfig::load(&paths).unwrap();
+        assert_eq!(
+            inspect(&edited, "default").unwrap()[0].status,
+            GlobalTargetStatus::Modified
+        );
+    }
+
+    #[test]
+    fn a_moved_target_keeps_each_previous_file_retired() {
+        let (_temp, paths, global) = fixture();
+        apply(&global, "default", None, false, true).unwrap();
+        let first = global.target_path("claude").unwrap();
+        // Moving twice leaves two retired records for one target ID, each released by path.
+        let mut previous = "~/.claude/CLAUDE.md";
+        for next in ["~/.config/claude/CLAUDE.md", "~/.local/claude/CLAUDE.md"] {
+            let source = fs::read_to_string(&paths.config)
+                .unwrap()
+                .replace(previous, next);
+            fs::write(&paths.config, source).unwrap();
+            previous = next;
+            let moved = GlobalConfig::load(&paths).unwrap();
+            assert_eq!(
+                inspect_retired(&moved, Some("default"))
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .reason,
+                RetiredReason::PathChanged(moved.target_path("claude").unwrap())
+            );
+            apply(&moved, "default", None, false, true).unwrap();
+        }
+        let moved = GlobalConfig::load(&paths).unwrap();
+        let second = paths.home.join(".config/claude/CLAUDE.md");
+        let retired = inspect_retired(&moved, Some("default")).unwrap();
+        assert_eq!(
+            retired
+                .iter()
+                .map(|retired| (retired.id.as_str(), &retired.path, retired.status))
+                .collect::<Vec<_>>(),
+            [
+                ("claude", &first, RetiredTargetStatus::Unchanged),
+                ("claude", &second, RetiredTargetStatus::Unchanged)
+            ]
+        );
+        release_retired(&moved, &retired[0]).unwrap();
+        assert_eq!(
+            inspect_retired(&moved, Some("default")).unwrap()[0].path,
+            second
+        );
+        assert!(first.exists() && second.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_retired_file_that_cannot_be_inspected_does_not_block_other_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_temp, paths, global) = subset_fixture();
+        apply(&global, "default", None, false, true).unwrap();
+        let pi = global.target_path("pi").unwrap();
+        fs::set_permissions(&pi, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::write(
+            paths.data_dir.join("sections/common.md"),
+            "updated source\n",
+        )
+        .unwrap();
+        let changed = GlobalConfig::load(&paths).unwrap();
+
+        apply(&changed, "work", None, false, true).unwrap();
+        let retired = inspect_retired(&changed, Some("work")).unwrap();
+        assert_eq!(retired[0].status, RetiredTargetStatus::Unreadable);
+        fs::set_permissions(&pi, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // No file can exist below a regular file: the record is missing, not an error.
+        let pi_folder = pi.parent().unwrap();
+        fs::remove_file(&pi).unwrap();
+        fs::remove_dir(pi_folder).unwrap();
+        fs::write(pi_folder, "a file where the folder was").unwrap();
+        assert_eq!(
+            inspect_retired(&changed, Some("work")).unwrap()[0].status,
+            RetiredTargetStatus::Missing
         );
     }
 
@@ -1043,6 +1614,7 @@ claude = ["common"]
                     assert_eq!(fs::read(unowned).unwrap(), b"user recovery edit");
                     let reports = apply(&fresh, "default", None, true, true).unwrap();
                     let backup = reports
+                        .targets
                         .iter()
                         .find_map(|report| report.backup.as_ref())
                         .unwrap();
@@ -1083,7 +1655,7 @@ claude = ["common"]
     }
 
     #[test]
-    fn activating_a_partial_profile_prunes_omitted_ownership() {
+    fn activating_a_partial_profile_keeps_omitted_ownership_as_retired() {
         let (_temp, _paths, global) = subset_fixture();
         apply(&global, "default", None, false, true).unwrap();
         let pi = global.target_path("pi").unwrap();
@@ -1094,11 +1666,29 @@ claude = ["common"]
 
         assert_eq!(fs::read_to_string(&pi).unwrap(), leftover);
         let state = load_state(&global).unwrap();
-        assert_eq!(
-            state.targets.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["claude"]
-        );
         assert_eq!(state.active_profile.as_deref(), Some("work"));
+        let retired = inspect_retired(&global, Some("work")).unwrap();
+        assert_eq!(retired.len(), 1);
+        assert_eq!(
+            (
+                retired[0].id.as_str(),
+                &retired[0].reason,
+                retired[0].status
+            ),
+            (
+                "pi",
+                &RetiredReason::NotInProfile,
+                RetiredTargetStatus::Unchanged
+            )
+        );
+
+        // Switching back finds the kept record, so the file is current, not unmanaged.
+        assert!(
+            inspect(&global, "default")
+                .unwrap()
+                .iter()
+                .all(|view| view.status == GlobalTargetStatus::Current)
+        );
     }
 
     #[test]

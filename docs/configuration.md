@@ -75,19 +75,27 @@ Global requirements:
 
 - IDs use lowercase ASCII letters, digits, `-`, or `_`, and start with a letter.
 - Section paths are relative and their UTF-8 files are non-empty.
-- Target paths remain beneath home and end with `AGENTS.md` or `CLAUDE.md`, or are a `.md` Grok
-  rule directly in `~/.grok/rules/` or `$GROK_HOME/rules/`, or a `.md` Antigravity rule directly in
-  `~/.gemini/config/rules/`. An Antigravity rule renders with a `trigger: always_on` header before
-  its title; a Grok rule renders plain Markdown.
-- mdmanager no longer supports Cursor: a `.mdc` target under `.cursor/rules/` fails validation.
-  Remove that target and its Profile entries; a rule an earlier version deployed stays on disk until
-  you delete it.
+- Target paths remain beneath home and end with `AGENTS.md` or `CLAUDE.md`, or are a `.mdc` Grok
+  Build rule directly in `~/.cursor/rules/`, a `.md` Grok rule directly in `~/.grok/rules/` or
+  `$GROK_HOME/rules/`, or a `.md` Antigravity rule directly in `~/.gemini/config/rules/`. A Grok
+  Build rule renders with an `alwaysApply: true` header before its title, an Antigravity rule with
+  a `trigger: always_on` header; a Grok rule renders plain Markdown. A `.mdc` file anywhere else
+  under a `.cursor/rules/` folder is refused: the Grok Build terminal app never loads one in a
+  subfolder of `~/.cursor/rules/`, and loads a project's only in that project.
+- A Profile may not give a Grok Build rule and a Grok rule Sections with the same text, even under
+  different Section IDs: the Grok Build terminal app loads both files. See
+  [Grok](grok.md#managed-files).
+- A target named `cursor` at the Grok Build rule, as mdmanager 0.5 and earlier wrote it, is
+  refused: rename `[targets.cursor]` to `[targets.grok]` and the `cursor` entry of every Profile to
+  `grok`. The deployed file stays owned. Before you apply, follow
+  [Moving from Cursor to Grok Build](grok.md#moving-from-cursor-to-grok-build), which also
+  covers 0.6.0's `~/.grok/rules/mdmanager.md` and libraries shared across machines.
 - `~/.claude/AGENTS.md` is refused. Claude has no user-level `AGENTS.md`: it reads that file only
   as an ancestor project `.claude/AGENTS.md` for launches under home, beside `~/.claude/CLAUDE.md`,
   and Grok loads both. Use `~/.claude/CLAUDE.md`.
 - Grok's named files directly in `~/.grok` or `$GROK_HOME` (`AGENTS.md`, `CLAUDE.md`, `AGENT.md`,
   `CLAUDE.local.md` and their spellings) are refused. Grok loads them, but its documented user rule
-  location is `rules/*.md`. Use `~/.grok/rules/mdmanager.md`.
+  locations are `~/.cursor/rules/*.mdc` and `rules/*.md`. Use `~/.cursor/rules/mdmanager.mdc`.
 - Antigravity's named files `AGENTS.md` and `GEMINI.md` directly in `~/.gemini`,
   `~/.gemini/config` or `~/.gemini/config/rules`, in any letter case, are refused; see
   [Antigravity](antigravity.md#global-target). Use `~/.gemini/config/rules/mdmanager.md`.
@@ -95,7 +103,7 @@ Global requirements:
 - `[targets.*]` is the shared catalog. Each Profile names a non-empty subset of those Targets.
   Lists are non-empty and duplicate-free; unknown Target keys fail.
 
-Omitted Targets stay untouched; removing a catalog Target drops it fleet-wide.
+Apply writes only the active Profile's Targets and never deletes a file.
 The TUI edits only `[ui].theme` and `[ui].render`; agents edit compositions and use `render`, `status`, and Apply.
 
 Apply owns regular files. Configure canonical paths; approve external symlink aliases
@@ -107,6 +115,22 @@ activation needs all writes and its final save. Fix the I/O error; retry `mdmana
 A failed state save may leave unowned/changed output, even with matching bytes. Review the diff
 and preserve edits, then approve replacement or use `mdmanager apply PROFILE --force`;
 protected output is backed up first. Never edit state to bypass ownership protection.
+
+### Retired files
+
+When a Target leaves the catalog or the active Profile, moves to another path, or its ID is reused
+for another path, mdmanager keeps the ownership record of the file it wrote. Without a valid active
+Profile (the Profile was removed, or no Targets remain) every record is retired. `status`,
+`doctor` and `apply` list each retired file by path: `unchanged`, `changed` or `missing` against
+the recorded hash, or `unreadable` when mdmanager cannot read it. `status` and `doctor` exit
+non-zero until you settle it, on each machine whose state holds the record:
+
+- Delete the file yourself if no runtime should load it. The next `mdmanager apply` clears the
+  record of a missing file, also when no Targets remain; `mdmanager release PATH` does too.
+- Keep it as your own with `mdmanager release PATH`, which removes only the record.
+
+A Target that writes a retired record's path takes the record over: the file counts as mdmanager's
+while its bytes match the recorded hash, so renaming a Target keeps ownership.
 
 ## Using the library across machines
 

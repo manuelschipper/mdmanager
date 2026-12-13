@@ -1,6 +1,6 @@
 [package]
 name = "mdmanager"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.91.1"
 license = "MIT"
@@ -18,6 +18,7 @@ indexmap = { version = "2", features = ["serde"] }
 pulldown-cmark = { version = "=0.13.0", default-features = false }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
 regex = "1"
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"

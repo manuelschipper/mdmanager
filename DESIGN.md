@@ -17,8 +17,8 @@ saves on Enter, and restores the previous palette on Esc; see [TUI themes](docs/
 
 ### Managed
 
-- Global configured **CLAUDE.md** and **AGENTS.md** targets, and Grok and Antigravity rule
-  targets such as **~/.grok/rules/mdmanager.md**.
+- Global configured **CLAUDE.md** and **AGENTS.md** targets, and Grok Build and Antigravity rule
+  targets such as **~/.cursor/rules/mdmanager.mdc**.
 - Project root **CLAUDE.md** and **AGENTS.md**.
 - Local **CLAUDE.local.md** and **AGENTS.override.md**.
 
@@ -46,10 +46,12 @@ by mdmanager so restore leaves repository-provided and pre-existing local rules 
 
 - Claude **.claude/rules/**/*.md**, including path-scoped rules.
 - Grok top-level `*.md` rules in **.grok/rules**, **.claude/rules**, **.cursor/rules**, home rule
-  directories, and `extra_rule_dirs`, all always applied.
+  directories, and `extra_rule_dirs`, all always applied, and Cursor `*.mdc` rules in
+  **.cursor/rules** by frontmatter.
 - Antigravity `AGENTS.md`/`GEMINI.md`, `rules/*.md` by `trigger`, `rules.json` entries and
   enabled plugin rules in **.agent**, **.agents**, **_agent**, **_agents** and **~/.gemini**.
-- Grok and Antigravity hook files, and Antigravity's plugin inventory.
+- Claude, Codex, Grok and Antigravity hooks, grouped by hook across runtimes in one hook report, and
+  Antigravity's plugin inventory.
 - Direct Markdown imports from **CLAUDE.md** and **CLAUDE.local.md**.
 - Ancestor and nested instruction files.
 - Runtime exclusions and candidate selection that affect these Markdown files.
@@ -186,12 +188,22 @@ descendant scanning has no entry cap. It skips **.git** and non-rule symlinked d
 Claude rule files and directories are followed. Grok Context resolves its home roots
 and every directory from the Git root to the launch directory, and lists project files before home
 files in prompt order. It does not scan descendants below the launch directory. Antigravity Context
-lists `user_global` files, plugin rules, then other rules by depth, its prompt order. The Grok and
-Antigravity pages list hook files after the instructions, and Antigravity's page its plugins; Enter
-shows a file's handlers or a plugin's rules with the raw contents. A runtime
+lists `user_global` files, plugin rules, then other rules by depth, its prompt order. The Claude,
+Codex, Grok and Antigravity pages list the runtime's hooks after the instructions, one row per hook
+with its status, and Antigravity's page its plugins; Enter shows a hook's problems and copies or a
+plugin's rules, with the raw contents. A runtime
 switch reads no file on the input thread: `ContextUi` keeps an empty `resolving` placeholder and
-the reload worker's refresh resolves the instructions and hook files, accepted only while that
+the reload worker's refresh resolves the instructions and hooks, accepted only while that
 runtime is still selected.
+
+## Hooks
+
+`hook_report.rs` owns one hook model for every runtime whose hooks mdmanager models: each runtime's
+resolver (`claude_hooks.rs`, `codex_hooks.rs`, `grok_hooks.rs`, `antigravity_hooks.rs`) turns its
+hook files into copies with a status, reason and fix, `RuntimeHooks` groups one runtime's copies by
+hook identity, and `HookReport` lines runtimes up as the grid `mdmanager hooks` prints. Context
+attaches one runtime's `RuntimeHooks` to its `Audit`; `mdmanager status` resolves the whole
+report. Hook problems stay with their hooks and never join the instruction warnings.
 
 ## Documents
 
@@ -236,7 +248,8 @@ The TUI checks:
 - instruction Markdown and candidate files;
 - managed manifests and Sections;
 - Claude, Grok, and Antigravity rules;
-- Grok and Antigravity hook files and Antigravity plugin manifests;
+- Claude, Codex, Grok and Antigravity hook files, Codex approvals in `config.toml`, Codex and
+  Antigravity plugin manifests, and whether each Claude plugin install folder exists;
 - runtime settings that affect discovery or exclusion;
 - mdmanager ownership state.
 
@@ -257,7 +270,9 @@ and owns view history and dispatch. Its child modules live beside it:
   diagnostics, file ownership, and Home identities. Its input includes document paths from
   the current view and history; it does not depend on App or navigation variants.
 - `markdown.rs` converts Markdown parser events into styled source lines without wrapping or
-  filesystem access; removed delimiters retain blank source-line slots.
+  filesystem access; removed delimiters retain blank source-line slots. It styles only the
+  lines a preview needs, parsing the prefix `markdown_prefix.rs` proves independent of the
+  rest of the file.
 - `document.rs` owns viewport dimensions, wrapping, search and line-jump prompts, temporary
   highlights, and document rendering shared by the pages.
 - `reload.rs` owns watch signatures, the polling clock, and the reload worker. Each second, or

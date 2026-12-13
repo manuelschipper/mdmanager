@@ -7,6 +7,7 @@ directory?"
 mdmanager context --runtime claude
 mdmanager context --runtime codex
 mdmanager context --runtime grok
+mdmanager context --runtime grok-desktop
 mdmanager context --runtime pi
 mdmanager context --runtime antigravity
 mdmanager context --runtime claude --json
@@ -14,7 +15,9 @@ mdmanager context --runtime claude --json
 
 It reports files that load at startup, sources that load when relevant, candidates skipped because
 another filename won, empty or truncated sources, sources that runtime settings or folder trust
-exclude (Claude, Codex, Grok, and Antigravity), and [duplicate instructions](#duplicate-instructions). It honors `CODEX_HOME`, `CLAUDE_CONFIG_DIR`,
+exclude (Claude, Codex, Grok, and Antigravity), and [duplicate instructions](#duplicate-instructions).
+For Claude, Codex, Grok and Antigravity it also lists the runtime's hooks; [Hooks](hooks.md)
+explains them and `mdmanager hooks` compares every runtime. It honors `CODEX_HOME`, `CLAUDE_CONFIG_DIR`,
 `GROK_HOME`, and `PI_CODING_AGENT_DIR`. Claude subfolder scanning finds `CLAUDE.md`,
 `CLAUDE.local.md`, `AGENTS.md`, and `.claude/rules/**/*.md` files without a fixed entry limit. It skips `.git` and
 non-rule symlinked directories; Claude rule symlinks are followed.
@@ -34,7 +37,10 @@ rule links to). A Claude `@` import counts as the imported file loading once on 
 the file that imports it. An Antigravity `@[label](path)` include is compared as part of the file
 that includes it, as agy sends it, and the warning names the includes the repeated text came
 through; a file whose includes repeat each other or the rest of it also warns. Files that load
-later, such as path-filtered rules and subfolder instructions, are not compared. An Antigravity
+later, such as path-filtered rules and subfolder instructions, are not compared. A named file the
+Grok Build desktop app drops itself, as the same file or the same trimmed text as one it keeps,
+is listed as excluded and not compared; see [Grok Build desktop](grok-desktop.md#duplicate-instructions).
+An Antigravity
 `model_decision` rule loads when relevant, but its description is startup text and is compared; see
 [Antigravity](antigravity.md#duplicate-instructions).
 
@@ -53,19 +59,19 @@ mdmanager can create, adopt, compose, render, and apply only these families:
 
 A configured Global rule target is the only rule file mdmanager writes. Context also observes
 every other Claude, Grok, and Antigravity rule, Antigravity plugin rules, subfolder instructions,
-`@` imports, and exclusions because they change effective Markdown context, and it reports Grok and
-Antigravity hook files and Antigravity plugins. These observations remain read-only. Ask the user's
-coding agent to configure the runtime, then run Context again or watch the open TUI reload to
+`@` imports, and exclusions because they change effective Markdown context, and it reports Claude,
+Codex, Grok and Antigravity hooks and Antigravity plugins. These observations remain read-only. Ask
+the user's coding agent to configure the runtime, then run Context again or watch the open TUI reload to
 verify the result.
 
 ## Deliberate exclusions
 
-mdmanager does not inspect or manage system prompts, generated memory, skills, hooks, slash
+mdmanager does not inspect or manage system prompts, generated memory, skills, Pi hooks, slash
 commands, output styles, prompt arguments, tool/MCP output, explicit attachments, or conversation
-state. The exceptions are hooks for Grok and Antigravity, and Antigravity's plugin inventory:
-Context reports them read-only. A runtime configuration file is read only to explain selection of
+state. It reports Claude, Codex, Grok and Antigravity hooks ([Hooks](hooks.md)) and Antigravity's
+plugin inventory read-only, and manages neither. A runtime configuration file is read only to explain selection of
 persistent instruction Markdown.
 
-See `mdmanager docs claude`, `mdmanager docs codex`,
-`mdmanager docs grok`, `mdmanager docs pi`, or `mdmanager docs antigravity` for runtime-specific loading and configuration
-recipes.
+See `mdmanager docs claude`, `mdmanager docs codex`, `mdmanager docs grok`,
+`mdmanager docs grok-desktop`, `mdmanager docs pi`, or `mdmanager docs antigravity` for
+runtime-specific loading and configuration recipes.

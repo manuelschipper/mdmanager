@@ -1291,11 +1291,11 @@ pub(super) fn resolve_antigravity(directory: &Path, paths: &Paths) -> Audit {
             "{startup} load at startup · prompt order: ~/.gemini user_global files, plugin rules, then other rules by depth"
         ),
         warnings,
-        grok_hooks: None,
-        antigravity_hooks: None,
+        hooks: None,
         antigravity_plugins: None,
         compared_files: Vec::new(),
         watched_files: consulted,
+        watched_folders: Vec::new(),
     }
 }
 

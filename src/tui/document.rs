@@ -30,6 +30,9 @@ pub(super) struct DocumentState {
     pub(super) render_mode: RenderMode,
     pub(super) scroll: u16,
     pub(super) max_scroll: u16,
+    // Whether the last frame's `max_scroll` covers only the rows wrapped so far, so a
+    // scroll key may pass it and the next layout wraps further and clamps.
+    max_scroll_is_partial: bool,
     pub(super) document_width: u16,
     pub(super) document_height: u16,
     pub(super) highlighted_line: Option<(usize, Instant)>,
@@ -42,22 +45,31 @@ pub(super) struct DocumentState {
     highlight_drawn: bool,
 }
 
-/// Parsed lines and wrapped rows of the last laid-out document. Draws, searches
-/// and line jumps reuse them, so a draw costs only its visible rows; a change of
-/// content, render mode, theme or content width rebuilds them.
+/// Styled lines and wrapped rows of the last laid-out document. Both grow from the
+/// top only as far as a draw, search or line jump needs, so showing the start of a
+/// large file never styles or wraps the rest of it. Draws reuse what is laid out; a
+/// change of content, render mode, theme or content width starts over.
 struct DocumentLayout {
     // Holding the accepted text keeps its allocation alive, so a caller passing
     // the same allocation is a cache hit without comparing the text.
     content: Arc<str>,
     mode: RenderMode,
     theme: Theme,
+    // Source lines in the whole document; `lines` styles a prefix of them.
+    line_count: usize,
     lines: Vec<Line<'static>>,
     // Zero until wrapped; real widths are at least 1.
     width: u16,
     rows: Vec<Row>,
-    // `row_starts[i]` is the first wrapped row of line `i`; the last entry is the row total.
+    // `row_starts[i]` is the first wrapped row of line `i`; the last entry is the row
+    // total of the wrapped lines, which are the first `row_starts.len() - 1`.
     row_starts: Vec<usize>,
 }
+
+/// Lines styled at once when a layout needs more of them. A Markdown restyle reparses
+/// from the top, so each growth at least doubles the styled lines, and a search or line
+/// jump styles through its known last line at once.
+const STYLED_LINES_CHUNK: usize = 256;
 
 impl DocumentLayout {
     fn cached<'a>(
@@ -80,28 +92,87 @@ impl DocumentLayout {
                     content: Arc::clone(content),
                     mode,
                     theme,
-                    lines: mode.lines(content),
+                    // What `content.lines().count()` gives, at half its unoptimized cost.
+                    line_count: content.matches('\n').count()
+                        + usize::from(!content.is_empty() && !content.ends_with('\n')),
+                    lines: Vec::new(),
                     width: 0,
                     rows: Vec::new(),
-                    row_starts: Vec::new(),
+                    row_starts: vec![0],
                 });
             }
         }
         slot.as_mut().unwrap()
     }
 
-    fn wrap(&mut self, width: u16) {
-        if self.width == width {
-            return;
-        }
-        self.width = width;
-        self.rows.clear();
-        self.row_starts = vec![0];
-        for line in &self.lines {
-            self.rows.extend(wrap_line(line, width));
-            self.row_starts.push(self.rows.len());
+    fn wrapped_lines(&self) -> usize {
+        self.row_starts.len() - 1
+    }
+
+    fn is_fully_wrapped(&self) -> bool {
+        self.wrapped_lines() == self.line_count
+    }
+
+    /// Wraps for `width`, dropping rows wrapped for another width.
+    fn set_width(&mut self, width: u16) {
+        if self.width != width {
+            self.width = width;
+            self.rows.clear();
+            self.row_starts = vec![0];
         }
     }
+
+    /// Styles at least the first `line_end` source lines.
+    fn style_lines_through(&mut self, line_end: usize) {
+        if self.lines.len() < line_end.min(self.line_count) {
+            let count = line_end
+                .max(self.lines.len() * 2)
+                .max(STYLED_LINES_CHUNK)
+                .min(self.line_count);
+            self.lines = self.mode.first_lines(&self.content, count);
+        }
+    }
+
+    fn wrap_next_line(&mut self) {
+        let next = self.wrapped_lines();
+        self.style_lines_through(next + 1);
+        self.rows.extend(wrap_line(&self.lines[next], self.width));
+        self.row_starts.push(self.rows.len());
+    }
+
+    /// Wraps the first `line_end` source lines at `width`.
+    fn wrap_lines_through(&mut self, width: u16, line_end: usize) {
+        self.set_width(width);
+        self.style_lines_through(line_end);
+        while self.wrapped_lines() < line_end.min(self.line_count) {
+            self.wrap_next_line();
+        }
+    }
+
+    /// Wraps at `width` until `row_end` rows exist or the document ends.
+    fn wrap_rows_through(&mut self, width: u16, row_end: usize) {
+        self.set_width(width);
+        while self.rows.len() < row_end && !self.is_fully_wrapped() {
+            self.wrap_next_line();
+        }
+    }
+
+    /// Wraps a viewport of `height` rows from `first_row`, plus one more viewport so
+    /// scrolling has room, and returns the scroll limit: exact once the document is
+    /// fully wrapped, otherwise the furthest scroll the wrapped rows fill.
+    fn reveal(&mut self, width: u16, first_row: usize, height: u16) -> ScrollLimit {
+        self.wrap_rows_through(width, first_row + 2 * usize::from(height));
+        ScrollLimit {
+            max_scroll: scroll_max(self.rows.len(), height),
+            exact: self.is_fully_wrapped(),
+        }
+    }
+}
+
+/// The furthest a document can scroll as far as its layout has been wrapped.
+struct ScrollLimit {
+    max_scroll: u16,
+    exact: bool,
 }
 
 /// One wrapped row as `Paragraph` draws it. Graphemes keep the boundaries and
@@ -424,6 +495,62 @@ pub(super) fn render_plain_document(
     );
 }
 
+/// A hook's or plugin's labeled About rows (`summary`) above its file contents, which are never
+/// rendered as Markdown, in the same readable column as instruction previews.
+pub(super) fn render_about_and_contents(
+    frame: &mut Frame<'_>,
+    summary: &str,
+    content: &Arc<str>,
+    document: &mut DocumentState,
+    area: Rect,
+) {
+    let rows = wrap_labeled_text(summary, area.width.saturating_sub(2));
+    let [about_area, _, contents_area] = Layout::vertical([
+        Constraint::Length((rows.len() as u16 + 2).min(area.height / 2)),
+        Constraint::Length(1),
+        Constraint::Min(3),
+    ])
+    .areas(area);
+    render_about_box(frame, &rows, about_area, "enter");
+    render_raw_document(frame, document, contents_area, " Contents ", content, true);
+}
+
+/// Draws pre-wrapped About rows in their bordered box. When they overflow it, the last
+/// row says how many are hidden and which key (`show_all_key`) shows every field.
+pub(super) fn render_about_box(
+    frame: &mut Frame<'_>,
+    rows: &[Row],
+    area: Rect,
+    show_all_key: &str,
+) {
+    let block = Block::default()
+        .title(" About ")
+        .title_style(Style::new().fg(active_theme().secondary))
+        .border_style(Style::new().fg(active_theme().dim))
+        .borders(Borders::ALL);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let height = usize::from(inner.height);
+    let shown = if rows.len() > height {
+        height.saturating_sub(1)
+    } else {
+        rows.len()
+    };
+    for (row, y) in rows[..shown].iter().zip(inner.top()..) {
+        row.render(inner, y, None, frame.buffer_mut());
+    }
+    if shown < rows.len() && height > 0 {
+        frame.render_widget(
+            Paragraph::new(format!(
+                "+{} more rows · {show_all_key} shows every field",
+                rows.len() - shown
+            ))
+            .style(Style::new().fg(active_theme().muted)),
+            Rect::new(inner.x, inner.y + shown as u16, inner.width, 1),
+        );
+    }
+}
+
 /// Renders text verbatim whatever the document's render mode, such as JSON or a diff.
 /// `readable` gives it the centered readable column that instruction previews use.
 pub(super) fn render_raw_document(
@@ -476,7 +603,7 @@ fn render_lines(
     let readable_area = Rect::new(x, inner.y, width, inner.height);
     let highlighted = document.highlighted_line();
     let layout = DocumentLayout::cached(&mut document.layout, content, mode);
-    let number_width = layout.lines.len().max(1).to_string().len().max(3);
+    let number_width = layout.line_count.max(1).to_string().len().max(3);
     let gutter_width = if numbered {
         u16::try_from(number_width)
             .unwrap_or(u16::MAX)
@@ -488,10 +615,16 @@ fn render_lines(
     let [gutter_area, content_area] =
         Layout::horizontal([Constraint::Length(gutter_width), Constraint::Min(1)])
             .areas(readable_area);
-    layout.wrap(content_area.width.max(1));
+    let limit = layout.reveal(
+        content_area.width.max(1),
+        usize::from(document.scroll),
+        content_area.height,
+    );
     document.document_width = content_area.width.max(1);
     document.document_height = content_area.height;
-    document.max_scroll = scroll_max(layout.rows.len(), content_area.height);
+    // Field by field: `layout` still borrows `document.layout` for the rows below.
+    document.max_scroll = limit.max_scroll;
+    document.max_scroll_is_partial = !limit.exact;
     document.scroll = document.scroll.min(document.max_scroll);
     let first_row = usize::from(document.scroll);
     let end_row = (first_row + usize::from(content_area.height)).min(layout.rows.len());
@@ -744,9 +877,33 @@ impl DocumentState {
         self.highlight_drawn = false;
     }
 
+    fn set_scroll_limit(&mut self, limit: &ScrollLimit) {
+        self.max_scroll = limit.max_scroll;
+        self.max_scroll_is_partial = !limit.exact;
+    }
+
+    /// Forgets the last frame's partial scroll limit. Each frame starts here, and a
+    /// document render that wraps only part of its document sets it again.
+    pub(super) fn reset_partial_scroll_limit(&mut self) {
+        self.max_scroll_is_partial = false;
+    }
+
+    /// Scrolls down by `rows` within the last layout's limit, and reports whether
+    /// the next key needs a new layout first: past a limit that covers only the rows
+    /// wrapped so far, the scroll moves on and that layout wraps further and clamps.
+    pub(super) fn scroll_down(&mut self, rows: u16) -> bool {
+        let scroll = self.scroll.saturating_add(rows);
+        if self.max_scroll_is_partial && scroll >= self.max_scroll {
+            self.scroll = scroll;
+            return true;
+        }
+        self.scroll = scroll.min(self.max_scroll);
+        false
+    }
+
     pub(super) fn go_to_line(&mut self, text: &Arc<str>, input: String) -> (bool, String) {
         let layout = DocumentLayout::cached(&mut self.layout, text, self.render_mode);
-        let count = layout.lines.len();
+        let count = layout.line_count;
         if count == 0 {
             return (false, "Document has no lines".into());
         }
@@ -756,12 +913,14 @@ impl DocumentState {
         if line == 0 || line > count {
             return (false, format!("Line must be between 1 and {count}"));
         }
-        layout.wrap(self.document_width.max(1));
-        let offset = layout.row_starts[line - 1];
-        self.scroll = u16::try_from(offset)
+        let width = self.document_width.max(1);
+        layout.wrap_lines_through(width, line);
+        let scroll = u16::try_from(layout.row_starts[line - 1])
             .unwrap_or(u16::MAX)
-            .saturating_sub(self.document_height / 2)
-            .min(self.max_scroll);
+            .saturating_sub(self.document_height / 2);
+        let limit = layout.reveal(width, usize::from(scroll), self.document_height);
+        self.set_scroll_limit(&limit);
+        self.scroll = scroll.min(self.max_scroll);
         self.highlighted_line = Some((line, Instant::now()));
         (true, format!("Line {line}"))
     }
@@ -787,7 +946,9 @@ impl DocumentState {
             self.render_mode
         };
         let layout = DocumentLayout::cached(&mut self.layout, text, mode);
-        layout.wrap(width);
+        // Matches can sit anywhere, so search lays out the whole document.
+        layout.wrap_lines_through(width, layout.line_count);
+        let limit = layout.reveal(width, 0, self.document_height);
         let displayed = &layout.lines;
         let matches = lines
             .iter()
@@ -811,6 +972,7 @@ impl DocumentState {
                 Some(layout.row_starts[index] + within_line)
             })
             .collect::<Vec<_>>();
+        self.set_scroll_limit(&limit);
         // The last match can lie below the maximum viewport origin. Retain its
         // identity so repeating search advances even when scrolling was clamped.
         let after = self
@@ -965,9 +1127,33 @@ mod tests {
             path: repository.path().join("AGENTS.md"),
             about: "Project file".into(),
         });
+        let page_down = KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT);
         for mode in [RenderMode::Markdown, RenderMode::Raw] {
             app.document.render_mode = mode;
             app.document.scroll = 0;
+            assert!(draw_at(&mut app, 80, 20).contains("FIRST-BOUNDARY"));
+            // Held keys share one layout until a key passes the rows wrapped so far;
+            // the session then lays out again, as here, before the next key. Every
+            // page moves a full page until the document's end.
+            for pages in 1..=100 {
+                if handle_key(&mut app, page_down) == SessionAction::Continue {
+                    draw_at(&mut app, 80, 20);
+                }
+                let at_end = !app.document.max_scroll_is_partial
+                    && app.document.scroll == app.document.max_scroll;
+                assert!(
+                    at_end || app.document.scroll == pages * PAGE_LINES,
+                    "page {pages}"
+                );
+            }
+            assert!(draw_at(&mut app, 80, 20).contains("LAST-BOUNDARY"));
+            handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+            assert!(draw_at(&mut app, 80, 20).contains("LAST-BOUNDARY"));
+            for _ in 0..100 {
+                handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+            }
+            assert!(draw_at(&mut app, 80, 20).contains("FIRST-BOUNDARY"));
+            handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
             assert!(draw_at(&mut app, 80, 20).contains("FIRST-BOUNDARY"));
             for expected in [
                 "needle-alpha",
@@ -979,18 +1165,6 @@ mod tests {
                 let screen = draw_at(&mut app, 80, 20);
                 assert!(screen.contains(expected), "{expected} missing: {screen}");
             }
-            for _ in 0..100 {
-                handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
-            }
-            assert!(draw_at(&mut app, 80, 20).contains("LAST-BOUNDARY"));
-            handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
-            assert!(draw_at(&mut app, 80, 20).contains("LAST-BOUNDARY"));
-            for _ in 0..100 {
-                handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
-            }
-            assert!(draw_at(&mut app, 80, 20).contains("FIRST-BOUNDARY"));
-            handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
-            assert!(draw_at(&mut app, 80, 20).contains("FIRST-BOUNDARY"));
         }
     }
 
@@ -1138,7 +1312,7 @@ mod tests {
     #[test]
     fn markdown_styles_preserve_source_rows_and_code_bytes() {
         let source = "# Heading\n## Heading\n### Heading\n\n- **bold** and *italic* with `code`\n  - nested\n\n7. ordered\n3. retained\n\n[link](https://example.com)\n```rust\n# **verbatim**\n\n  indented\n```\nlast\n`multi\nline`";
-        let lines = RenderMode::Markdown.lines(source);
+        let lines = RenderMode::Markdown.first_lines(source, usize::MAX);
         assert_eq!(lines.len(), source.lines().count());
         for (row, bold) in [(0, true), (1, true), (2, false)] {
             assert_eq!(lines[row].spans.len(), 1);
@@ -1207,7 +1381,7 @@ mod tests {
         }
         assert_eq!(
             RenderMode::Raw
-                .lines(source)
+                .first_lines(source, usize::MAX)
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),
@@ -1266,12 +1440,10 @@ mod tests {
         ] {
             app.document.render_mode = mode;
             app.document.scroll = 0;
-            draw_at(&mut app, width, 24);
-            let max_scroll = app.document.max_scroll;
-            assert!(max_scroll > 0);
             let mut previous_rows = Vec::new();
-            for scroll in 0..=max_scroll + 1 {
-                app.document.scroll = scroll;
+            // Down moves one row per draw until the end, growing the wrapped rows
+            // as the viewport nears their end.
+            loop {
                 let screen = draw_at(&mut app, width, 24);
                 let rows = screen
                     .lines()
@@ -1281,7 +1453,7 @@ mod tests {
                     .map(str::to_owned)
                     .collect::<Vec<_>>();
                 // One scroll step moves the viewport by exactly one wrapped row.
-                if (1..=max_scroll).contains(&scroll) {
+                if app.document.scroll > 0 {
                     assert_eq!(rows[..rows.len() - 1], previous_rows[1..], "{screen}");
                 }
                 let mut current = None;
@@ -1306,9 +1478,13 @@ mod tests {
                         last = Some(line);
                     }
                 }
-                if scroll >= max_scroll {
-                    assert_eq!(app.document.scroll, max_scroll);
+                let scroll = app.document.scroll;
+                handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+                if app.document.scroll == scroll {
+                    assert!(scroll > 0);
+                    assert!(!app.document.max_scroll_is_partial);
                     assert_eq!(last, Some(60), "{screen}");
+                    break;
                 }
                 previous_rows = rows;
             }

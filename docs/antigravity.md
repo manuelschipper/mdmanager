@@ -214,51 +214,56 @@ sources as loading.
 
 ## Hooks
 
-Context lists every hook file Antigravity reads for the launch directory under **HOOKS**, after the
-instructions, and the order it runs them in under **HOOK RUN ORDER**. JSON output carries them in
-`hooks` and `hook_run_order`. Each hook shows its name, `enabled`, event, matcher, command, source
-file and the folder it runs in, which is the folder holding its `hooks.json`. mdmanager never edits,
-deploys or turns off hooks.
+`mdmanager hooks` and Context report Antigravity's hooks by hook name, with the statuses and
+problem sentences [Hooks](hooks.md) describes. This section gives Antigravity's rules behind them.
+Each copy's note gives its place in the run order and the folder it runs in, which is the folder
+holding its `hooks.json`. mdmanager never edits, deploys or turns off hooks.
 
 Antigravity runs hooks from:
 
 1. `~/.gemini/config/hooks.json`.
 2. `hooks.json` in each of `.agent`, `.agents`, `_agent` and `_agents` on the walk, from the Git
    root down to the launch directory, and in the `personal_customization_dir`. These are
-   workspace hooks: held back like other workspace sources (see Folder trust).
-3. The root `hooks.json` of each enabled plugin that no same-named plugin shadows.
+   workspace hooks: an interactive session holds them back like other workspace sources (see
+   Folder trust), so they are `held back` and their problem sentence says "interactive
+   Antigravity"; `agy -p` runs them.
+3. The root `hooks.json` of each enabled plugin that no same-named plugin shadows. Hooks of plugins
+   that are off or shadowed are `off`.
 
 It merges every named hook from every file and runs each event's hooks sorted by hook name; copies
 of one name ran workspace, then user, then plugin. It never merges copies: a command listed twice,
-or in several files, runs once per copy, and a hook name used in several files runs every copy.
-JSON keys match ignoring case.
+or in several files, runs once per copy, so its hooks are `runs N×`. JSON keys match ignoring case.
 
-Context lists these as not run, with the reason: `~/.gemini/hooks.json` and the legacy
-`~/.gemini/antigravity-cli/hooks.json`, which `agy`'s `/hooks` lists but `agy` never runs (whether
-the IDE or App runs `~/.gemini/hooks.json` is undocumented); a plugin's `hooks/hooks.json`; hooks of
-plugins that are off or shadowed; and hooks with `"enabled": false`.
+`~/.gemini/hooks.json` and the legacy `~/.gemini/antigravity-cli/hooks.json`, which `agy`'s
+`/hooks` lists but `agy` never runs (whether the IDE or App runs `~/.gemini/hooks.json` is
+undocumented), and a plugin's `hooks/hooks.json` `never fire`. They count toward a hook's status
+only when it has no other copy. A hook with `"enabled": false` is `off`.
 
-Context warns when:
+What else keeps a hook from running:
 
-- **A command runs more than once** on one event, with the count and the files.
-- **A file is dropped.** Antigravity silently drops every hook in a file it cannot parse: invalid
-  JSON, a field of the wrong type, a hook `type` other than `command`, a handler without a
+- **A dropped file: `dropped`.** Antigravity silently drops every hook in a file it cannot parse:
+  invalid JSON, a field of the wrong type, a hook `type` other than `command`, a handler without a
   `command`, or a matcher group under a flat event (`SessionStart`, `PreInvocation`,
-  `PostInvocation`, `Stop`).
-- **A list has the wrong shape.** A flat entry under `PreToolUse` or `PostToolUse` parses but never
-  runs: tool events take `{"matcher": ..., "hooks": [...]}` groups.
-- **A matcher never matches.** A matcher is a whole-name, case-sensitive regular expression over
-  `agy`'s tool names (`read_file`, `edit_file`, `write_file`, `run_command`, …), and `""` or `*`
-  match every tool. Claude's `Read` or `Bash`, legacy names such as `view_file` and
-  `replace_file_content` (which `agy plugin import claude` still writes), and partial names never
-  match, unless they name an MCP tool. An invalid regular expression never matches.
-- **Gemini CLI hooks were imported.** `agy plugin import gemini` copies Gemini CLI's hooks file
-  unchanged, so it registers one hook named `hooks` with events such as `BeforeTool`, which
+  `PostInvocation`, `Stop`). The hooks keep their names when the file is still JSON; otherwise the
+  row is named after the file.
+- **A list of the wrong shape: `never fires`.** A flat entry under `PreToolUse` or `PostToolUse`
+  parses but never runs: tool events take `{"matcher": ..., "hooks": [...]}` groups.
+- **A matcher that misses tools: `never fires` or `partly`.** A matcher is a whole-name,
+  case-sensitive regular expression over `agy`'s tool names (`read_file`, `edit_file`,
+  `write_file`, `run_command`, …), and `""` or `*` match every tool. Claude's `Read` or `Bash`,
+  legacy names such as `view_file` and `replace_file_content` (which `agy plugin import claude`
+  still writes), and partial names never match, unless they name an MCP tool. A matcher that
+  names only such tools, or an invalid regular expression, never fires. Beside real tools they
+  follow the [dead-name rule](hooks.md#dead-matcher-names): the copy is `partly` only when an old
+  name's `agy` tool is not listed, and the fix maps it, such as `view_file → read_file`; names
+  `agy` has no tool for, such as `list_dir` or `grep_search`, cost nothing.
+- **Imported Gemini CLI hooks: `never fires`.** `agy plugin import gemini` copies Gemini CLI's hooks
+  file unchanged, so it registers one hook named `hooks` with events such as `BeforeTool`, which
   Antigravity does not have.
-- **A legacy file is about to move.** Without `~/.gemini/config/.migrated`, `agy`'s next start moves
-  `~/.gemini/antigravity-cli/hooks.json` over `~/.gemini/config/hooks.json`, losing the hooks there.
-  Context then lists the legacy file as running, in `~/.gemini/config` where it will run, and the
-  shared file as replaced.
+- **A legacy file about to move: `dropped`.** Without `~/.gemini/config/.migrated`, `agy`'s next
+  start moves `~/.gemini/antigravity-cli/hooks.json` over `~/.gemini/config/hooks.json`, losing
+  the hooks there. The legacy file's hooks then run, in `~/.gemini/config` where they will run, and
+  the shared file's are `dropped`.
 
 Antigravity does not run Claude Code, Cursor or Gemini CLI hook settings itself; they reach it only
 through `agy plugin import`.
@@ -269,8 +274,9 @@ Context lists each plugin folder under **PLUGINS** (`plugins` in JSON) with how 
 it (a plugins folder, or a `plugins.json` entry or inherit), whether it is on and why (by default,
 `config.json`, `"disabled": true`, folder trust, shadowing, or leaving the Git root), the
 `import_manifest.json` source for a plugin `agy plugin import` created, its rules with their
-trigger and whether they are startup text, its skills, and its hook names. mdmanager never enables,
-disables, imports or edits plugins. `agy plugin list` sees only `~/.gemini/config/plugins`.
+trigger and whether they are startup text, its skills, and the hooks its `hooks.json` declares,
+each named by its `mdmanager hooks` row with the declared name added where it differs (JSON
+`label` and `name`). mdmanager never enables, disables, imports or edits plugins. `agy plugin list` sees only `~/.gemini/config/plugins`.
 
 ## Limits and warnings
 

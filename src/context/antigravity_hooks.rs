@@ -1,7 +1,7 @@
 //! Antigravity's hook sources, modeled on agy 1.5.25 in offline fixture runs (research task
-//! mdmanager-222 §1) and its `/hooks` listing. Context reports which hooks a session runs, in
-//! which order, and where a hook silently never runs; mdmanager never edits, deploys or turns off
-//! hooks. The Antigravity IDE and 2.0 App are documented, not observed, to share these files.
+//! mdmanager-222 §1) and its `/hooks` listing. They feed Antigravity's column of the hook report
+//! (`hook_report.rs`): which hooks a session runs, in which order, and where a hook silently never
+//! runs; mdmanager never edits, deploys or turns off hooks. The Antigravity IDE and 2.0 App are documented, not observed, to share these files.
 //!
 //! agy reads `~/.gemini/config/hooks.json`, a `hooks.json` in each dot directory along its walk,
 //! and the root `hooks.json` of each enabled plugin. It merges every named hook from every file,
@@ -12,7 +12,6 @@
 //! tool names in matchers, and the order between copies of one hook name beyond workspace, then
 //! user, then plugin (one observation).
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,7 +22,11 @@ use super::antigravity::{
     ANTIGRAVITY_DOT_DIRECTORIES, AntigravityPluginScan, antigravity_held_back_reason,
     antigravity_home, antigravity_path_bytes,
 };
-use super::display_path;
+use super::hook_report::{
+    DeadMatcherName, DeadMatcherVerdict, HookCopy, HookFile, HookGate, HookStatus, RuntimeHooks,
+    add_hook_gate, join_names, judge_dead_matcher_names,
+};
+use super::{ContextRuntime, display_path};
 use crate::config::Paths;
 
 /// The hook file Antigravity reads in `~/.gemini/config`, in each dot directory of its walk and
@@ -33,9 +36,6 @@ pub(crate) const ANTIGRAVITY_HOOK_FILE: &str = "hooks.json";
 /// Events whose list holds handlers directly, in the order a session fires them.
 const ANTIGRAVITY_FLAT_HOOK_EVENTS: [&str; 4] =
     ["SessionStart", "PreInvocation", "PostInvocation", "Stop"];
-
-/// Events whose list holds `{matcher, hooks}` groups, matched against the tool name.
-const ANTIGRAVITY_TOOL_HOOK_EVENTS: [&str; 2] = ["PreToolUse", "PostToolUse"];
 
 /// The order a session fires events: `PreInvocation` and `PostInvocation` once per model call.
 const ANTIGRAVITY_HOOK_EVENT_ORDER: [&str; 6] = [
@@ -66,6 +66,27 @@ pub(crate) const ANTIGRAVITY_TOOL_NAMES: [&str; 15] = [
     "ask_question",
 ];
 
+/// Claude Code's tool names and Antigravity's legacy ones (which `agy plugin import claude`
+/// still writes), with the agy 1.5.25 tool that does the same job.
+const ANTIGRAVITY_TOOL_RENAMES: [(&str, &str); 10] = [
+    ("view_file", "read_file"),
+    ("write_to_file", "write_file"),
+    ("replace_file_content", "edit_file"),
+    ("multi_replace_file_content", "edit_file"),
+    ("Read", "read_file"),
+    ("Write", "write_file"),
+    ("Edit", "edit_file"),
+    ("MultiEdit", "edit_file"),
+    ("Bash", "run_command"),
+    ("WebSearch", "search_web"),
+];
+
+const ANTIGRAVITY_MATCHER_FIX: &str =
+    "Use agy's tool names in the matcher, such as read_file, edit_file, write_file or run_command";
+
+const ANTIGRAVITY_TOOL_GROUP_FIX: &str =
+    "Wrap it in a matcher group: {\"matcher\": ..., \"hooks\": [...]}";
+
 /// Gemini CLI's hook events, which `agy plugin import gemini` copies unchanged and Antigravity
 /// ignores.
 const GEMINI_CLI_HOOK_EVENTS: [&str; 10] = [
@@ -83,7 +104,7 @@ const GEMINI_CLI_HOOK_EVENTS: [&str; 10] = [
 
 /// Where a hook file comes from, which also orders copies of one hook name.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub(crate) enum AntigravityHookOrigin {
+enum AntigravityHookOrigin {
     Workspace,
     User,
     Plugin(String),
@@ -93,76 +114,79 @@ pub(crate) enum AntigravityHookOrigin {
 }
 
 impl AntigravityHookOrigin {
-    pub(crate) fn label(&self) -> String {
+    fn label(&self) -> String {
         match self {
             Self::Workspace => "workspace".into(),
             Self::User => "user".into(),
             Self::Plugin(name) => format!("plugin {name}"),
-            Self::Listed => "inactive".into(),
+            Self::Listed => "listed only".into(),
         }
     }
 }
 
 /// One `hooks.json` Antigravity reads, lists or ignores, with the handlers it registers.
-#[derive(Clone, Debug)]
-pub(crate) struct AntigravityHookSource {
-    pub(crate) path: PathBuf,
-    pub(crate) display: String,
-    pub(crate) origin: AntigravityHookOrigin,
+struct AntigravityHookSource {
+    path: PathBuf,
+    display: String,
+    origin: AntigravityHookOrigin,
     /// Why agy runs nothing from this file: folder trust, a plugin that is off, a file agy
     /// does not run, or a file it cannot parse.
-    pub(crate) inactive: Option<String>,
-    pub(crate) handlers: Vec<AntigravityHookHandler>,
-    pub(crate) content: Arc<str>,
-    /// The folder its hooks run in; see `cwd`.
+    inactive: Option<HookGate>,
+    handlers: Vec<AntigravityHookHandler>,
+    content: Arc<str>,
+    /// The folder its hooks run in: the one holding its `hooks.json`. For a legacy
+    /// `~/.gemini/antigravity-cli/hooks.json` that agy's next start moves, `~/.gemini/config`,
+    /// where it will run from.
     run_folder: PathBuf,
 }
 
 /// One command a named hook registers for one event.
-#[derive(Clone, Debug)]
-pub(crate) struct AntigravityHookHandler {
+struct AntigravityHookHandler {
     /// The hook's name, the top-level key that orders it.
-    pub(crate) name: String,
-    pub(crate) enabled: bool,
+    name: String,
     /// Antigravity's event name, or the file's own key for an event Antigravity does not have.
-    pub(crate) event: String,
+    event: String,
     /// A tool event's matcher as written; `None` for flat events and groups without one.
-    pub(crate) matcher: Option<String>,
-    pub(crate) command: String,
-    /// Why agy never runs this handler although its file loads.
-    pub(crate) skipped: Option<String>,
+    matcher: Option<String>,
+    command: String,
+    /// Why agy never runs this handler although its file loads, or how it runs.
+    skipped: Option<HookGate>,
+    /// The repeat on a handler whose `skipped` already says it runs partly: agy runs it more
+    /// than once on the calls it does match.
+    repeat: Option<HookGate>,
+    /// Matcher names agy does not have that cost no call, for the copy's note.
+    matcher_note: Option<String>,
 }
 
 impl AntigravityHookSource {
-    /// The folder a hook runs in: the one holding its `hooks.json`. For a legacy
-    /// `~/.gemini/antigravity-cli/hooks.json` that agy's next start moves, `~/.gemini/config`,
-    /// where it will run from.
-    pub(crate) fn cwd(&self) -> &Path {
-        &self.run_folder
+    /// Why `handler` does not plainly run: the file's gate first, then its own.
+    fn handler_gate<'a>(&'a self, handler: &'a AntigravityHookHandler) -> Option<&'a HookGate> {
+        self.inactive.as_ref().or(handler.skipped.as_ref())
     }
 
-    /// Why `handler` never runs, if it does not: the file's reason first, then its own.
-    pub(crate) fn handler_reason<'a>(
-        &'a self,
-        handler: &'a AntigravityHookHandler,
-    ) -> Option<&'a str> {
-        self.inactive.as_deref().or(handler.skipped.as_deref())
+    fn runs(&self, handler: &AntigravityHookHandler) -> bool {
+        self.handler_gate(handler)
+            .is_none_or(|gate| gate.status.runs())
     }
 
-    pub(crate) fn running_handlers(&self) -> usize {
-        self.handlers
-            .iter()
-            .filter(|handler| self.handler_reason(handler).is_none())
-            .count()
+    /// Whether agy would run `handler` once the folder is trusted: it runs now, or folder trust
+    /// is all that holds its file back.
+    fn runs_once_trusted(&self, handler: &AntigravityHookHandler) -> bool {
+        self.runs(handler)
+            || self
+                .inactive
+                .as_ref()
+                .is_some_and(|gate| gate.status == HookStatus::HeldBack)
+                && handler
+                    .skipped
+                    .as_ref()
+                    .is_none_or(|gate| gate.status.runs())
     }
 
-    /// `runs` when at least one handler can run, otherwise `not run`.
-    pub(crate) fn status(&self) -> &'static str {
-        if self.running_handlers() > 0 {
-            "runs"
-        } else {
-            "not run"
-        }
+    fn held_back(&self) -> bool {
+        self.inactive
+            .as_ref()
+            .is_some_and(|gate| gate.status == HookStatus::HeldBack)
     }
 }
 
@@ -260,12 +284,20 @@ fn antigravity_hook_handlers(content: &str) -> Result<Vec<AntigravityHookHandler
         let handler = |event: &str, matcher: Option<String>, command: String, skipped| {
             AntigravityHookHandler {
                 name: name.clone(),
-                enabled,
                 event: event.to_owned(),
                 matcher,
                 command,
                 skipped,
+                repeat: None,
+                matcher_note: None,
             }
+        };
+        let turned_off = || {
+            HookGate::new(
+                HookStatus::Off,
+                format!("hook {name} is turned off by \"enabled\": false"),
+                format!("Set \"enabled\": true on hook {name}"),
+            )
         };
         for (key, items) in spec {
             if key.eq_ignore_ascii_case("enabled") {
@@ -273,12 +305,20 @@ fn antigravity_hook_handlers(content: &str) -> Result<Vec<AntigravityHookHandler
             }
             let Some(event) = antigravity_hook_event(key) else {
                 // Go's decoder ignores keys that are not events; report the commands they hold.
-                let reason = if GEMINI_CLI_HOOK_EVENTS.contains(&key.as_str()) {
-                    format!(
-                        "Antigravity has no {key} event: this is Gemini CLI's hook format, which agy plugin import gemini copies unchanged"
+                let gate = if GEMINI_CLI_HOOK_EVENTS.contains(&key.as_str()) {
+                    HookGate::new(
+                        HookStatus::NeverFires,
+                        format!(
+                            "Antigravity has no {key} event: this is Gemini CLI's hook format, which agy plugin import gemini copies unchanged"
+                        ),
+                        "Rewrite the hook for Antigravity's events: SessionStart, PreInvocation, PreToolUse, PostToolUse, PostInvocation or Stop",
                     )
                 } else {
-                    format!("Antigravity has no {key} event and ignores it")
+                    HookGate::new(
+                        HookStatus::NeverFires,
+                        format!("Antigravity has no {key} event and ignores it"),
+                        "Register it on SessionStart, PreInvocation, PreToolUse, PostToolUse, PostInvocation or Stop",
+                    )
                 };
                 for item in items.as_array().into_iter().flatten() {
                     let nested = item.get("hooks").and_then(Value::as_array);
@@ -291,7 +331,7 @@ fn antigravity_hook_handlers(content: &str) -> Result<Vec<AntigravityHookHandler
                                     .and_then(Value::as_str)
                                     .map(str::to_owned),
                                 command.to_owned(),
-                                Some(reason.clone()),
+                                Some(gate.clone()),
                             ));
                         }
                     }
@@ -315,8 +355,7 @@ fn antigravity_hook_handlers(content: &str) -> Result<Vec<AntigravityHookHandler
                             format!("{at}: command hook must specify 'command'")
                         });
                     }
-                    let skipped = (!enabled)
-                        .then(|| format!("hook {name} is turned off by \"enabled\": false"));
+                    let skipped = (!enabled).then(turned_off);
                     handlers.push(handler(event, None, command, skipped));
                     continue;
                 }
@@ -326,8 +365,12 @@ fn antigravity_hook_handlers(content: &str) -> Result<Vec<AntigravityHookHandler
                             event,
                             None,
                             command,
-                            Some(format!(
-                                "a flat entry under {event} never runs: tool events need {{\"matcher\": ..., \"hooks\": [...]}} groups"
+                            Some(HookGate::new(
+                                HookStatus::NeverFires,
+                                format!(
+                                    "a flat entry under {event} never runs: tool events need {{\"matcher\": ..., \"hooks\": [...]}} groups"
+                                ),
+                                ANTIGRAVITY_TOOL_GROUP_FIX,
                             )),
                         ));
                     }
@@ -343,17 +386,19 @@ fn antigravity_hook_handlers(content: &str) -> Result<Vec<AntigravityHookHandler
                     if command.is_empty() {
                         return Err(format!("{at}: command hook must specify 'command'"));
                     }
-                    let skipped = if !enabled {
-                        Some(format!("hook {name} is turned off by \"enabled\": false"))
-                    } else if antigravity_matcher_selects(matcher.as_deref(), "").is_none() {
-                        Some(
-                            "its matcher is not a valid regular expression, so it never matches"
-                                .into(),
-                        )
+                    let verdict = matcher
+                        .as_deref()
+                        .map(antigravity_matcher_verdict)
+                        .unwrap_or_default();
+                    let skipped = if enabled {
+                        verdict.gate
                     } else {
-                        None
+                        Some(turned_off())
                     };
-                    handlers.push(handler(event, matcher.clone(), command, skipped));
+                    handlers.push(AntigravityHookHandler {
+                        matcher_note: verdict.note,
+                        ..handler(event, matcher.clone(), command, skipped)
+                    });
                 }
             }
         }
@@ -361,72 +406,212 @@ fn antigravity_hook_handlers(content: &str) -> Result<Vec<AntigravityHookHandler
     Ok(handlers)
 }
 
+/// What a tool-event matcher does with agy's tools, when it is not "selects every tool it
+/// names": an invalid regular expression or a pattern that selects no agy tool never fires, and
+/// names agy does not have are judged by the shared dead-name rule
+/// (`judge_dead_matcher_names`): `partly` only when an old name's agy tool is not selected.
+fn antigravity_matcher_verdict(matcher: &str) -> DeadMatcherVerdict {
+    let never = |reason: String, fix: &str| DeadMatcherVerdict {
+        gate: Some(HookGate::new(HookStatus::NeverFires, reason, fix)),
+        note: None,
+    };
+    // `""` and `*` select every tool.
+    if matches!(matcher, "" | "*") {
+        return DeadMatcherVerdict::default();
+    }
+    if antigravity_matcher_selects(Some(matcher), "").is_none() {
+        return never(
+            format!(
+                "its matcher `{matcher}` is not a valid regular expression, so it never matches"
+            ),
+            "Fix the matcher's regular expression",
+        );
+    }
+    let names_only = matcher
+        .chars()
+        .all(|character| character.is_alphanumeric() || "_|".contains(character));
+    if !names_only {
+        let selects_none = ANTIGRAVITY_TOOL_NAMES
+            .iter()
+            .all(|tool| antigravity_matcher_selects(Some(matcher), tool) == Some(false));
+        if selects_none {
+            return never(
+                format!(
+                    "its matcher `{matcher}` selects no agy tool: matchers must match the whole, case-sensitive tool name, unless they name an MCP tool"
+                ),
+                ANTIGRAVITY_MATCHER_FIX,
+            );
+        }
+        return DeadMatcherVerdict::default();
+    }
+    let names = matcher.split('|').collect::<Vec<_>>();
+    let dead = names
+        .iter()
+        .filter(|name| !ANTIGRAVITY_TOOL_NAMES.contains(name))
+        .map(|name| DeadMatcherName {
+            name: (*name).to_owned(),
+            meant: ANTIGRAVITY_TOOL_RENAMES
+                .iter()
+                .find(|(old, _)| old == name)
+                .map(|(_, new)| (*new).to_owned()),
+        })
+        .collect::<Vec<_>>();
+    judge_dead_matcher_names(
+        "Antigravity tool",
+        &dead,
+        dead.len() < names.len(),
+        |tool| names.contains(&tool),
+        antigravity_dead_name_words,
+    )
+}
+
+/// The reason and fix for matcher names agy does not have: the fix maps each old name to agy's
+/// tool, such as `view_file → read_file`, and says which names have no agy tool at all.
+fn antigravity_dead_name_words(dead: &[&DeadMatcherName], _: HookStatus) -> (String, String) {
+    let names = dead
+        .iter()
+        .map(|name| name.name.as_str())
+        .collect::<Vec<_>>();
+    let reason = format!(
+        "its matcher names {}, which agy doesn't have; a matcher must match the whole, case-sensitive name of an agy or MCP tool",
+        join_names(&names)
+    );
+    let renames = dead
+        .iter()
+        .filter_map(|name| Some(format!("{} → {}", name.name, name.meant.as_deref()?)))
+        .collect::<Vec<_>>();
+    let unmapped = dead
+        .iter()
+        .filter(|name| name.meant.is_none())
+        .map(|name| name.name.as_str())
+        .collect::<Vec<_>>();
+    let fix = if renames.is_empty() {
+        ANTIGRAVITY_MATCHER_FIX.to_owned()
+    } else {
+        let mut fix = format!(
+            "Rename them in the matcher to agy's tools: {}",
+            renames.join(", ")
+        );
+        if !unmapped.is_empty() {
+            fix.push_str(&format!(
+                "; agy has no tool for {}",
+                join_names(&unmapped).replace(" and ", " or ")
+            ));
+        }
+        fix
+    };
+    (reason, fix)
+}
+
 /// One `hooks.json` to report, before reading.
-struct HookFile {
+struct AntigravityHookFile {
     path: PathBuf,
     origin: AntigravityHookOrigin,
-    /// A reason decided before reading, such as a plugin that is off.
-    inactive: Option<String>,
+    /// A gate decided before reading, such as a plugin that is off.
+    inactive: Option<HookGate>,
+}
+
+/// The gate folder trust puts on workspace hooks in an interactive session.
+fn antigravity_trust_gate(directory: &Path) -> HookGate {
+    let directory = directory.display();
+    HookGate::new(
+        HookStatus::HeldBack,
+        format!("Antigravity hasn't trusted {directory}: trustedWorkspaces in ~/.gemini/antigravity-cli/settings.json doesn't list it"),
+        format!("Trust the folder when agy asks, or add {directory} to trustedWorkspaces in ~/.gemini/antigravity-cli/settings.json"),
+    )
+    .interactive()
 }
 
 /// Every hook file to report for a launch, in this order: the user file, each walk level's dot
-/// directories from the Git root down, then the personal folder's, each plugin's root `hooks.json`, then the files `/hooks`
-/// lists but agy does not run. Returns them with the legacy-migration warning, if any.
-fn antigravity_hook_files(scan: &AntigravityPluginScan, paths: &Paths) -> (Vec<HookFile>, bool) {
+/// directories from the Git root down, then the personal folder's, each plugin's root
+/// `hooks.json`, then the files `/hooks` lists but agy does not run. Returns them with whether
+/// agy's next start moves the legacy file.
+fn antigravity_hook_files(
+    scan: &AntigravityPluginScan,
+    directory: &Path,
+    paths: &Paths,
+) -> (Vec<AntigravityHookFile>, bool) {
     let home = antigravity_home(paths);
     let config = home.join("config");
     let shared = config.join(ANTIGRAVITY_HOOK_FILE);
     let legacy = home.join("antigravity-cli").join(ANTIGRAVITY_HOOK_FILE);
     // Without the marker, agy's next start moves the legacy file over the shared one.
     let migrates = legacy.is_file() && !config.join(".migrated").exists();
-    let mut files = vec![HookFile {
+    let never = |reason: &str, fix: &str| Some(HookGate::new(HookStatus::NeverFires, reason, fix));
+    let mut files = vec![AntigravityHookFile {
         path: shared,
         origin: AntigravityHookOrigin::User,
-        inactive: (migrates).then(|| {
-            "agy's next start replaces this file with ~/.gemini/antigravity-cli/hooks.json, because ~/.gemini/config/.migrated is missing".into()
+        inactive: migrates.then(|| {
+            HookGate::new(
+                HookStatus::Dropped,
+                "agy's next start replaces ~/.gemini/config/hooks.json with ~/.gemini/antigravity-cli/hooks.json, because ~/.gemini/config/.migrated is missing",
+                "Merge these hooks into ~/.gemini/antigravity-cli/hooks.json, or create ~/.gemini/config/.migrated, before agy starts again",
+            )
         }),
     }];
     for level in scan.levels.iter().chain(&scan.personal) {
         for dot in ANTIGRAVITY_DOT_DIRECTORIES {
-            files.push(HookFile {
+            files.push(AntigravityHookFile {
                 path: level.join(dot).join(ANTIGRAVITY_HOOK_FILE),
                 origin: AntigravityHookOrigin::Workspace,
-                inactive: (!scan.trusted).then(antigravity_held_back_reason),
+                inactive: (!scan.trusted).then(|| antigravity_trust_gate(directory)),
             });
         }
     }
     for (plugin, _) in &scan.plugins {
-        files.push(HookFile {
+        let name = &plugin.name;
+        files.push(AntigravityHookFile {
             path: plugin.directory.join(ANTIGRAVITY_HOOK_FILE),
-            origin: AntigravityHookOrigin::Plugin(plugin.name.clone()),
-            inactive: plugin.excluded.clone(),
+            origin: AntigravityHookOrigin::Plugin(name.clone()),
+            inactive: plugin.excluded.as_ref().map(|reason| {
+                if *reason == antigravity_held_back_reason() {
+                    antigravity_trust_gate(directory)
+                } else {
+                    HookGate::new(
+                        HookStatus::Off,
+                        reason.clone(),
+                        format!("Turn plugin {name} on to run its hooks"),
+                    )
+                }
+            }),
         });
     }
     for (plugin, _) in &scan.plugins {
-        files.push(HookFile {
+        files.push(AntigravityHookFile {
             path: plugin.directory.join("hooks").join(ANTIGRAVITY_HOOK_FILE),
             origin: AntigravityHookOrigin::Listed,
-            inactive: Some(format!(
-                "Antigravity reads plugin {}'s hooks from its root hooks.json, not hooks/hooks.json",
-                plugin.name
-            )),
+            inactive: never(
+                &format!(
+                    "Antigravity reads plugin {}'s hooks from its root hooks.json, not hooks/hooks.json",
+                    plugin.name
+                ),
+                "Move the hooks to the plugin's root hooks.json",
+            ),
         });
     }
-    files.push(HookFile {
+    files.push(AntigravityHookFile {
         path: home.join(ANTIGRAVITY_HOOK_FILE),
         origin: AntigravityHookOrigin::Listed,
-        inactive: Some("agy lists this file in /hooks but never runs it; user hooks belong in ~/.gemini/config/hooks.json (whether the IDE or App runs it is undocumented)".into()),
+        inactive: never(
+            "agy lists ~/.gemini/hooks.json in /hooks but never runs it (whether the IDE or App runs it is undocumented)",
+            "Move its hooks to ~/.gemini/config/hooks.json",
+        ),
     });
-    files.push(HookFile {
+    files.push(AntigravityHookFile {
         path: legacy,
         origin: if migrates {
             AntigravityHookOrigin::User
         } else {
             AntigravityHookOrigin::Listed
         },
-        inactive: (!migrates).then(|| {
-            "agy lists this legacy file in /hooks but no longer runs it; it moved user hooks to ~/.gemini/config/hooks.json".into()
-        }),
+        inactive: if migrates {
+            None
+        } else {
+            never(
+                "agy lists the legacy ~/.gemini/antigravity-cli/hooks.json in /hooks but no longer runs it",
+                "Move its hooks to ~/.gemini/config/hooks.json",
+            )
+        },
     });
     (files, migrates)
 }
@@ -449,9 +634,10 @@ fn antigravity_command_identity(command: &str, cwd: &Path) -> String {
 
 /// `(source, handler)` pairs agy runs, per event in firing order and, within one event, in its
 /// run order: by hook name, then workspace, user and plugin copies, then path, keeping list
-/// order within a file.
-pub(crate) fn antigravity_hook_run_order(
+/// order within a file. With `trust_lifted`, the pairs it would run once the folder is trusted.
+fn antigravity_hook_run_order(
     sources: &[AntigravityHookSource],
+    trust_lifted: bool,
 ) -> Vec<(&'static str, Vec<(usize, usize)>)> {
     ANTIGRAVITY_HOOK_EVENT_ORDER
         .into_iter()
@@ -465,7 +651,12 @@ pub(crate) fn antigravity_hook_run_order(
                         .iter()
                         .enumerate()
                         .filter(move |(_, handler)| {
-                            handler.event == event && source.handler_reason(handler).is_none()
+                            handler.event == event
+                                && if trust_lifted {
+                                    source.runs_once_trusted(handler)
+                                } else {
+                                    source.runs(handler)
+                                }
                         })
                         .map(move |(handler_index, _)| (source_index, handler_index))
                 })
@@ -482,23 +673,69 @@ pub(crate) fn antigravity_hook_run_order(
         .collect()
 }
 
-fn antigravity_join_names(names: &[String]) -> String {
-    match names.split_last() {
-        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
-        _ => names.concat(),
+/// Marks each command agy runs more than once on one event with the count, and returns each
+/// running copy's run-order note. A copy folder trust holds back carries the count it would run
+/// with once the folder is trusted, so trusting it reveals no new problem.
+fn mark_antigravity_repeats(
+    sources: &mut [AntigravityHookSource],
+) -> std::collections::HashMap<(usize, usize), String> {
+    let order = antigravity_hook_run_order(sources, false);
+    let mut notes = std::collections::HashMap::new();
+    for (event, running) in &order {
+        if running.len() > 1 {
+            for (position, copy) in running.iter().enumerate() {
+                notes.insert(
+                    *copy,
+                    format!(
+                        "runs {} of {} on {event}, in hook-name order",
+                        position + 1,
+                        running.len()
+                    ),
+                );
+            }
+        }
     }
+    let running_repeats = antigravity_repeat_gates(sources, &order);
+    let trusted_repeats =
+        antigravity_repeat_gates(sources, &antigravity_hook_run_order(sources, true));
+    let held_back = |&(source, _): &(usize, usize)| sources[source].held_back();
+    let trusted_repeats = trusted_repeats
+        .into_iter()
+        .map(|(found, gate)| {
+            (
+                found.into_iter().filter(held_back).collect::<Vec<_>>(),
+                gate,
+            )
+        })
+        .collect::<Vec<_>>();
+    for (found, gate) in running_repeats.into_iter().chain(trusted_repeats) {
+        for (source, handler) in found {
+            let handler = &mut sources[source].handlers[handler];
+            // A copy whose matcher misses tools keeps that status and carries the repeat too.
+            if handler.skipped.is_none() {
+                handler.skipped = Some(gate.clone());
+            } else {
+                handler.repeat = Some(gate.clone());
+            }
+        }
+    }
+    notes
 }
 
-/// One warning per command agy runs more than once on one event, with the count. Copies under
+/// Each command `order` runs more than once on one event, with its `runs N×` gate. Copies under
 /// different tool matchers count for the built-in tool most of them select.
-fn antigravity_duplicate_hook_warnings(sources: &[AntigravityHookSource]) -> Vec<String> {
-    let mut warnings = Vec::new();
-    for (event, running) in antigravity_hook_run_order(sources) {
+#[allow(clippy::type_complexity)]
+fn antigravity_repeat_gates(
+    sources: &[AntigravityHookSource],
+    order: &[(&'static str, Vec<(usize, usize)>)],
+) -> Vec<(Vec<(usize, usize)>, HookGate)> {
+    let mut repeats = Vec::new();
+    for (event, running) in order {
         let mut copies: Vec<(String, Vec<(usize, usize)>)> = Vec::new();
-        for (source, handler) in running {
+        for &(source, handler) in running {
             let identity = antigravity_command_identity(
                 &sources[source].handlers[handler].command,
-                sources[source].cwd(),
+                &sources[source].run_folder,
             );
             match copies
                 .iter_mut()
@@ -508,7 +745,7 @@ fn antigravity_duplicate_hook_warnings(sources: &[AntigravityHookSource]) -> Vec
                 None => copies.push((identity, vec![(source, handler)])),
             }
         }
-        for (_, found) in copies.iter().filter(|(_, found)| found.len() > 1) {
+        for (_, found) in copies.into_iter().filter(|(_, found)| found.len() > 1) {
             let handler = |&(source, handler): &(usize, usize)| &sources[source].handlers[handler];
             let same_matcher = found
                 .iter()
@@ -534,7 +771,7 @@ fn antigravity_duplicate_hook_warnings(sources: &[AntigravityHookSource]) -> Vec
                 continue;
             }
             let mut files: Vec<(usize, usize)> = Vec::new();
-            for &(source, _) in found {
+            for &(source, _) in &found {
                 match files.iter_mut().find(|(candidate, _)| *candidate == source) {
                     Some((_, times)) => *times += 1,
                     None => files.push((source, 1)),
@@ -551,107 +788,77 @@ fn antigravity_duplicate_hook_warnings(sources: &[AntigravityHookSource]) -> Vec
                     }
                 })
                 .collect::<Vec<_>>();
-            warnings.push(format!(
-                "Antigravity runs the {event} hook command `{}` {}{count} times each time {event} fires, once per copy: from {}",
-                handler(&found[0]).command.trim(),
-                if same_matcher { "" } else { "up to " },
-                antigravity_join_names(&files)
-            ));
+            let gate = HookGate::new(
+                HookStatus::RunsTimes(count),
+                format!(
+                    "agy runs every copy of a command, and this {event} command is registered {}{count} times: in {}",
+                    if same_matcher { "" } else { "up to " },
+                    join_names(&files)
+                ),
+                "Keep one copy of the command",
+            );
+            repeats.push((found, gate));
         }
     }
-    warnings
+    repeats
 }
 
-/// Warnings for tool matchers that select no built-in tool: a name agy does not have, such as
-/// Claude's `Read` or the legacy `view_file`, a case mismatch, or a partial name.
-fn antigravity_matcher_warnings(sources: &[AntigravityHookSource]) -> Vec<String> {
-    let mut warnings = Vec::new();
-    for source in sources {
-        for handler in &source.handlers {
-            let Some(matcher) = &handler.matcher else {
-                continue;
-            };
-            // `""` and `*` select every tool.
-            if source.inactive.is_some()
-                || !handler.enabled
-                || !ANTIGRAVITY_TOOL_HOOK_EVENTS.contains(&handler.event.as_str())
-                || matches!(matcher.as_str(), "" | "*")
-            {
-                continue;
-            }
-            let warning = if antigravity_matcher_selects(Some(matcher), "").is_none() {
-                format!(
-                    "Antigravity never runs hook {} ({} `{}`) in {}: its matcher `{matcher}` is not a valid regular expression",
-                    handler.name, handler.event, handler.command, source.display
-                )
-            } else if matcher
-                .chars()
-                .all(|character| character.is_alphanumeric() || "_|".contains(character))
-            {
-                let unknown = matcher
-                    .split('|')
-                    .filter(|name| !ANTIGRAVITY_TOOL_NAMES.contains(name))
-                    .collect::<Vec<_>>();
-                if unknown.is_empty() {
-                    continue;
+/// The hooks agy cannot parse a file into, read leniently so the report still names them: each
+/// top-level key's commands, or one row named after the file when it is not even JSON.
+fn antigravity_dropped_handlers(
+    content: &str,
+    display: &str,
+) -> Vec<(Option<String>, String, Option<String>, String)> {
+    let Ok(Value::Object(hooks)) = serde_json::from_str::<Value>(content) else {
+        return vec![(Some(display.to_owned()), String::new(), None, String::new())];
+    };
+    let mut handlers = Vec::new();
+    for (name, spec) in &hooks {
+        let before = handlers.len();
+        for (event, items) in spec.as_object().into_iter().flatten() {
+            for item in items.as_array().into_iter().flatten() {
+                let matcher = item
+                    .get("matcher")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let nested = item.get("hooks").and_then(Value::as_array);
+                for entry in nested.map_or_else(|| vec![item], |nested| nested.iter().collect()) {
+                    if let Some(command) = entry.get("command").and_then(Value::as_str) {
+                        handlers.push((
+                            Some(name.clone()),
+                            event.clone(),
+                            matcher.clone(),
+                            command.to_owned(),
+                        ));
+                    }
                 }
-                format!(
-                    "the {} matcher `{matcher}` of hook {} in {} names {} agy does not have ({}): a matcher must match the whole, case-sensitive tool name, such as read_file, edit_file, write_file or run_command, so {} never match{} unless {} an MCP tool",
-                    handler.event,
-                    handler.name,
-                    source.display,
-                    if unknown.len() == 1 {
-                        "a tool"
-                    } else {
-                        "tools"
-                    },
-                    unknown.join(", "),
-                    if unknown.len() == 1 { "it" } else { "they" },
-                    if unknown.len() == 1 { "es" } else { "" },
-                    if unknown.len() == 1 {
-                        "it is"
-                    } else {
-                        "they are"
-                    },
-                )
-            } else if ANTIGRAVITY_TOOL_NAMES
-                .iter()
-                .all(|tool| antigravity_matcher_selects(Some(matcher), tool) == Some(false))
-            {
-                format!(
-                    "the {} matcher `{matcher}` of hook {} in {} selects no agy tool: matchers must match the whole, case-sensitive tool name, such as read_file or run_command",
-                    handler.event, handler.name, source.display
-                )
-            } else {
-                continue;
-            };
-            if !warnings.contains(&warning) {
-                warnings.push(warning);
             }
         }
+        if handlers.len() == before {
+            handlers.push((Some(name.clone()), String::new(), None, String::new()));
+        }
     }
-    warnings
+    handlers
 }
 
-/// Antigravity's hook sources for a launch in `directory`, from the plugins `scan` found, with
-/// warnings for commands that run more than once, files agy drops, wrong list shapes, matchers
-/// that never match, imported Gemini CLI hooks, a pending legacy migration and folder trust.
-/// Returns every hook path it considered, present or not, for the TUI watch. Reads and parses
-/// every hook file, so the TUI calls it only on its reload worker.
+/// Antigravity's hooks for a launch in `directory`, from the plugins `scan` found, each copy with
+/// its status: commands that run more than once, files agy drops, wrong list shapes, matchers
+/// that never or only partly match, imported Gemini CLI hooks, a pending legacy migration and
+/// folder trust. Also returns every hook path it considered, present or not, for the TUI watch.
+/// Reads and parses every hook file, so the TUI calls it only on its reload worker.
 pub(super) fn resolve_antigravity_hooks(
     directory: &Path,
     paths: &Paths,
     scan: &AntigravityPluginScan,
-) -> (Vec<AntigravityHookSource>, Vec<String>, Vec<PathBuf>) {
-    let (files, migrates) = antigravity_hook_files(scan, paths);
+) -> (RuntimeHooks, Vec<PathBuf>) {
+    let (files, migrates) = antigravity_hook_files(scan, directory, paths);
     let config = antigravity_home(paths).join("config");
     let legacy = antigravity_home(paths)
         .join("antigravity-cli")
         .join(ANTIGRAVITY_HOOK_FILE);
     let mut considered = vec![config.join(".migrated")];
     let mut sources = Vec::new();
-    let mut warnings = Vec::new();
-    let mut held_back = 0;
+    let mut dropped = Vec::new();
     for file in files {
         considered.push(file.path.clone());
         let Ok(content) = fs::read_to_string(&file.path) else {
@@ -663,18 +870,21 @@ pub(super) fn resolve_antigravity_hooks(
             Ok(handlers) if handlers.is_empty() => continue,
             Ok(handlers) => handlers,
             Err(error) => {
-                if inactive.is_none() {
-                    warnings.push(format!(
-                        "Antigravity silently drops every hook in {display}: {error}"
+                // A file agy cannot parse is dropped whether or not the folder is trusted.
+                if inactive
+                    .as_ref()
+                    .is_none_or(|gate| gate.status == HookStatus::HeldBack)
+                {
+                    inactive = Some(HookGate::new(
+                        HookStatus::Dropped,
+                        format!("Antigravity silently drops every hook in {display}: {error}"),
+                        "Fix the file so agy can parse it",
                     ));
                 }
-                inactive.get_or_insert(format!("Antigravity cannot parse this file: {error}"));
+                dropped.push(sources.len());
                 Vec::new()
             }
         };
-        if inactive.as_deref() == Some(antigravity_held_back_reason().as_str()) {
-            held_back += 1;
-        }
         // A pending migration moves the legacy file into ~/.gemini/config before it runs.
         let run_folder = if migrates && file.path == legacy {
             config.clone()
@@ -691,56 +901,77 @@ pub(super) fn resolve_antigravity_hooks(
             content: content.into(),
         });
     }
+    let notes = mark_antigravity_repeats(&mut sources);
 
-    warnings.extend(antigravity_duplicate_hook_warnings(&sources));
-    for source in sources.iter().filter(|source| source.inactive.is_none()) {
-        // Flat entries under a tool event, counted per hook and event.
-        let mut flat = BTreeMap::new();
-        let mut gemini = Vec::new();
-        for handler in source.handlers.iter().filter(|handler| handler.enabled) {
-            if ANTIGRAVITY_TOOL_HOOK_EVENTS.contains(&handler.event.as_str())
-                && handler.matcher.is_none()
-                && handler.skipped.is_some()
-            {
-                *flat
-                    .entry((handler.name.as_str(), handler.event.as_str()))
-                    .or_insert(0usize) += 1;
+    let mut copies = Vec::new();
+    for (source_index, source) in sources.iter().enumerate() {
+        let copy = |name: Option<String>,
+                    event: String,
+                    matcher: Option<String>,
+                    command: String| HookCopy {
+            name,
+            path: source.path.clone(),
+            display: source.display.clone(),
+            origin: source.origin.label(),
+            event,
+            matcher,
+            command,
+            gate: source.inactive.clone(),
+            also: Vec::new(),
+            note: None,
+            inert: source.origin == AntigravityHookOrigin::Listed,
+        };
+        if dropped.contains(&source_index) {
+            copies.extend(
+                antigravity_dropped_handlers(&source.content, &source.display)
+                    .into_iter()
+                    .map(|(name, event, matcher, command)| copy(name, event, matcher, command)),
+            );
+            continue;
+        }
+        for (handler_index, handler) in source.handlers.iter().enumerate() {
+            let cwd = display_path(&source.run_folder, paths, directory);
+            let order = notes.get(&(source_index, handler_index));
+            // The file's gate decides, such as folder trust; the handler's own gates, such as a
+            // matcher that misses tools, stay as further problems.
+            let mut gate = source.inactive.clone();
+            let mut also = Vec::new();
+            for own in handler.skipped.iter().chain(&handler.repeat) {
+                add_hook_gate(&mut gate, &mut also, own.clone());
             }
-            if GEMINI_CLI_HOOK_EVENTS.contains(&handler.event.as_str())
-                && !gemini.contains(&handler.event)
-            {
-                gemini.push(handler.event.clone());
-            }
-        }
-        for ((name, event), count) in flat {
-            warnings.push(format!(
-                "Antigravity never runs {count} flat {event} entr{} of hook {name} in {}: tool events need {{\"matcher\": ..., \"hooks\": [...]}} groups",
-                if count == 1 { "y" } else { "ies" },
-                source.display
-            ));
-        }
-        if !gemini.is_empty() {
-            warnings.push(format!(
-                "Antigravity never runs the Gemini CLI hooks in {}: they use Gemini CLI events ({}), which agy plugin import gemini copies unchanged and Antigravity does not have",
-                source.display,
-                gemini.join(", ")
-            ));
+            copies.push(HookCopy {
+                gate,
+                also,
+                note: Some(
+                    order
+                        .into_iter()
+                        .cloned()
+                        .chain([format!("runs in {cwd}")])
+                        .chain(handler.matcher_note.clone())
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                ),
+                ..copy(
+                    Some(handler.name.clone()),
+                    handler.event.clone(),
+                    handler.matcher.clone(),
+                    handler.command.clone(),
+                )
+            });
         }
     }
-    warnings.extend(antigravity_matcher_warnings(&sources));
-    if migrates {
-        warnings.push(
-            "agy's next start moves ~/.gemini/antigravity-cli/hooks.json over ~/.gemini/config/hooks.json, because ~/.gemini/config/.migrated is missing: the hooks now in ~/.gemini/config/hooks.json are lost".into(),
-        );
-    }
-    if held_back > 0 {
-        warnings.push(format!(
-            "Antigravity holds back {held_back} workspace hook file{} in an interactive session until {} is in trustedWorkspaces in ~/.gemini/antigravity-cli/settings.json; agy -p runs them anyway",
-            if held_back == 1 { "" } else { "s" },
-            directory.display()
-        ));
-    }
-    (sources, warnings, considered)
+    let files = sources
+        .into_iter()
+        .map(|source| HookFile {
+            path: source.path,
+            display: source.display,
+            content: source.content,
+        })
+        .collect();
+    (
+        RuntimeHooks::new(ContextRuntime::Antigravity, copies, files, paths),
+        considered,
+    )
 }
 
 /// The hook names a plugin's root `hooks.json` declares, in file order; empty when it has none
@@ -761,6 +992,7 @@ pub(super) fn antigravity_hook_names(path: &Path) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::context::antigravity::antigravity_plugin_scan;
+    use crate::context::hook_report::HookOutcome;
     use serde_json::json;
     use std::process::Command;
     use tempfile::TempDir;
@@ -770,7 +1002,7 @@ mod tests {
         fs::write(path, content).unwrap();
     }
 
-    fn hooks(path: &Path, name: &str, commands: &[&str]) {
+    fn hooks_file(path: &Path, name: &str, commands: &[&str]) {
         let handlers = commands
             .iter()
             .map(|command| json!({ "command": command }))
@@ -800,17 +1032,29 @@ mod tests {
         );
     }
 
-    fn resolve(directory: &Path, paths: &Paths) -> (Vec<AntigravityHookSource>, Vec<String>) {
+    fn resolve(directory: &Path, paths: &Paths) -> RuntimeHooks {
         let scan = antigravity_plugin_scan(directory, paths);
-        let (sources, warnings, _) = resolve_antigravity_hooks(directory, paths, &scan);
-        (sources, warnings)
+        resolve_antigravity_hooks(directory, paths, &scan).0
     }
 
-    fn source<'a>(sources: &'a [AntigravityHookSource], path: &Path) -> &'a AntigravityHookSource {
-        sources
-            .iter()
-            .find(|source| source.path == path)
-            .unwrap_or_else(|| panic!("no hook source {}", path.display()))
+    fn copies(hooks: &RuntimeHooks) -> impl Iterator<Item = &HookCopy> {
+        hooks.hooks.iter().flat_map(|hook| &hook.copies)
+    }
+
+    /// The copies registered in the hook file at `path`.
+    fn copies_in<'a>(hooks: &'a RuntimeHooks, path: &Path) -> Vec<&'a HookCopy> {
+        let found = copies(hooks)
+            .filter(|copy| copy.path == path)
+            .collect::<Vec<_>>();
+        assert!(!found.is_empty(), "no hook copies in {}", path.display());
+        found
+    }
+
+    fn reason<'a>(hooks: &'a RuntimeHooks, path: &Path) -> &'a str {
+        copies_in(hooks, path)[0]
+            .gate
+            .as_ref()
+            .map_or("", |gate| gate.reason.as_str())
     }
 
     /// The fixture's active and listed hooks were checked against `agy -p /hooks --output-format
@@ -828,27 +1072,27 @@ mod tests {
         let sub = ws.join("sub");
         git_init(&ws);
         fs::create_dir_all(&sub).unwrap();
-        hooks(&config.join("hooks.json"), "user", &["echo shared"]);
-        hooks(&ws.join(".agents/hooks.json"), "ws-root", &["echo shared"]);
-        hooks(&sub.join("_agent/hooks.json"), "ws-sub", &["echo sub"]);
-        hooks(&ws.join(".gemini/hooks.json"), "ws-gemini", &["echo never"]);
-        hooks(
+        hooks_file(&config.join("hooks.json"), "user", &["echo shared"]);
+        hooks_file(&ws.join(".agents/hooks.json"), "ws-root", &["echo shared"]);
+        hooks_file(&sub.join("_agent/hooks.json"), "ws-sub", &["echo sub"]);
+        hooks_file(&ws.join(".gemini/hooks.json"), "ws-gemini", &["echo never"]);
+        hooks_file(
             &home.join(".agents/hooks.json"),
             "home-agents",
             &["echo never"],
         );
-        hooks(
+        hooks_file(
             &home.join(".gemini/hooks.json"),
             "home-gemini",
             &["echo listed"],
         );
         let legacy = home.join(".gemini/antigravity-cli/hooks.json");
-        hooks(&legacy, "home-cli", &["echo listed"]);
+        hooks_file(&legacy, "home-cli", &["echo listed"]);
         write(
             &ws.join(".gemini/config.json"),
             r#"{"personal_customization_dir": "personal"}"#,
         );
-        hooks(
+        hooks_file(
             &ws.join("personal/.agents/hooks.json"),
             "personal",
             &["echo personal"],
@@ -856,12 +1100,12 @@ mod tests {
         let plugin = |directory: &Path, manifest: Value| {
             write(&directory.join("plugin.json"), &manifest.to_string());
             let name = directory.file_name().unwrap().to_str().unwrap();
-            hooks(
+            hooks_file(
                 &directory.join("hooks.json"),
                 &format!("p-{name}"),
                 &["echo plugin"],
             );
-            hooks(
+            hooks_file(
                 &directory.join("hooks/hooks.json"),
                 &format!("pn-{name}"),
                 &["echo nested"],
@@ -881,40 +1125,41 @@ mod tests {
         );
 
         // Untrusted, an interactive session holds back every workspace source.
-        let (sources, warnings) = resolve(&sub, &paths);
-        let held_back = sources
-            .iter()
-            .filter(|source| source.inactive.as_deref() == Some(&antigravity_held_back_reason()))
-            .map(|source| source.path.strip_prefix(&fixture).unwrap().to_owned())
+        let held = resolve(&sub, &paths);
+        let mut held_back = copies(&held)
+            .filter(|copy| copy.status() == HookStatus::HeldBack)
+            .inspect(|copy| assert!(copy.gate.as_ref().unwrap().interactive_only))
+            .map(|copy| copy.path.strip_prefix(&fixture).unwrap().to_owned())
             .collect::<Vec<_>>();
+        held_back.sort();
+        held_back.dedup();
         assert_eq!(
             held_back,
             [
                 "ws/.agents/hooks.json",
-                "ws/sub/_agent/hooks.json",
-                "ws/personal/.agents/hooks.json",
                 "ws/.agents/plugins/twin/hooks.json",
+                "ws/personal/.agents/hooks.json",
+                "ws/sub/_agent/hooks.json",
             ]
             .map(PathBuf::from)
         );
-        assert!(
-            warnings
-                .iter()
-                .any(|warning| warning.contains("holds back 4 workspace hook files")),
-            "{warnings:#?}"
-        );
+        assert!(held.problems().iter().any(|problem| {
+            problem.interactive_only
+                && problem.sentence().starts_with("personal, ws-root and ws-sub don't run in interactive Antigravity here: Antigravity hasn't trusted")
+        }));
 
         trust(&home, &sub);
-        let (sources, warnings) = resolve(&sub, &paths);
+        let hooks = resolve(&sub, &paths);
         let names = |running: bool| {
-            let mut names = sources
-                .iter()
-                .filter(|source| {
-                    source.inactive.is_none() == running
-                        && (running || source.origin == AntigravityHookOrigin::Listed)
+            let mut names = copies(&hooks)
+                .filter(|copy| {
+                    if running {
+                        copy.status().runs()
+                    } else {
+                        copy.inert
+                    }
                 })
-                .flat_map(|source| &source.handlers)
-                .map(|handler| handler.name.as_str())
+                .map(|copy| copy.name.clone().unwrap())
                 .collect::<Vec<_>>();
             names.sort();
             names
@@ -944,34 +1189,40 @@ mod tests {
             ]
         );
         // Files agy never reads are not reported at all.
-        assert!(!sources.iter().any(|source| {
-            source.path.ends_with(".gemini/hooks.json") && source.path.starts_with(&ws)
-                || source.path.starts_with(home.join(".agents"))
+        assert!(!hooks.files.iter().any(|file| {
+            file.path.ends_with(".gemini/hooks.json") && file.path.starts_with(&ws)
+                || file.path.starts_with(home.join(".agents"))
         }));
         // Off and shadowed plugins say why their hooks do not run.
-        let reason = |path: &Path| source(&sources, path).inactive.clone().unwrap();
         assert!(
-            reason(&config.join("plugins/declared-off/hooks.json")).contains("\"disabled\": true")
+            reason(&hooks, &config.join("plugins/declared-off/hooks.json"))
+                .contains("\"disabled\": true")
         );
-        assert!(reason(&config.join("plugins/twin/hooks.json")).contains("shadowed"));
-        assert!(reason(&legacy).contains("no longer runs"));
+        assert!(reason(&hooks, &config.join("plugins/twin/hooks.json")).contains("shadowed"));
+        assert!(reason(&hooks, &legacy).contains("no longer runs"));
+        // A listed-only copy does not decide its hook's status while the hook has other copies.
         assert_eq!(
-            source(&sources, &sub.join("_agent/hooks.json")).cwd(),
-            sub.join("_agent")
+            hooks.hook("home-cli").unwrap().status(),
+            HookStatus::NeverFires
         );
 
-        // agy runs every copy, merged by hook name across files.
-        let order = antigravity_hook_run_order(&sources);
-        let [(event, handlers)] = &order[..] else {
-            panic!("{order:?}");
-        };
-        assert_eq!(*event, "PreInvocation");
-        let names = handlers
-            .iter()
-            .map(|&(source, handler)| sources[source].handlers[handler].name.as_str())
+        // agy runs every copy, merged by hook name across files, and notes each copy's place.
+        let mut order = copies(&hooks)
+            .filter(|copy| copy.status().runs())
+            .map(|copy| {
+                let note = copy.note.as_deref().unwrap();
+                let place = note
+                    .strip_prefix("runs ")
+                    .and_then(|rest| rest.split(' ').next())
+                    .and_then(|place| place.parse::<usize>().ok())
+                    .unwrap();
+                assert!(note.contains("of 7 on PreInvocation"), "{note}");
+                (place, copy.name.clone().unwrap())
+            })
             .collect::<Vec<_>>();
+        order.sort();
         assert_eq!(
-            names,
+            order.into_iter().map(|(_, name)| name).collect::<Vec<_>>(),
             [
                 "p-on",
                 "p-registered",
@@ -982,19 +1233,30 @@ mod tests {
                 "ws-sub"
             ]
         );
-        let duplicates = warnings
-            .iter()
-            .filter(|warning| warning.contains("times each time"))
+        assert!(
+            copies_in(&hooks, &sub.join("_agent/hooks.json"))[0]
+                .note
+                .as_deref()
+                .unwrap()
+                .ends_with("runs in ./_agent")
+        );
+        // A command in several files runs once per copy.
+        assert_eq!(
+            hooks.hook("p-on").unwrap().status(),
+            HookStatus::RunsTimes(3)
+        );
+        assert_eq!(
+            hooks.hook("user").unwrap().status(),
+            HookStatus::RunsTimes(2)
+        );
+        assert_eq!(hooks.hook("ws-sub").unwrap().status(), HookStatus::Runs);
+        let repeated = hooks
+            .problems()
+            .into_iter()
+            .filter(|problem| problem.outcome == HookOutcome::RunsTimes(2))
             .collect::<Vec<_>>();
-        assert_eq!(duplicates.len(), 2, "{warnings:#?}");
-        assert!(
-            duplicates[0].contains("`echo plugin` 3 times"),
-            "{duplicates:?}"
-        );
-        assert!(
-            duplicates[1].contains("`echo shared` 2 times"),
-            "{duplicates:?}"
-        );
+        assert_eq!(repeated.len(), 1, "{repeated:#?}");
+        assert_eq!(repeated[0].hooks, ["user", "ws-root"]);
     }
 
     /// Each rule was observed with agy 1.5.25 in fixture runs: what drops a whole file, what
@@ -1067,10 +1329,22 @@ mod tests {
                         { "matcher": "read_", "hooks": [{ "command": "partial" }] },
                         { "matcher": "(", "hooks": [{ "command": "bad-regex" }] },
                         { "matcher": "read.*|run_command", "hooks": [{ "command": "regex" }] },
+                        { "matcher": "run_command|view_file|grep_search", "hooks": [{ "command": "mixed" }] },
+                        // The operator's nah matcher: every old name's agy tool is already listed.
+                        { "matcher": "run_command|read_file|write_file|edit_file|view_file|write_to_file|replace_file_content|multi_replace_file_content|list_dir|find_by_name|grep_search", "hooks": [{ "command": "covered" }] },
+                        { "matcher": "run_command|list_dir", "hooks": [{ "command": "toolless" }] },
                         { "matcher": "", "hooks": [{ "command": "empty-matcher" }] },
                     ],
                 },
                 "off": { "enabled": false, "Stop": [{ "command": "turned-off" }] },
+                // The same partly matching group twice: agy runs it twice on the calls it does
+                // match.
+                "twice": {
+                    "PreToolUse": [
+                        { "matcher": "write_file|view_file", "hooks": [{ "command": "twice" }] },
+                        { "matcher": "write_file|view_file", "hooks": [{ "command": "twice" }] },
+                    ],
+                },
             })
             .to_string(),
         );
@@ -1082,107 +1356,160 @@ mod tests {
             r#"{"hooks":{"BeforeTool":[{"matcher":"run_shell_command","hooks":[{"type":"command","command":"gemini-guard"}]}]}}"#,
         );
 
-        let (sources, warnings) = resolve(&ws, &paths);
+        let hooks = resolve(&ws, &paths);
         for (name, _) in &dropped {
             let path = config.join("plugins").join(name).join("hooks.json");
             assert!(
-                source(&sources, &path)
-                    .inactive
-                    .as_deref()
-                    .is_some_and(|reason| reason.starts_with("Antigravity cannot parse")),
+                copies_in(&hooks, &path).iter().all(|copy| {
+                    copy.status() == HookStatus::Dropped
+                        && copy
+                            .gate
+                            .as_ref()
+                            .unwrap()
+                            .reason
+                            .starts_with("Antigravity silently drops every hook in")
+                }),
                 "{name}"
             );
         }
-        let dropped_warnings = warnings
-            .iter()
-            .filter(|warning| warning.starts_with("Antigravity silently drops every hook in"))
-            .count();
-        assert_eq!(dropped_warnings, dropped.len() + 1, "{warnings:#?}");
+        // Even a dropped file's hooks keep their names; a file that is not JSON is its own row.
+        assert_eq!(hooks.hook("h").unwrap().status(), HookStatus::Dropped);
+        assert_eq!(
+            hooks.hook("./.agent/hooks.json").unwrap().status(),
+            HookStatus::Dropped
+        );
 
-        let shapes = source(&sources, &ws.join(".agents/hooks.json"));
-        let runs = |command: &str| {
-            let handler = shapes
-                .handlers
+        let shapes = copies_in(&hooks, &ws.join(".agents/hooks.json"));
+        let status = |command: &str| {
+            shapes
                 .iter()
-                .find(|handler| handler.command == command)
-                .unwrap_or_else(|| panic!("no handler {command}"));
-            shapes.handler_reason(handler).is_none()
+                .find(|copy| copy.command == command)
+                .unwrap_or_else(|| panic!("no copy {command}"))
+                .status()
         };
         for command in [
             "upper-keys",
             "no-matcher",
             "lower-event",
-            "legacy",
-            "partial",
             "regex",
             "empty-matcher",
+            "covered",
+            "toolless",
         ] {
-            assert!(runs(command), "{command}");
+            assert_eq!(status(command), HookStatus::Runs, "{command}");
         }
-        for command in ["flat-on-tool", "bad-regex", "turned-off"] {
-            assert!(!runs(command), "{command}");
-        }
-        let warned = |needle: &str| {
-            warnings
+        let note = |command: &str| {
+            shapes
                 .iter()
-                .filter(|warning| warning.contains(needle))
-                .count()
+                .find(|copy| copy.command == command)
+                .and_then(|copy| copy.note.clone())
+                .unwrap_or_default()
         };
-        assert_eq!(
-            warned("flat PreToolUse entry of hook shapes"),
-            1,
-            "{warnings:#?}"
-        );
-        assert_eq!(warned("`Read|view_file`"), 1, "{warnings:#?}");
-        assert_eq!(warned("`read_` of hook matchers"), 1, "{warnings:#?}");
-        assert_eq!(warned("its matcher `(`"), 1, "{warnings:#?}");
-        assert_eq!(warned("`read.*|run_command`"), 0, "{warnings:#?}");
-        assert_eq!(warned("matcher ``"), 0, "{warnings:#?}");
-        assert_eq!(warned("Gemini CLI events (BeforeTool)"), 1, "{warnings:#?}");
+        // Names that cost no call are a quiet note: what they are, and what is selected anyway.
         assert!(
-            source(&sources, &gemini.join("hooks.json")).handlers[0]
-                .skipped
-                .as_deref()
-                .is_some_and(|reason| reason.contains("no BeforeTool event"))
+            note("covered").contains("view_file") && note("covered").contains("grep_search"),
+            "{}",
+            note("covered")
         );
-
-        // Without .migrated, agy's next start moves the legacy file over the shared one.
-        hooks(&config.join("hooks.json"), "shared", &["echo shared"]);
-        let legacy = home.join(".gemini/antigravity-cli/hooks.json");
-        hooks(&legacy, "legacy", &["echo legacy"]);
-        let (sources, warnings) = resolve(&ws, &paths);
-        assert!(source(&sources, &legacy).inactive.is_none());
-        // It runs where agy moves it.
-        assert_eq!(source(&sources, &legacy).cwd(), config);
         assert!(
-            source(&sources, &config.join("hooks.json"))
-                .inactive
-                .as_deref()
-                .is_some_and(|reason| reason.contains(".migrated is missing"))
+            note("covered").contains("read_file, write_file and edit_file"),
+            "{}",
+            note("covered")
         );
-        assert_eq!(
-            warned_in(&warnings, "moves ~/.gemini/antigravity-cli/hooks.json"),
-            1
-        );
-        write(&config.join(".migrated"), "");
-        let (sources, warnings) = resolve(&ws, &paths);
-        assert!(source(&sources, &legacy).inactive.is_some());
-        assert_eq!(source(&sources, &legacy).cwd(), legacy.parent().unwrap());
         assert!(
-            source(&sources, &config.join("hooks.json"))
-                .inactive
-                .is_none()
+            note("toolless").contains("list_dir"),
+            "{}",
+            note("toolless")
         );
-        assert_eq!(
-            warned_in(&warnings, "moves ~/.gemini/antigravity-cli/hooks.json"),
-            0
-        );
-    }
-
-    fn warned_in(warnings: &[String], needle: &str) -> usize {
-        warnings
+        for command in ["flat-on-tool", "bad-regex", "legacy", "partial"] {
+            assert_eq!(status(command), HookStatus::NeverFires, "{command}");
+        }
+        assert_eq!(status("turned-off"), HookStatus::Off);
+        // A matcher that names agy tools beside an old name whose agy tool it does not list fires
+        // partly, and says which of agy's tools that name stands for; a name agy has no tool for
+        // costs nothing and stays in the note.
+        let partly = shapes
             .iter()
-            .filter(|warning| warning.contains(needle))
-            .count()
+            .find(|copy| copy.command == "mixed")
+            .and_then(|copy| copy.gate.as_ref())
+            .unwrap();
+        assert_eq!(partly.status, HookStatus::Partly);
+        assert_eq!(partly.misses.as_deref(), Some("read_file calls"));
+        assert!(
+            partly.fix.contains("view_file → read_file"),
+            "{}",
+            partly.fix
+        );
+        assert!(!partly.reason.contains("grep_search"), "{}", partly.reason);
+        assert!(note("mixed").contains("grep_search"), "{}", note("mixed"));
+        let twice = hooks.hook("twice").unwrap();
+        assert_eq!(twice.status(), HookStatus::Partly);
+        let outcomes = twice
+            .problems()
+            .into_iter()
+            .map(|problem| problem.outcome)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            outcomes,
+            [
+                HookOutcome::Misses("read_file calls".into()),
+                HookOutcome::RunsTimes(2)
+            ]
+        );
+        // Untrusted, folder trust holds the workspace hook back, and its matcher problem and the
+        // repeat it would run with show before the folder is trusted.
+        trust(&home, &fixture.join("elsewhere"));
+        let held = resolve(&ws, &paths);
+        let twice = held.hook("twice").unwrap();
+        assert_eq!(twice.status(), HookStatus::HeldBack);
+        assert_eq!(
+            twice
+                .problems()
+                .into_iter()
+                .map(|problem| (problem.outcome, problem.interactive_only))
+                .collect::<Vec<_>>(),
+            [
+                (HookOutcome::DoesNotRun, true),
+                (HookOutcome::Misses("read_file calls".into()), false),
+                (HookOutcome::RunsTimes(2), false)
+            ]
+        );
+        trust(&home, &ws);
+        let gemini_copy = &copies_in(&hooks, &gemini.join("hooks.json"))[0];
+        assert_eq!(gemini_copy.status(), HookStatus::NeverFires);
+        assert!(
+            gemini_copy
+                .gate
+                .as_ref()
+                .unwrap()
+                .reason
+                .contains("no BeforeTool event")
+        );
+
+        // Without .migrated, agy's next start moves the legacy file over the shared one, losing
+        // the shared copy of a hook although the legacy copy of the same name runs.
+        hooks_file(&config.join("hooks.json"), "shared", &["echo shared"]);
+        let legacy = home.join(".gemini/antigravity-cli/hooks.json");
+        hooks_file(&legacy, "shared", &["echo legacy"]);
+        let hooks = resolve(&ws, &paths);
+        // It runs where agy moves it.
+        let moved = copies_in(&hooks, &legacy)[0];
+        assert_eq!(moved.status(), HookStatus::Runs);
+        assert!(
+            moved
+                .note
+                .as_deref()
+                .unwrap()
+                .ends_with("runs in ~/.gemini/config")
+        );
+        assert_eq!(hooks.hook("shared").unwrap().status(), HookStatus::Dropped);
+        assert!(reason(&hooks, &config.join("hooks.json")).contains(".migrated is missing"));
+        write(&config.join(".migrated"), "");
+        let hooks = resolve(&ws, &paths);
+        assert_eq!(
+            copies_in(&hooks, &legacy)[0].status(),
+            HookStatus::NeverFires
+        );
+        assert_eq!(hooks.hook("shared").unwrap().status(), HookStatus::Runs);
     }
 }

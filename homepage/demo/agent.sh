@@ -51,7 +51,7 @@ echo
 echo "  Applied Profile laptop:"
 echo "    ~/.claude/CLAUDE.md"
 echo "    ~/.codex/AGENTS.md"
-echo "    ~/.grok/rules/mdmanager.md"
+echo "    ~/.cursor/rules/mdmanager.mdc"
 echo "    ~/.pi/agent/AGENTS.md"
 echo
 echo "  Commit sections/agent-common.md to your"
